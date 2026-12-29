@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "module": "host_surplus_oversubscription",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-28T23:55:00Z",
+  "updated_at_utc": "2026-12-28T23:55:00Z",
+  "spec_path": "formal/ilvm/host_surplus_oversubscription.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/node/surplus_oversub.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 235,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S43 (INV_HARD_FENCES_INTACT)",
+      "INV-S43 (INV_NO_ADMISSION_UNDER_OVERFLOW_OR_OFFLOAD)",
+      "INV-S43 (INV_SHEDDING_CONSERVATION)",
+      "INV-S43 (INV_NO_ILLEGAL_TRANSITION)"
+    ],
+    "liveness": [
+      "INV-L30 (LIVE_SHEDDING_CONVERGES)",
+      "INV-L30 (LIVE_PRESSURE_SHEDS_PREEMPTIBLE)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 310,
+    "edges_explored": 1031,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "apply_surplus_fence",
+      "evacuate_surplus"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 12,
+      "total": 12
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    "Explicit post-effect soundness witnesses on both @apply_surplus_fence and @evacuate_surplus prevented M_SKIP_CP and M_AMB_AS_OK mutants from silently acknowledging unfenced surplus admission or incomplete preemptive evacuation, achieving 12/12 (100%) mutant kill with zero u64_bound_clipped vacuity"
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/host_surplus_oversubscription.ilvm --mutate && cargo test -p mabox-core surplus_oversub --locked && python3 scripts/check_fvdd.py"
+}

@@ -113,6 +113,9 @@ pub use live_relay::{
 };
 pub use lsm_store::{LsmDurability, LsmStore};
 pub use mabox_core::CheckpointKind;
+pub use mabox_core::fsm::node::{
+    HostSurplusPosture, HostSurplusTelemetry, SurplusOverflowReason, SurplusPlacementDecision,
+};
 pub use mabox_protocol::{
     CacheNodeInfo, DirEntry, ExecSignal, HostZramStatus, NodeRole, OutputStream, PgBaselineRef,
     PgCompactorSpec, PgCowForkSpec, PgDurableClusterSpec, PgPitrTarget, PgPromotionPlan,
@@ -5676,6 +5679,7 @@ impl ControlStore for MemoryStore {
             existing.cuda_checkpoint_available = metrics.cuda_checkpoint_available;
             existing.trusted_tenant_scope = metrics.trusted_tenant_scope;
             existing.host_zram = metrics.host_zram;
+            existing.surplus_telemetry = metrics.surplus_telemetry;
             if let Some(pk) = metrics.attestation_public_key {
                 existing.attestation_public_key = Some(pk.clone());
                 upsert_attestation_key_in_vec(&mut self.state.attestation_keys, pk);
@@ -5729,6 +5733,7 @@ impl ControlStore for MemoryStore {
                 cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
                 host_zram: metrics.host_zram,
+                surplus_telemetry: metrics.surplus_telemetry,
                 attestation_public_key,
                 unexpected_restart_count: 0,
                 last_unexpected_restart_unix_ms: None,
@@ -6403,6 +6408,9 @@ pub struct NodeHeartbeatMetrics {
     /// Optional host-level Linux `zram` compressed-RAM swap pool telemetry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_zram: Option<HostZramStatus>,
+    /// Optional single-host `R + S` surplus oversubscription partition telemetry (Issue #235).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surplus_telemetry: Option<HostSurplusTelemetry>,
     /// Optional host Ed25519 public key advertised for verifying execution and
     /// checkpoint attestation receipts (NEVER contains private key material).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6442,6 +6450,7 @@ impl Default for NodeHeartbeatMetrics {
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
+            surplus_telemetry: None,
             attestation_public_key: None,
         }
     }
@@ -6513,6 +6522,8 @@ pub struct PersistedNode {
     pub trusted_tenant_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_zram: Option<HostZramStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surplus_telemetry: Option<HostSurplusTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation_public_key: Option<AttestationPublicKey>,
     /// Cumulative unexpected restarts / fail-closed reattach count persisted
@@ -6717,6 +6728,15 @@ pub struct NodeCapacityView {
     /// Optional host-level Linux `zram` compressed-RAM swap telemetry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_zram: Option<HostZramStatus>,
+    /// Optional single-host `R + S` surplus oversubscription partition telemetry (Issue #235).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surplus_telemetry: Option<HostSurplusTelemetry>,
+    /// Allocated CPU millicores across active CPU-only (`gpu_count == 0`) sandboxes on this node.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub allocated_surplus_cpu_millicores: u64,
+    /// Allocated guest memory (MiB) across active CPU-only (`gpu_count == 0`) sandboxes on this node.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub allocated_surplus_memory_mib: u64,
     /// Optional active host Ed25519 attestation public key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation_public_key: Option<AttestationPublicKey>,
@@ -6736,6 +6756,14 @@ impl NodeCapacityView {
         self.allocated_memory_mib = self
             .allocated_memory_mib
             .saturating_add(u64::from(sandbox.spec.memory_mib));
+        if sandbox.policy.gpu_count == 0 {
+            self.allocated_surplus_cpu_millicores = self
+                .allocated_surplus_cpu_millicores
+                .saturating_add(u64::from(sandbox.effective_cpu_millicores()));
+            self.allocated_surplus_memory_mib = self
+                .allocated_surplus_memory_mib
+                .saturating_add(u64::from(sandbox.spec.memory_mib));
+        }
         if sandbox.policy.gpu_vram_mib.is_none() {
             self.allocated_gpus = self
                 .allocated_gpus
@@ -6864,6 +6892,20 @@ impl NodeCapacityView {
             return None;
         }
         if self.available_memory_mib < req.memory_mib {
+            return None;
+        }
+        if matches!(
+            mabox_core::fsm::node::evaluate_gpu_host_surplus_admission(
+                self.capacity_gpus,
+                self.surplus_telemetry.as_ref(),
+                self.allocated_surplus_cpu_millicores,
+                self.allocated_surplus_memory_mib,
+                req.gpu_count,
+                req.cpu_millicores,
+                req.memory_mib,
+            ),
+            SurplusPlacementDecision::OverflowToCpuOnlyPool(_)
+        ) {
             return None;
         }
         if req.gpu_count != 0 {
@@ -7341,9 +7383,55 @@ impl ControlState {
     }
 }
 
-/// Aggregated active resource accounting for one node:
-/// `(allocated_cpu, allocated_cpu_millicores, allocated_memory_mib, allocated_gpus, allocated_gpu_vram_mib, active_sandboxes, drain_blocking_sandboxes)`.
-pub(crate) type NodeResourceUsage = (u32, u64, u64, u32, u64, u64, u64);
+/// Aggregated active resource accounting for one node.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct NodeResourceUsage {
+    pub allocated_cpu: u32,
+    pub allocated_cpu_millicores: u64,
+    pub allocated_memory_mib: u64,
+    pub allocated_gpus: u32,
+    pub allocated_gpu_vram_mib: u64,
+    pub active_sandboxes: u64,
+    pub drain_blocking_sandboxes: u64,
+    pub allocated_surplus_cpu_millicores: u64,
+    pub allocated_surplus_memory_mib: u64,
+}
+
+impl NodeResourceUsage {
+    pub(crate) fn record_active_sandbox(
+        &mut self,
+        vcpu_count: u8,
+        memory_mib: u32,
+        policy: &SandboxPolicy,
+        per_gpu_vram: u32,
+    ) {
+        let effective_mc = u64::from(effective_cpu_millicores(vcpu_count, policy.cpu_millicores));
+        let mem_mib = u64::from(memory_mib);
+        self.allocated_cpu = self.allocated_cpu.saturating_add(u32::from(vcpu_count));
+        self.allocated_cpu_millicores = self.allocated_cpu_millicores.saturating_add(effective_mc);
+        self.allocated_memory_mib = self.allocated_memory_mib.saturating_add(mem_mib);
+        if policy.gpu_count == 0 {
+            self.allocated_surplus_cpu_millicores = self
+                .allocated_surplus_cpu_millicores
+                .saturating_add(effective_mc);
+            self.allocated_surplus_memory_mib =
+                self.allocated_surplus_memory_mib.saturating_add(mem_mib);
+        }
+        if policy.gpu_vram_mib.is_none() {
+            self.allocated_gpus = self
+                .allocated_gpus
+                .saturating_add(u32::from(policy.gpu_count));
+        }
+        self.allocated_gpu_vram_mib = self.allocated_gpu_vram_mib.saturating_add(
+            mabox_core::fsm::node::effective_sandbox_gpu_vram_mib(
+                policy.gpu_count,
+                policy.gpu_vram_mib,
+                per_gpu_vram,
+            ),
+        );
+        self.active_sandboxes = self.active_sandboxes.saturating_add(1);
+    }
+}
 
 /// Projects one [`PersistedNode`] plus its pre-aggregated [`NodeResourceUsage`]
 /// into a [`NodeCapacityView`].
@@ -7353,7 +7441,7 @@ pub(crate) fn build_node_capacity_view(
     node: &PersistedNode,
     usage: NodeResourceUsage,
 ) -> NodeCapacityView {
-    let (
+    let NodeResourceUsage {
         allocated_cpu,
         allocated_cpu_millicores,
         allocated_memory_mib,
@@ -7361,7 +7449,9 @@ pub(crate) fn build_node_capacity_view(
         allocated_gpu_vram_mib,
         active_sandboxes,
         drain_blocking_sandboxes,
-    ) = usage;
+        allocated_surplus_cpu_millicores,
+        allocated_surplus_memory_mib,
+    } = usage;
     let capacity_gpu_vram_mib =
         u64::from(node.capacity_gpus).saturating_mul(u64::from(node.gpu_vram_mib));
     let physical_cpu = if node.physical_cpu > 0 {
@@ -7446,6 +7536,9 @@ pub(crate) fn build_node_capacity_view(
         cuda_checkpoint_available: node.cuda_checkpoint_available,
         trusted_tenant_scope: node.trusted_tenant_scope.clone(),
         host_zram: node.host_zram.clone(),
+        surplus_telemetry: node.surplus_telemetry,
+        allocated_surplus_cpu_millicores,
+        allocated_surplus_memory_mib,
         attestation_public_key: node.attestation_public_key.clone(),
     }
 }
@@ -7476,38 +7569,24 @@ where
         if !active_resources && !blocks_drain {
             continue;
         }
-        let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0, 0, 0));
+        let entry = usage.entry(node_id).or_default();
         if active_resources {
             let per_gpu_vram = node_vram_by_id.get(node_id).copied().unwrap_or(0);
-            entry.0 = entry.0.saturating_add(u32::from(sandbox.spec.vcpu_count));
-            entry.1 = entry
-                .1
-                .saturating_add(u64::from(sandbox.effective_cpu_millicores()));
-            entry.2 = entry.2.saturating_add(u64::from(sandbox.spec.memory_mib));
-            if sandbox.policy.gpu_vram_mib.is_none() {
-                entry.3 = entry.3.saturating_add(u32::from(sandbox.policy.gpu_count));
-            }
-            entry.4 =
-                entry
-                    .4
-                    .saturating_add(mabox_core::fsm::node::effective_sandbox_gpu_vram_mib(
-                        sandbox.policy.gpu_count,
-                        sandbox.policy.gpu_vram_mib,
-                        per_gpu_vram,
-                    ));
-            entry.5 = entry.5.saturating_add(1);
+            entry.record_active_sandbox(
+                sandbox.spec.vcpu_count,
+                sandbox.spec.memory_mib,
+                &sandbox.policy,
+                per_gpu_vram,
+            );
         }
         if blocks_drain {
-            entry.6 = entry.6.saturating_add(1);
+            entry.drain_blocking_sandboxes = entry.drain_blocking_sandboxes.saturating_add(1);
         }
     }
     nodes
         .into_iter()
         .map(|node| {
-            let node_usage = usage
-                .get(node.id.as_str())
-                .copied()
-                .unwrap_or((0, 0, 0, 0, 0, 0, 0));
+            let node_usage = usage.get(node.id.as_str()).copied().unwrap_or_default();
             build_node_capacity_view(node, node_usage)
         })
         .collect()
@@ -9727,11 +9806,6 @@ impl ControlState {
         if fresh_nodes.is_empty() {
             return Vec::new();
         }
-        let has_preempting_parkable =
-            config.park_idle_on_preempting && fresh_nodes.iter().any(|node| node.preempting);
-        if fresh_nodes.len() < 2 && !has_preempting_parkable {
-            return Vec::new();
-        }
 
         let mut sim_nodes: BTreeMap<String, NodeCapacityView> = fresh_nodes
             .iter()
@@ -9745,6 +9819,13 @@ impl ControlState {
             }
             if node.preempting {
                 return Some(RebalanceReason::Preempting);
+            }
+            if node.capacity_gpus > 0
+                && node
+                    .surplus_telemetry
+                    .is_some_and(|t| t.posture.requires_preemptive_shedding())
+            {
+                return Some(RebalanceReason::GpuHostSurplusPressure);
             }
             if node.lifecycle_state == NodeLifecycleState::Draining {
                 return Some(RebalanceReason::Draining);
@@ -9771,10 +9852,11 @@ impl ControlState {
                 let reason = classify_source(node)?;
                 let priority = match reason {
                     RebalanceReason::Preempting => 0,
-                    RebalanceReason::Draining => 1,
-                    RebalanceReason::HostMemoryPressure => 2,
-                    RebalanceReason::HostCpuPressure => 3,
-                    RebalanceReason::Overcommitted => 4,
+                    RebalanceReason::GpuHostSurplusPressure => 1,
+                    RebalanceReason::Draining => 2,
+                    RebalanceReason::HostMemoryPressure => 3,
+                    RebalanceReason::HostCpuPressure => 4,
+                    RebalanceReason::Overcommitted => 5,
                 };
                 Some((priority, reason, node.id.clone()))
             })
@@ -9806,6 +9888,23 @@ impl ControlState {
                 .filter_map(|sandbox| {
                     let is_busy = busy_sandboxes
                         .contains(&(sandbox.tenant.as_str(), sandbox.sandbox.as_str()));
+                    if reason == RebalanceReason::GpuHostSurplusPressure {
+                        // Only preemptible CPU-only elastic sandboxes (`S`) are shed off
+                        // a GPU host; GPU-holding primary workloads (`R`) are never touched.
+                        if sandbox.policy.gpu_count != 0
+                            || sandbox.policy.disruption == DisruptionPolicy::WaitUntilExpiry
+                        {
+                            return None;
+                        }
+                        let offload_blocked = sim_nodes
+                            .get(&source_id)
+                            .and_then(|n| n.surplus_telemetry)
+                            .is_some_and(|t| t.posture == HostSurplusPosture::CpuOffloadBlocked);
+                        if is_busy && config.protect_busy_sandboxes && !offload_blocked {
+                            return None;
+                        }
+                        return Some((is_busy, sandbox));
+                    }
                     if reason == RebalanceReason::Draining {
                         return match sandbox.policy.disruption {
                             DisruptionPolicy::WaitUntilExpiry
@@ -9880,7 +9979,9 @@ impl ControlState {
                     break;
                 };
                 match reason {
-                    RebalanceReason::Preempting | RebalanceReason::Draining => {}
+                    RebalanceReason::Preempting
+                    | RebalanceReason::Draining
+                    | RebalanceReason::GpuHostSurplusPressure => {}
                     RebalanceReason::Overcommitted => {
                         if source_sim.allocated_cpu <= source_sim.physical_cpu
                             && source_sim.allocated_memory_mib <= source_sim.physical_memory_mib
@@ -9971,8 +10072,13 @@ impl ControlState {
                             } else {
                                 true
                             };
+                        let pool_matches = if reason == RebalanceReason::GpuHostSurplusPressure {
+                            candidate.capacity_gpus == 0 && sandbox.allows_pool(&candidate.pool)
+                        } else {
+                            candidate.pool == source_pool
+                        };
                         candidate.id != source_id
-                            && candidate.pool == source_pool
+                            && pool_matches
                             && !source_ids.contains(&candidate.id)
                             && candidate.schedulable
                             && !candidate.preempting
@@ -10091,8 +10197,9 @@ impl ControlState {
                         reason,
                         action: RebalanceAction::Migrate,
                     });
-                } else if reason == RebalanceReason::Preempting
-                    && config.park_idle_on_preempting
+                } else if ((reason == RebalanceReason::Preempting
+                    && config.park_idle_on_preempting)
+                    || reason == RebalanceReason::GpuHostSurplusPressure)
                     && allow_remote_park
                 {
                     // No healthy peer has headroom yet (e.g., single-node Spot host or
@@ -11027,6 +11134,8 @@ pub enum RebalanceReason {
     HostMemoryPressure,
     /// Node reported live host physical CPU utilization at or above `max_host_cpu_used_pct`.
     HostCpuPressure,
+    /// Hybrid GPU host crossed surplus watermark or entered heavy CPU-offload mode (Issue #235).
+    GpuHostSurplusPressure,
     Draining,
     Preempting,
 }
@@ -11038,6 +11147,7 @@ impl RebalanceReason {
             Self::Overcommitted => "overcommitted",
             Self::HostMemoryPressure => "host_memory_pressure",
             Self::HostCpuPressure => "host_cpu_pressure",
+            Self::GpuHostSurplusPressure => "gpu_host_surplus_pressure",
             Self::Draining => "draining",
             Self::Preempting => "preempting",
         }
@@ -11986,6 +12096,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     .trusted_tenant_scope
                     .clone_from(&metrics.trusted_tenant_scope);
                 existing.host_zram.clone_from(&metrics.host_zram);
+                existing.surplus_telemetry = metrics.surplus_telemetry;
                 if let Some(pk) = &metrics.attestation_public_key {
                     existing.attestation_public_key = Some(pk.clone());
                     upsert_attestation_key_in_vec(&mut state.attestation_keys, pk.clone());
@@ -12037,6 +12148,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                     trusted_tenant_scope: metrics.trusted_tenant_scope.clone(),
                     host_zram: metrics.host_zram.clone(),
+                    surplus_telemetry: metrics.surplus_telemetry,
                     attestation_public_key: metrics.attestation_public_key.clone(),
                     unexpected_restart_count: 0,
                     last_unexpected_restart_unix_ms: None,
@@ -24438,5 +24550,612 @@ mod tests {
         assert_eq!(rn1_after.last_unexpected_restart_unix_ms, Some(30_000));
         assert_eq!(rn2_after.unexpected_restart_count, 0);
         assert_eq!(rn2_after.last_unexpected_restart_unix_ms, None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gpu_host_surplus_overflow_and_preemptive_shedding_protect_primary_workloads_issue_235() {
+        let mut cp = ControlPlane::new(MemoryStore::default());
+        let gpu_node = NodeId::new("gpu-host-1").expect("id");
+        let cpu_node = NodeId::new("cpu-pool-1").expect("id");
+
+        let gpu_open = HostSurplusTelemetry {
+            posture: HostSurplusPosture::Open,
+            reserved_cpus: 24,
+            surplus_cpus: 4,
+            reserved_pinned_ram_mib: 65_536,
+            surplus_memory_mib: 4_096,
+            surplus_high_watermark_pct: 80,
+        };
+        cp.heartbeat_with_metrics(
+            gpu_node.clone(),
+            NodeHeartbeatMetrics {
+                capacity_cpu: 192,
+                capacity_memory_mib: 262_144,
+                physical_cpu: 192,
+                physical_memory_mib: 262_144,
+                pool: "gpu-rollout".to_owned(),
+                capacity_gpus: 8,
+                gpu_vram_mib: 81_920,
+                surplus_telemetry: Some(gpu_open),
+                ..NodeHeartbeatMetrics::default()
+            },
+            1_000,
+        )
+        .expect("register gpu host");
+        cp.heartbeat_with_metrics(
+            cpu_node.clone(),
+            NodeHeartbeatMetrics {
+                capacity_cpu: 64,
+                capacity_memory_mib: 131_072,
+                physical_cpu: 64,
+                physical_memory_mib: 131_072,
+                pool: "cpu-only".to_owned(),
+                capacity_gpus: 0,
+                ..NodeHeartbeatMetrics::default()
+            },
+            1_000,
+        )
+        .expect("register cpu-only pool host");
+
+        // Primary GPU workload (`R`) and elastic CPU sandbox (`S-1`) co-locate on GPU host.
+        let mk_core_spec = |vcpu: u8, mem: u32| SandboxSpec {
+            image_ref: "rootfs.ext4".to_owned(),
+            vcpu_count: vcpu,
+            memory_mib: mem,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let r_key = SandboxKey::new("acme", SandboxId::new("r-primary").expect("id")).expect("k");
+        let r_policy = SandboxPolicy {
+            pool: "gpu-rollout".to_owned(),
+            gpu_count: 4,
+            ..SandboxPolicy::default()
+        };
+        let r_created = cp
+            .create_with_policy(
+                CreateRequest {
+                    key: r_key.clone(),
+                    spec: mk_core_spec(8, 16_384),
+                    idempotency_key: IdempotencyKey::new("cr-r").expect("idem"),
+                    now_unix_ms: 1_010,
+                },
+                r_policy,
+            )
+            .expect("create R");
+        let r_assigned = cp
+            .assign_node(
+                &r_key,
+                &gpu_node,
+                r_created.sandbox.revision,
+                IdempotencyKey::new("as-r").expect("idem"),
+            )
+            .expect("assign R");
+        cp.apply_node_event_at(
+            &r_key,
+            NodeEvent {
+                operation_id: r_assigned.operation_id,
+                sandbox: r_key.sandbox.as_str().to_owned(),
+                generation: r_assigned.generation,
+                fence_token: r_assigned.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            },
+            1_020,
+        )
+        .expect("R running");
+
+        let mk_surplus_policy = || SandboxPolicy {
+            pool: "gpu-rollout".to_owned(),
+            fallback_pools: vec!["cpu-only".to_owned()],
+            ..SandboxPolicy::default()
+        };
+
+        // First surplus sandbox S-1 (4 vCPU, 4096 MiB) fits strictly inside GPU host surplus.
+        let s1_key = SandboxKey::new("acme", SandboxId::new("s-1").expect("id")).expect("k");
+        let s1_created = cp
+            .create_with_policy(
+                CreateRequest {
+                    key: s1_key.clone(),
+                    spec: mk_core_spec(4, 4_096),
+                    idempotency_key: IdempotencyKey::new("cr-s1").expect("idem"),
+                    now_unix_ms: 1_030,
+                },
+                mk_surplus_policy(),
+            )
+            .expect("create s1");
+        let st = cp.state().expect("state");
+        let caps = st.node_capacities();
+        let s1_persisted = st.sandboxes.iter().find(|s| s.sandbox == "s-1").unwrap();
+        let picked_s1 = select_node_for_sandbox_from_narrow_inputs(
+            &caps,
+            &st.nodes,
+            s1_persisted,
+            None,
+            None,
+            None,
+            None,
+            1_040,
+            60_000,
+            SchedulerStrategy::LeastLoaded,
+            &[],
+            None,
+        )
+        .expect("select s1")
+        .expect("node for s1");
+        assert_eq!(
+            picked_s1.id, "gpu-host-1",
+            "S-1 should harvest open surplus on gpu-host-1"
+        );
+        let s1_assigned = cp
+            .assign_node(
+                &s1_key,
+                &gpu_node,
+                s1_created.sandbox.revision,
+                IdempotencyKey::new("as-s1").expect("idem"),
+            )
+            .expect("assign s1");
+        cp.apply_node_event_at(
+            &s1_key,
+            NodeEvent {
+                operation_id: s1_assigned.operation_id,
+                sandbox: s1_key.sandbox.as_str().to_owned(),
+                generation: s1_assigned.generation,
+                fence_token: s1_assigned.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            },
+            1_050,
+        )
+        .expect("s1 running");
+
+        // Second surplus sandbox S-2 exceeds GPU host's surplus cap (4 vCPU / 4096 MiB already
+        // consumed by S-1) and MUST automatically spill to `cpu-only` fallback pool even though
+        // gpu-host-1 still has >170 physical cores reserved for R!
+        let s2_key = SandboxKey::new("acme", SandboxId::new("s-2").expect("id")).expect("k");
+        let _ = cp
+            .create_with_policy(
+                CreateRequest {
+                    key: s2_key.clone(),
+                    spec: mk_core_spec(2, 2_048),
+                    idempotency_key: IdempotencyKey::new("cr-s2").expect("idem"),
+                    now_unix_ms: 1_060,
+                },
+                mk_surplus_policy(),
+            )
+            .expect("create s2");
+        let st2 = cp.state().expect("state2");
+        let caps2 = st2.node_capacities();
+        let s2_persisted = st2.sandboxes.iter().find(|s| s.sandbox == "s-2").unwrap();
+        let picked_s2 = select_node_for_sandbox_from_narrow_inputs(
+            &caps2,
+            &st2.nodes,
+            s2_persisted,
+            None,
+            None,
+            None,
+            None,
+            1_070,
+            60_000,
+            SchedulerStrategy::LeastLoaded,
+            &[],
+            None,
+        )
+        .expect("select s2")
+        .expect("spilled node for s2");
+        assert_eq!(
+            picked_s2.id, "cpu-pool-1",
+            "S-2 must automatically spill to CPU-only pool once GPU host surplus is full"
+        );
+
+        // Simulate GPU host crossing watermark / entering heavy CPU-offload mode:
+        // 1. New GPU request (`R2`) STILL schedules onto `gpu-host-1` (4 GPUs remain free),
+        // 2. Preemptive shedding plans migration of `s-1` onto `cpu-pool-1` with
+        //    `RebalanceReason::GpuHostSurplusPressure` while NEVER touching `r-primary`!
+        let gpu_offload = HostSurplusTelemetry {
+            posture: HostSurplusPosture::CpuOffloadBlocked,
+            ..gpu_open
+        };
+        cp.heartbeat_with_metrics(
+            gpu_node,
+            NodeHeartbeatMetrics {
+                capacity_cpu: 192,
+                capacity_memory_mib: 262_144,
+                physical_cpu: 192,
+                physical_memory_mib: 262_144,
+                pool: "gpu-rollout".to_owned(),
+                capacity_gpus: 8,
+                gpu_vram_mib: 81_920,
+                surplus_telemetry: Some(gpu_offload),
+                ..NodeHeartbeatMetrics::default()
+            },
+            1_100,
+        )
+        .expect("update gpu host posture to CpuOffloadBlocked");
+
+        let st3 = cp.state().expect("state3");
+        let caps3 = st3.node_capacities();
+        let r2_req = SchedulingRequirements {
+            tenant: "acme",
+            cpu_millicores: 8_000,
+            memory_mib: 16_384,
+            gpu_count: 2,
+            gpu_vram_mib: None,
+            gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
+            gpu_model: None,
+            min_cuda_driver: None,
+            isolation: IsolationRequirement::default(),
+            required_compat_class: None,
+            gpu_checkpoint_compat: None,
+            cloud_policy: None,
+            anti_affinity: None,
+            exclude_sandbox: None,
+        };
+        let chosen_gpu_node = select_node_for_requirements_from_capacities_and_peers(
+            &caps3,
+            None,
+            &r2_req,
+            1_110,
+            60_000,
+            SchedulerStrategy::LeastLoaded,
+            Some("gpu-rollout"),
+            &[],
+        )
+        .expect("primary GPU request still schedules on gpu-host-1");
+        assert_eq!(chosen_gpu_node.id, "gpu-host-1");
+
+        let plans = st3.plan_rebalance(&RebalanceConfig {
+            now_unix_ms: 1_120,
+            ..RebalanceConfig::default()
+        });
+        assert_eq!(plans.len(), 1, "only surplus sandbox s-1 should be shed");
+        assert_eq!(plans[0].migration.sandbox, "s-1");
+        assert_eq!(plans[0].migration.source_node, "gpu-host-1");
+        assert_eq!(plans[0].migration.target_node, "cpu-pool-1");
+        assert_eq!(plans[0].reason, RebalanceReason::GpuHostSurplusPressure);
+        assert_eq!(plans[0].reason.as_str(), "gpu_host_surplus_pressure");
+        assert_eq!(plans[0].action, RebalanceAction::Migrate);
+
+        // Busy-sandbox protection matrix under Overflowing vs CpuOffloadBlocked:
+        // 1. Mark s-1 busy via active_ingress_sandboxes on gpu-host-1.
+        // 2. Under Overflowing + protect_busy=true -> busy s-1 is protected (0 plans).
+        // 3. Under Overflowing + protect_busy=false -> busy s-1 IS shed (1 plan).
+        // 4. Under CpuOffloadBlocked + protect_busy=true -> busy s-1 IS shed (offload overrides).
+        let gpu_overflow = HostSurplusTelemetry {
+            posture: HostSurplusPosture::Overflowing,
+            ..gpu_open
+        };
+        cp.heartbeat_with_metrics(
+            NodeId::new("gpu-host-1").expect("id"),
+            NodeHeartbeatMetrics {
+                capacity_cpu: 192,
+                capacity_memory_mib: 262_144,
+                physical_cpu: 192,
+                physical_memory_mib: 262_144,
+                pool: "gpu-rollout".to_owned(),
+                capacity_gpus: 8,
+                gpu_vram_mib: 81_920,
+                active_ingress_sandboxes: vec!["s-1".to_owned()],
+                surplus_telemetry: Some(gpu_overflow),
+                ..NodeHeartbeatMetrics::default()
+            },
+            1_200,
+        )
+        .expect("heartbeat busy overflowing");
+        let st_busy_ov = cp.state().expect("state busy ov");
+        assert!(
+            st_busy_ov
+                .plan_rebalance(&RebalanceConfig {
+                    now_unix_ms: 1_210,
+                    protect_busy_sandboxes: true,
+                    ..RebalanceConfig::default()
+                })
+                .is_empty(),
+            "busy surplus sandbox must be protected under Overflowing when protect_busy_sandboxes=true"
+        );
+        let plans_busy_unprotected = st_busy_ov.plan_rebalance(&RebalanceConfig {
+            now_unix_ms: 1_210,
+            protect_busy_sandboxes: false,
+            ..RebalanceConfig::default()
+        });
+        assert_eq!(plans_busy_unprotected.len(), 1);
+        assert_eq!(plans_busy_unprotected[0].migration.sandbox, "s-1");
+
+        cp.heartbeat_with_metrics(
+            NodeId::new("gpu-host-1").expect("id"),
+            NodeHeartbeatMetrics {
+                capacity_cpu: 192,
+                capacity_memory_mib: 262_144,
+                physical_cpu: 192,
+                physical_memory_mib: 262_144,
+                pool: "gpu-rollout".to_owned(),
+                capacity_gpus: 8,
+                gpu_vram_mib: 81_920,
+                active_ingress_sandboxes: vec!["s-1".to_owned()],
+                surplus_telemetry: Some(gpu_offload),
+                ..NodeHeartbeatMetrics::default()
+            },
+            1_250,
+        )
+        .expect("heartbeat busy offload");
+        let st_busy_offload = cp.state().expect("state busy offload");
+        let plans_busy_offload = st_busy_offload.plan_rebalance(&RebalanceConfig {
+            now_unix_ms: 1_260,
+            protect_busy_sandboxes: true,
+            ..RebalanceConfig::default()
+        });
+        assert_eq!(
+            plans_busy_offload.len(),
+            1,
+            "CpuOffloadBlocked must shed busy surplus sandboxes even when protect_busy_sandboxes=true"
+        );
+
+        // Fallback & pool-filtering boundaries:
+        // - CPU-only node carrying malformed Overflowing telemetry must NEVER classify as GpuHostSurplusPressure.
+        // - GPU host under surplus pressure with only a peer GPU node + disallowed CPU pool must NOT migrate;
+        //   when Peer-only (allow_remote_park=false) it emits 0 plans, and when Auto (allow_remote_park=true)
+        //   it parks in remote object storage (`ParkInObjectStore`).
+        let mut cp_isolated = ControlPlane::new(MemoryStore::default());
+        let gpu_src = NodeId::new("gpu-src").expect("id");
+        let gpu_peer = NodeId::new("gpu-peer").expect("id");
+        let cpu_forbidden = NodeId::new("cpu-forbidden").expect("id");
+        cp_isolated
+            .heartbeat_with_metrics(
+                gpu_src.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 64,
+                    capacity_memory_mib: 65_536,
+                    physical_cpu: 64,
+                    physical_memory_mib: 65_536,
+                    pool: "gpu-rollout".to_owned(),
+                    capacity_gpus: 4,
+                    surplus_telemetry: Some(gpu_overflow),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                2_000,
+            )
+            .expect("gpu_src");
+        cp_isolated
+            .heartbeat_with_metrics(
+                gpu_peer,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 64,
+                    capacity_memory_mib: 65_536,
+                    physical_cpu: 64,
+                    physical_memory_mib: 65_536,
+                    pool: "gpu-rollout".to_owned(),
+                    capacity_gpus: 4,
+                    surplus_telemetry: Some(gpu_open),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                2_000,
+            )
+            .expect("gpu_peer");
+        cp_isolated
+            .heartbeat_with_metrics(
+                cpu_forbidden.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 64,
+                    capacity_memory_mib: 65_536,
+                    physical_cpu: 64,
+                    physical_memory_mib: 65_536,
+                    pool: "forbidden-pool".to_owned(),
+                    capacity_gpus: 0,
+                    // Defensive malformed telemetry on CPU-only node must never trigger GPU surplus shedding.
+                    surplus_telemetry: Some(gpu_overflow),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                2_000,
+            )
+            .expect("cpu_forbidden");
+
+        let iso_key = SandboxKey::new("acme", SandboxId::new("s-iso").expect("id")).expect("k");
+        let iso_created = cp_isolated
+            .create_with_policy(
+                CreateRequest {
+                    key: iso_key.clone(),
+                    spec: mk_core_spec(2, 1_024),
+                    idempotency_key: IdempotencyKey::new("cr-iso").expect("idem"),
+                    now_unix_ms: 2_010,
+                },
+                mk_surplus_policy(),
+            )
+            .expect("create iso");
+        let iso_as = cp_isolated
+            .assign_node(
+                &iso_key,
+                &gpu_src,
+                iso_created.sandbox.revision,
+                IdempotencyKey::new("as-iso").expect("idem"),
+            )
+            .expect("assign iso");
+        cp_isolated
+            .apply_node_event_at(
+                &iso_key,
+                NodeEvent {
+                    operation_id: iso_as.operation_id,
+                    sandbox: iso_key.sandbox.as_str().to_owned(),
+                    generation: iso_as.generation,
+                    fence_token: iso_as.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+                2_020,
+            )
+            .expect("iso running");
+
+        let cpu_sb_key =
+            SandboxKey::new("acme", SandboxId::new("cpu-only-sb").expect("id")).expect("k");
+        let cpu_sb_created = cp_isolated
+            .create_with_policy(
+                CreateRequest {
+                    key: cpu_sb_key.clone(),
+                    spec: mk_core_spec(2, 1_024),
+                    idempotency_key: IdempotencyKey::new("cr-cpus").expect("idem"),
+                    now_unix_ms: 2_030,
+                },
+                SandboxPolicy {
+                    pool: "forbidden-pool".to_owned(),
+                    ..SandboxPolicy::default()
+                },
+            )
+            .expect("create cpu_sb");
+        let cpu_sb_as = cp_isolated
+            .assign_node(
+                &cpu_sb_key,
+                &cpu_forbidden,
+                cpu_sb_created.sandbox.revision,
+                IdempotencyKey::new("as-cpus").expect("idem"),
+            )
+            .expect("assign cpu_sb");
+        cp_isolated
+            .apply_node_event_at(
+                &cpu_sb_key,
+                NodeEvent {
+                    operation_id: cpu_sb_as.operation_id,
+                    sandbox: cpu_sb_key.sandbox.as_str().to_owned(),
+                    generation: cpu_sb_as.generation,
+                    fence_token: cpu_sb_as.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+                2_040,
+            )
+            .expect("cpu_sb running");
+
+        let st_iso = cp_isolated.state().expect("st_iso");
+        assert!(
+            st_iso
+                .plan_rebalance(&RebalanceConfig {
+                    now_unix_ms: 2_050,
+                    migration_transport: MigrationTransport::Peer,
+                    ..RebalanceConfig::default()
+                })
+                .is_empty(),
+            "must neither migrate onto GPU peer nor disallowed CPU pool nor park when Peer-only"
+        );
+        let parked = st_iso.plan_rebalance(&RebalanceConfig {
+            now_unix_ms: 2_050,
+            migration_transport: MigrationTransport::Auto,
+            ..RebalanceConfig::default()
+        });
+        assert_eq!(
+            parked.len(),
+            1,
+            "only GPU-host surplus sandbox s-iso parks; CPU-only node with malformed telemetry is untouched"
+        );
+        assert_eq!(parked[0].migration.sandbox, "s-iso");
+        assert_eq!(parked[0].action, RebalanceAction::ParkInObjectStore);
+        assert_eq!(parked[0].reason, RebalanceReason::GpuHostSurplusPressure);
+
+        // Preempting node with `park_idle_on_preempting = false` and no migration target must NOT park
+        // (kills `reason == Preempting && config.park_idle_on_preempting` -> `||` mutant).
+        let mut cp_preempt_no_park = ControlPlane::new(MemoryStore::default());
+        let p_node = NodeId::new("spot-no-park").expect("id");
+        cp_preempt_no_park
+            .heartbeat_with_metrics(
+                p_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    pool: "default".to_owned(),
+                    preempting: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                3_000,
+            )
+            .expect("spot node");
+        let p_key = SandboxKey::new("acme", SandboxId::new("s-spot").expect("id")).expect("k");
+        let p_created = cp_preempt_no_park
+            .create_with_policy(
+                CreateRequest {
+                    key: p_key.clone(),
+                    spec: mk_core_spec(1, 512),
+                    idempotency_key: IdempotencyKey::new("cr-spot").expect("idem"),
+                    now_unix_ms: 3_010,
+                },
+                SandboxPolicy::default(),
+            )
+            .expect("create spot sb");
+        let p_as = cp_preempt_no_park
+            .assign_node(
+                &p_key,
+                &p_node,
+                p_created.sandbox.revision,
+                IdempotencyKey::new("as-spot").expect("idem"),
+            )
+            .expect("assign spot sb");
+        cp_preempt_no_park
+            .apply_node_event_at(
+                &p_key,
+                NodeEvent {
+                    operation_id: p_as.operation_id,
+                    sandbox: p_key.sandbox.as_str().to_owned(),
+                    generation: p_as.generation,
+                    fence_token: p_as.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+                3_020,
+            )
+            .expect("spot sb running");
+        assert!(
+            cp_preempt_no_park
+                .state()
+                .expect("st")
+                .plan_rebalance(&RebalanceConfig {
+                    now_unix_ms: 3_030,
+                    park_idle_on_preempting: false,
+                    migration_transport: MigrationTransport::Auto,
+                    ..RebalanceConfig::default()
+                })
+                .is_empty(),
+            "Preempting node must not park into object store when park_idle_on_preempting=false"
+        );
+
+        // Direct accounting check for NodeResourceUsage::record_active_sandbox.
+        let mut usage = NodeResourceUsage::default();
+        usage.record_active_sandbox(2, 1_024, &mk_surplus_policy(), 81_920);
+        assert_eq!(usage.allocated_surplus_cpu_millicores, 2_000);
+        assert_eq!(usage.allocated_surplus_memory_mib, 1_024);
+        assert_eq!(usage.allocated_gpus, 0);
+        usage.record_active_sandbox(
+            4,
+            8_192,
+            &SandboxPolicy {
+                gpu_count: 1,
+                gpu_vram_mib: Some(16_384),
+                ..SandboxPolicy::default()
+            },
+            81_920,
+        );
+        assert_eq!(usage.allocated_surplus_cpu_millicores, 2_000);
+        assert_eq!(usage.allocated_surplus_memory_mib, 1_024);
+        assert_eq!(usage.allocated_gpus, 0);
+        assert_eq!(usage.allocated_gpu_vram_mib, 16_384);
+        usage.record_active_sandbox(
+            4,
+            8_192,
+            &SandboxPolicy {
+                gpu_count: 2,
+                ..SandboxPolicy::default()
+            },
+            81_920,
+        );
+        assert_eq!(usage.allocated_gpus, 2);
+        assert_eq!(usage.active_sandboxes, 3);
     }
 }

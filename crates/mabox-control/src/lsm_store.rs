@@ -2655,6 +2655,7 @@ impl LsmStore {
                 cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
                 host_zram: metrics.host_zram,
+                surplus_telemetry: metrics.surplus_telemetry,
                 attestation_public_key: metrics
                     .attestation_public_key
                     .or(prev_attestation_public_key),

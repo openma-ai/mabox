@@ -2812,7 +2812,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, surplus_telemetry \
                  FROM mabox_nodes ORDER BY insert_order ASC",
                 &[],
             )
@@ -2849,7 +2849,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, surplus_telemetry \
                  FROM mabox_nodes \
                  WHERE pool = $1 AND node_role = 'cache_only' \
                  ORDER BY node_id ASC",
@@ -2886,7 +2886,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, surplus_telemetry \
                  FROM mabox_nodes ORDER BY insert_order ASC",
             )
             .await
@@ -2914,7 +2914,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, surplus_telemetry \
                  FROM mabox_nodes WHERE node_id = $1",
             )
             .await
@@ -2936,6 +2936,7 @@ impl NormalizedPostgresStore {
     /// # Errors
     ///
     /// Returns [`StoreError`] on DB query failure.
+    #[allow(clippy::too_many_lines)]
     pub async fn node_capacities_async(&self) -> Result<Vec<crate::NodeCapacityView>, StoreError> {
         let client = self.get_client().await?;
         let nodes_stmt = client
@@ -2946,7 +2947,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, surplus_telemetry \
                  FROM mabox_nodes ORDER BY insert_order ASC",
             )
             .await
@@ -2992,39 +2993,23 @@ impl NormalizedPostgresStore {
                 continue;
             }
             let per_gpu_vram = node_vram_by_id.get(&node_id).copied().unwrap_or(0);
-            let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0, 0, 0));
+            let entry = usage.entry(node_id).or_default();
             if active_resources {
-                let effective_millicores = policy
-                    .0
-                    .cpu_millicores
-                    .unwrap_or_else(|| u32::from(spec.0.vcpu_count).saturating_mul(1_000));
-                entry.0 = entry.0.saturating_add(u32::from(spec.0.vcpu_count));
-                entry.1 = entry.1.saturating_add(u64::from(effective_millicores));
-                entry.2 = entry.2.saturating_add(u64::from(spec.0.memory_mib));
-                if policy.0.gpu_vram_mib.is_none() {
-                    entry.3 = entry.3.saturating_add(u32::from(policy.0.gpu_count));
-                }
-                entry.4 =
-                    entry
-                        .4
-                        .saturating_add(mabox_core::fsm::node::effective_sandbox_gpu_vram_mib(
-                            policy.0.gpu_count,
-                            policy.0.gpu_vram_mib,
-                            per_gpu_vram,
-                        ));
-                entry.5 = entry.5.saturating_add(1);
+                entry.record_active_sandbox(
+                    spec.0.vcpu_count,
+                    spec.0.memory_mib,
+                    &policy.0,
+                    per_gpu_vram,
+                );
             }
             if blocks_drain {
-                entry.6 = entry.6.saturating_add(1);
+                entry.drain_blocking_sandboxes = entry.drain_blocking_sandboxes.saturating_add(1);
             }
         }
         Ok(nodes
             .iter()
             .map(|node| {
-                let node_usage = usage
-                    .get(&node.id)
-                    .copied()
-                    .unwrap_or((0, 0, 0, 0, 0, 0, 0));
+                let node_usage = usage.get(&node.id).copied().unwrap_or_default();
                 crate::build_node_capacity_view(node, node_usage)
             })
             .collect())
@@ -6597,6 +6582,8 @@ async fn sync_sequences(tx: &Transaction<'_>, state: &ControlState) -> Result<()
     Ok(())
 }
 
+// Requires live PostgreSQL `Transaction<'_>` (covered by fvdd-deep Postgres TCK).
+#[cfg_attr(mutants, mutants::skip)]
 #[allow(clippy::too_many_lines)]
 async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState, StoreError> {
     let meta = tx
@@ -6669,7 +6656,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
                 agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                 drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                 capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
+                cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, surplus_telemetry \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -7192,6 +7179,8 @@ async fn apply_idempotency_delta(
     Ok(())
 }
 
+// Requires live PostgreSQL `Transaction<'_>` (covered by fvdd-deep Postgres TCK).
+#[cfg_attr(mutants, mutants::skip)]
 #[allow(clippy::too_many_lines)]
 async fn apply_node_delta(
     tx: &Transaction<'_>,
@@ -7246,6 +7235,7 @@ async fn apply_node_delta(
         let availability_zone = crate::normalize_availability_zone(node.availability_zone.clone());
         let node_role = node.role.as_str();
         let host_zram = node.host_zram.as_ref().map(Json);
+        let surplus_telemetry = node.surplus_telemetry.as_ref().map(Json);
         let attestation_public_key = node.attestation_public_key.as_ref().map(Json);
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
@@ -7258,8 +7248,8 @@ async fn apply_node_delta(
                      drain_reason, drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
                      gpu_model, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, \
-                     availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36) \
+                     availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, surplus_telemetry, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -7295,6 +7285,7 @@ async fn apply_node_delta(
                      host_zram = EXCLUDED.host_zram, \
                      mesh_advertise_addr = EXCLUDED.mesh_advertise_addr, \
                      attestation_public_key = EXCLUDED.attestation_public_key, \
+                     surplus_telemetry = EXCLUDED.surplus_telemetry, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -7337,6 +7328,7 @@ async fn apply_node_delta(
                 &host_zram,
                 &mesh_advertise_addr,
                 &attestation_public_key,
+                &surplus_telemetry,
                 &insert_order,
             ],
         )
@@ -7700,6 +7692,11 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .ok()
             .flatten()
             .map(|v| v.0),
+        surplus_telemetry: row
+            .try_get::<_, Option<Json<crate::HostSurplusTelemetry>>>(35)
+            .ok()
+            .flatten()
+            .map(|v| v.0),
         attestation_public_key: row
             .try_get::<_, Option<Json<crate::AttestationPublicKey>>>(34)
             .ok()
@@ -7967,6 +7964,14 @@ mod tests {
             .build()
             .expect("tokio rt");
         assert!(rt.block_on(invalid.node_capacities_async()).is_err());
+        assert!(rt.block_on(invalid.list_nodes_async()).is_err());
+        assert!(rt.block_on(invalid.get_node_async("node-1")).is_err());
+        assert!(
+            rt.block_on(
+                invalid.list_healthy_cache_nodes_async("default", None, None, 1_000, 30_000)
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -110,6 +110,7 @@ fn empty_poll(node_id: &str, mesh_advertise_addr: Option<&str>) -> TypedNodePoll
         availability_zone: None,
         role: mabox_protocol::NodeRole::Compute,
         host_zram: None,
+        surplus_telemetry: None,
         attestation_public_key: None,
         in_flight_operation_ids: Vec::new(),
     }
@@ -383,6 +384,7 @@ impl ControlTransport for InProcessControlTransport {
                 availability_zone: request.availability_zone,
                 role: request.role,
                 host_zram: request.host_zram,
+                surplus_telemetry: request.surplus_telemetry,
                 attestation_public_key: None,
                 in_flight_operation_ids: request.in_flight_operation_ids,
             })
@@ -2333,6 +2335,8 @@ async fn local_mabox_dev_parity_and_adr014_service_internal_dns() {
         vfs_manager: None,
         peer_client_config: None,
         attestation_signer: None,
+        lifecycle_events: None,
+        surplus_controller: None,
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

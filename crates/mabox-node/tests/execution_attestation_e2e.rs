@@ -68,6 +68,7 @@ impl ControlTransport for InProcessTransport {
                     cuda_checkpoint_available: request.cuda_checkpoint_available,
                     trusted_tenant_scope: request.trusted_tenant_scope,
                     host_zram: request.host_zram,
+                    surplus_telemetry: request.surplus_telemetry,
                     attestation_public_key: request.attestation_public_key,
                     in_flight_operation_ids: request.in_flight_operation_ids,
                 })
@@ -214,6 +215,8 @@ fn build_worker_config(node_id: &str, signer: Arc<AttestationSigner>) -> Sharded
         vfs_manager: None,
         peer_client_config: None,
         attestation_signer: Some(signer),
+        lifecycle_events: None,
+        surplus_controller: None,
     }
 }
 

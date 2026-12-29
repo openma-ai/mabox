@@ -282,6 +282,7 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-control/src/lib.rs", "can_create_rollout_on_pool"),
         ("crates/mabox-control/src/lib.rs", "evaluate_checkpoint_delete_event"),
         ("crates/mabox-control/src/lib.rs", "evaluate_gpu_checkpoint_compat"),
+        ("crates/mabox-control/src/lib.rs", "evaluate_gpu_host_surplus_admission"),
         ("crates/mabox-control/src/checkpoints.rs", "evaluate_checkpoint_delete_pins"),
         ("crates/mabox-control/src/checkpoints.rs", "evaluate_checkpoint_resolvable"),
         ("crates/mabox-control/src/auth.rs", "mabox_core::fsm::policy::"),

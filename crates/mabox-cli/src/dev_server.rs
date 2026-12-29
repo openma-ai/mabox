@@ -277,6 +277,7 @@ impl ControlTransport for DirectControlTransport {
                     cuda_checkpoint_available: request.cuda_checkpoint_available,
                     trusted_tenant_scope: request.trusted_tenant_scope,
                     host_zram: request.host_zram,
+                    surplus_telemetry: request.surplus_telemetry,
                     attestation_public_key: request.attestation_public_key,
                     in_flight_operation_ids: request.in_flight_operation_ids,
                 },
@@ -811,6 +812,8 @@ pub async fn start_dev_server(
         vfs_manager: None,
         peer_client_config: None,
         attestation_signer: None,
+        lifecycle_events: None,
+        surplus_controller: None,
     };
     let (advertised_cpu, advertised_memory_mib) = compute_worker_advertised_capacity(
         &worker_config,

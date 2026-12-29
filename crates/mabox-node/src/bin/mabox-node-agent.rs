@@ -473,6 +473,7 @@ impl ControlTransport for HttpControlTransport {
             cuda_checkpoint_available: request.cuda_checkpoint_available,
             trusted_tenant_scope: request.trusted_tenant_scope,
             host_zram: request.host_zram,
+            surplus_telemetry: request.surplus_telemetry,
             attestation_public_key: request.attestation_public_key,
             in_flight_operation_ids: request.in_flight_operation_ids,
             live_sandboxes: request.live_sandboxes,
@@ -875,6 +876,14 @@ fn build_control_backend_runtime(
             if config.overcommit.max_allocated_memory_mib == 0 && initial_memory_mib > 0 {
                 config.overcommit.max_allocated_memory_mib = initial_memory_mib;
             }
+            if let Some(ctrl) = mabox_node::engine_kit::resolve_host_surplus_controller_from_env(
+                usize::try_from(physical_cpu).unwrap_or(1),
+                initial_memory_mib.max(1),
+                0,
+                overcommit.host_memory_reserve_mib,
+            ) {
+                config.surplus_partition = Some(ctrl.partition().clone());
+            }
             let profiles = config.profiles.clone();
             let ublk_ready = if config.ublk_lazy_rootfs {
                 let ready = mabox_ublk::probe_or_load_ublk_driver();
@@ -1149,6 +1158,14 @@ fn build_control_backend_runtime(
             cfg.default_rootfs_dir = env::var_os("MABOX_ROOTFS_DIR")
                 .map(PathBuf::from)
                 .or_else(|| host_report.linux_ns.rootfs_dir.clone());
+            if let Some(ctrl) = mabox_node::engine_kit::resolve_host_surplus_controller_from_env(
+                usize::try_from(physical_cpu).unwrap_or(1),
+                detected_mem.max(1),
+                capacity_gpus,
+                host_settings.overcommit.host_memory_reserve_mib,
+            ) {
+                cfg.surplus_partition = Some(ctrl.partition().clone());
+            }
             cfg.profiles = profiles.clone();
             if emit_banner {
                 eprintln!(
@@ -2240,6 +2257,20 @@ fn serve_control(
         env::var("MABOX_ALLOWED_ROOTFS_DIRS").ok().as_deref(),
     )
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    let lifecycle_events =
+        mabox_node::lifecycle_events::NodeLifecycleEventBus::with_default_capacity(node_id.clone());
+    let lifecycle_events_sock = mabox_node::engine_kit::parse_non_empty_env_path(env::var_os(
+        "MABOX_LIFECYCLE_EVENTS_SOCK",
+    ));
+    let surplus_controller = mabox_node::engine_kit::resolve_host_surplus_controller_from_env(
+        physical_cpu_usize,
+        explicit_capacity_memory_mib
+            .or_else(detect_local_host_memory_mib)
+            .or(fallback_memory_mib)
+            .unwrap_or(4_096),
+        capacity_gpus,
+        overcommit.host_memory_reserve_mib,
+    );
     let worker_config = ShardedWorkerConfig {
         node_id,
         pool: node_pool,
@@ -2311,6 +2342,8 @@ fn serve_control(
         vfs_manager: host_vfs_manager,
         peer_client_config: Some(peer_client_config),
         attestation_signer: None,
+        lifecycle_events: Some(Arc::clone(&lifecycle_events)),
+        surplus_controller,
     };
 
     install_shutdown_signal_handler();
@@ -2318,6 +2351,30 @@ fn serve_control(
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let lifecycle_event_server = lifecycle_events_sock.and_then(|sock_path| {
+        let _guard = rt.enter();
+        match mabox_node::lifecycle_events::start_local_lifecycle_event_server(
+            &sock_path,
+            Arc::clone(&lifecycle_events),
+            mabox_node::lifecycle_events::DEFAULT_SUBSCRIBER_WRITE_TIMEOUT,
+        ) {
+            Ok(handle) => {
+                tracing::info!(
+                    socket_path = %handle.socket_path().display(),
+                    "mabox-node-agent local lifecycle event stream listening"
+                );
+                Some(handle)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    socket_path = %sock_path.display(),
+                    error = %error,
+                    "failed to bind optional local lifecycle event socket"
+                );
+                None
+            }
+        }
+    });
     let listener_handles = Arc::new(StdMutex::new((
         peer_server_handle,
         metrics_server_handle,
@@ -2366,6 +2423,7 @@ fn serve_control(
     // Explicitly bound Tokio runtime teardown so an abandoned blocking HTTP
     // long-poll thread never delays SIGTERM exit past systemd TimeoutStopSec.
     rt.shutdown_timeout(Duration::from_secs(2));
+    drop(lifecycle_event_server);
     release_handover_listeners(&listener_handles);
     if let Some(mut worker) = otlp_telemetry_worker_handle.take() {
         worker.shutdown();
@@ -2879,6 +2937,8 @@ struct NodePollRequest {
     trusted_tenant_scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_zram: Option<HostZramStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    surplus_telemetry: Option<mabox_control::HostSurplusTelemetry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attestation_public_key: Option<mabox_control::AttestationPublicKey>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -5784,6 +5844,7 @@ MemAvailable:   12000000 kB
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
+            surplus_telemetry: None,
             attestation_public_key: None,
             in_flight_operation_ids: Vec::new(),
             live_sandboxes: None,
@@ -6277,6 +6338,7 @@ MemAvailable:   12000000 kB
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
+            surplus_telemetry: None,
             attestation_public_key: None,
             in_flight_operation_ids: Vec::new(),
             live_sandboxes: None,

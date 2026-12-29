@@ -111,6 +111,7 @@ fn empty_poll(node_id: &str, mesh_advertise_addr: Option<&str>) -> TypedNodePoll
         role: mabox_protocol::NodeRole::Compute,
         host_zram: None,
         surplus_telemetry: None,
+        rdma_topology_domain: None,
         attestation_public_key: None,
         in_flight_operation_ids: Vec::new(),
     }
@@ -385,6 +386,7 @@ impl ControlTransport for InProcessControlTransport {
                 role: request.role,
                 host_zram: request.host_zram,
                 surplus_telemetry: request.surplus_telemetry,
+                rdma_topology_domain: None,
                 attestation_public_key: None,
                 in_flight_operation_ids: request.in_flight_operation_ids,
             })

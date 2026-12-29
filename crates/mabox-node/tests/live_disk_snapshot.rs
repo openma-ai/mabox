@@ -124,6 +124,7 @@ impl ControlTransport for InProcessControlTransport {
                 role: request.role,
                 host_zram: request.host_zram,
                 surplus_telemetry: request.surplus_telemetry,
+                rdma_topology_domain: None,
                 mesh_advertise_addr: request.mesh_advertise_addr,
                 attestation_public_key: None,
                 in_flight_operation_ids: request.in_flight_operation_ids,

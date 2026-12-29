@@ -1106,6 +1106,8 @@ struct NodePollRequest {
     #[serde(default)]
     surplus_telemetry: Option<crate::HostSurplusTelemetry>,
     #[serde(default)]
+    rdma_topology_domain: Option<String>,
+    #[serde(default)]
     attestation_public_key: Option<crate::AttestationPublicKey>,
     #[serde(default)]
     reattach_mode: Option<String>,
@@ -1168,6 +1170,9 @@ impl NodePollRequest {
             trusted_tenant_scope: self.trusted_tenant_scope.clone(),
             host_zram: self.host_zram.clone(),
             surplus_telemetry: self.surplus_telemetry,
+            rdma_topology_domain: crate::normalize_rdma_topology_domain(
+                self.rdma_topology_domain.clone(),
+            ),
             attestation_public_key: self.attestation_public_key.clone(),
         }
     }
@@ -1682,6 +1687,7 @@ struct ServerRuntime {
     last_db_poll_at: LockFreeMap<String, Instant>,
     direct_activity: LockFreeMap<String, Arc<std::sync::Mutex<HashSet<String>>>>,
     services: crate::ServiceRegistryHub,
+    gang_jobs: crate::GangJobHub,
     restore_outcomes: LockFreeMap<(String, String), crate::RestoreOutcome>,
     cache_nodes_cache: LockFreeMap<(String, Option<String>), Vec<crate::CacheNodeInfo>>,
     attestation_keys: LockFreeMap<String, crate::AttestationPublicKey>,
@@ -1728,6 +1734,7 @@ impl Default for ServerRuntime {
             last_db_poll_at: LockFreeMap::new(),
             direct_activity: LockFreeMap::new(),
             services: crate::ServiceRegistryHub::new(),
+            gang_jobs: crate::GangJobHub::new(),
             restore_outcomes: LockFreeMap::new(),
             cache_nodes_cache: LockFreeMap::new(),
             attestation_keys: LockFreeMap::new(),
@@ -3311,6 +3318,7 @@ pub struct TypedNodePoll {
     pub trusted_tenant_scope: Option<String>,
     pub host_zram: Option<crate::HostZramStatus>,
     pub surplus_telemetry: Option<crate::HostSurplusTelemetry>,
+    pub rdma_topology_domain: Option<String>,
     pub attestation_public_key: Option<crate::AttestationPublicKey>,
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
@@ -3698,6 +3706,7 @@ impl ControlServer {
             trusted_tenant_scope: req.trusted_tenant_scope,
             host_zram: req.host_zram,
             surplus_telemetry: req.surplus_telemetry,
+            rdma_topology_domain: req.rdma_topology_domain,
             attestation_public_key: req.attestation_public_key,
             reattach_mode: req.reattach_mode,
             reattached_sandboxes: req
@@ -3761,6 +3770,7 @@ impl ControlServer {
             trusted_tenant_scope: base.trusted_tenant_scope,
             host_zram: base.host_zram,
             surplus_telemetry: base.surplus_telemetry,
+            rdma_topology_domain: base.rdma_topology_domain,
             attestation_public_key: base.attestation_public_key,
             reattach_mode: base.reattach_mode,
             reattached_sandboxes: base
@@ -5476,6 +5486,7 @@ impl ControlServer {
                         health_state: crate::ReplicaHealthState::Starting,
                         created_unix_ms: now_unix_ms,
                         last_active_unix_ms: now_unix_ms,
+                        gang_rank: None,
                     },
                     now_unix_ms,
                 )
@@ -8289,6 +8300,26 @@ impl ControlServer {
                 }
                 Err(error) => error_response(error),
             };
+        }
+        if method == "GET" && route_path == "/v1/jobs" {
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            let jobs = self.runtime.gang_jobs.list_jobs(tenant.as_deref());
+            return HttpResponse::json(200, serde_json::json!({ "jobs": jobs }));
+        }
+        if method == "POST" && route_path == "/v1/jobs" {
+            return self.handle_submit_batch_job(body, &principal);
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/jobs/")
+            && let Some(resp) = self
+                .handle_batch_job_subroute(method, rest, query, body, &principal)
+                .await
+        {
+            return resp;
         }
         if method == "GET" && route_path == "/v1/exchanges" {
             let tenant = match principal
@@ -12304,6 +12335,8 @@ impl ControlServer {
             isolation_class: crate::IsolationClass,
             #[serde(default)]
             health_state: crate::ReplicaHealthState,
+            #[serde(default)]
+            gang_rank: Option<u32>,
         }
         let req = match serde_json::from_slice::<UpsertReplicaBody>(body) {
             Ok(parsed) => parsed,
@@ -12346,10 +12379,314 @@ impl ControlServer {
             health_state: req.health_state,
             created_unix_ms: now,
             last_active_unix_ms: now,
+            gang_rank: req.gang_rank,
         };
         match self.svc_upsert_replica(rep, now).await {
             Ok(saved) => HttpResponse::json(200, &saved),
             Err(err) => error_response(err),
+        }
+    }
+
+    /// Exposes the in-process Multi-Node Gang & `Preemptible Batch Job` hub.
+    #[must_use]
+    pub fn gang_jobs(&self) -> &crate::GangJobHub {
+        &self.runtime.gang_jobs
+    }
+
+    fn handle_submit_batch_job(&self, body: &[u8], principal: &AuthPrincipal) -> HttpResponse {
+        let mut spec: mabox_protocol::BatchJobSpecWire = match serde_json::from_slice(body) {
+            Ok(s) => s,
+            Err(err) => return HttpResponse::error(400, format!("invalid batch job spec: {err}")),
+        };
+        let requested_tenant = if spec.tenant.trim().is_empty() {
+            None
+        } else {
+            Some(spec.tenant.as_str())
+        };
+        let tenant = match resolve_request_tenant(principal, requested_tenant) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        spec.tenant = tenant;
+        match self.runtime.gang_jobs.submit_job(spec, unix_now_ms()) {
+            Ok(job) => HttpResponse::json(200, serde_json::json!({ "job": job })),
+            Err(err) => error_response(err),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_batch_job_subroute(
+        &self,
+        method: &str,
+        rest: &str,
+        query: Option<&str>,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> Option<HttpResponse> {
+        #[derive(Default, Deserialize)]
+        struct JobTenantBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            #[serde(default)]
+            leader_bind_addr: Option<String>,
+            #[serde(default)]
+            expected_epoch: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct RankFailureBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            rank: u32,
+            #[serde(default)]
+            reason: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct EvacuateBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            trigger: mabox_core::fsm::gang_job::GangEvacuationTrigger,
+            target_ranks: Vec<u32>,
+            #[serde(default)]
+            reason: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct CheckpointShardBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            step: u64,
+            shard: mabox_protocol::GangCheckpointShardWire,
+            #[serde(default)]
+            storage_tier: mabox_core::fsm::gang_job::CheckpointStorageTier,
+        }
+
+        if !rest.is_empty() && !rest.contains('/') && method == "GET" {
+            let tenant =
+                match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return Some(HttpResponse::error(err.status_code(), err.message())),
+                };
+            return Some(match self.runtime.gang_jobs.get_job(&tenant, rest) {
+                Ok(job) => HttpResponse::json(200, serde_json::json!({ "job": job })),
+                Err(err) => error_response(err),
+            });
+        }
+        if method != "POST" {
+            return None;
+        }
+        let (job_id, action) = rest.split_once('/')?;
+        if job_id.is_empty() {
+            return None;
+        }
+        let now = unix_now_ms();
+        match action {
+            "schedule" | "hydrate" => {
+                let req: JobTenantBody = if body.is_empty() {
+                    JobTenantBody::default()
+                } else {
+                    match serde_json::from_slice(body) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return Some(HttpResponse::error(
+                                400,
+                                format!("invalid job {action} payload: {err}"),
+                            ));
+                        }
+                    }
+                };
+                let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return Some(HttpResponse::error(err.status_code(), err.message())),
+                };
+                let nodes = match self.repo.node_capacities().await {
+                    Ok(n) => n,
+                    Err(err) => return Some(error_response(ControlError::Store(err))),
+                };
+                let outcome = if action == "schedule" {
+                    self.runtime
+                        .gang_jobs
+                        .schedule_atomic_gang(&tenant, job_id, &nodes, now)
+                } else {
+                    self.runtime
+                        .gang_jobs
+                        .begin_hydrate(&tenant, job_id, &nodes, now)
+                };
+                Some(match outcome {
+                    Ok(out) => HttpResponse::json(200, out),
+                    Err(err) => error_response(err),
+                })
+            }
+            "start" | "complete-hydrate" => {
+                let req: JobTenantBody = if body.is_empty() {
+                    JobTenantBody::default()
+                } else {
+                    match serde_json::from_slice(body) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return Some(HttpResponse::error(
+                                400,
+                                format!("invalid job {action} payload: {err}"),
+                            ));
+                        }
+                    }
+                };
+                let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return Some(HttpResponse::error(err.status_code(), err.message())),
+                };
+                let res = if action == "start" {
+                    self.runtime
+                        .gang_jobs
+                        .mark_running(&tenant, job_id, req.leader_bind_addr, now)
+                } else {
+                    let epoch = req.expected_epoch.unwrap_or(1);
+                    self.runtime.gang_jobs.complete_hydrate(
+                        &tenant,
+                        job_id,
+                        epoch,
+                        req.leader_bind_addr,
+                        now,
+                    )
+                };
+                Some(match res {
+                    Ok((job, rank_envs)) => HttpResponse::json(
+                        200,
+                        serde_json::json!({ "job": job, "rank_envs": rank_envs }),
+                    ),
+                    Err(err) => error_response(err),
+                })
+            }
+            "rollback" | "complete" | "cancel" | "abort-evacuation" | "abort-hydrate" => {
+                let req: JobTenantBody = if body.is_empty() {
+                    JobTenantBody::default()
+                } else {
+                    match serde_json::from_slice(body) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return Some(HttpResponse::error(
+                                400,
+                                format!("invalid job {action} payload: {err}"),
+                            ));
+                        }
+                    }
+                };
+                let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return Some(HttpResponse::error(err.status_code(), err.message())),
+                };
+                let res = match action {
+                    "rollback" => self
+                        .runtime
+                        .gang_jobs
+                        .rollback_reservation(&tenant, job_id, now),
+                    "complete" => self
+                        .runtime
+                        .gang_jobs
+                        .complete_job_succeeded(&tenant, job_id, now),
+                    "cancel" => self.runtime.gang_jobs.cancel_job(&tenant, job_id, now),
+                    "abort-evacuation" => self.runtime.gang_jobs.abort_evacuation(
+                        &tenant,
+                        job_id,
+                        req.expected_epoch.unwrap_or(1),
+                        now,
+                    ),
+                    _ => self.runtime.gang_jobs.abort_hydrate(
+                        &tenant,
+                        job_id,
+                        req.expected_epoch.unwrap_or(1),
+                        now,
+                    ),
+                };
+                Some(match res {
+                    Ok(job) => HttpResponse::json(200, serde_json::json!({ "job": job })),
+                    Err(err) => error_response(err),
+                })
+            }
+            "rank-failure" => {
+                let req: RankFailureBody = match serde_json::from_slice(body) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return Some(HttpResponse::error(
+                            400,
+                            format!("invalid rank-failure payload: {err}"),
+                        ));
+                    }
+                };
+                let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return Some(HttpResponse::error(err.status_code(), err.message())),
+                };
+                let reason = req.reason.as_deref().unwrap_or("rank_died");
+                Some(
+                    match self
+                        .runtime
+                        .gang_jobs
+                        .report_rank_failure(&tenant, job_id, req.rank, reason, now)
+                    {
+                        Ok(out) => HttpResponse::json(200, out),
+                        Err(err) => error_response(err),
+                    },
+                )
+            }
+            "evacuate" => {
+                let req: EvacuateBody = match serde_json::from_slice(body) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return Some(HttpResponse::error(
+                            400,
+                            format!("invalid evacuate payload: {err}"),
+                        ));
+                    }
+                };
+                let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return Some(HttpResponse::error(err.status_code(), err.message())),
+                };
+                let reason = req
+                    .reason
+                    .unwrap_or_else(|| "explicit_gang_evacuate".to_owned());
+                Some(
+                    match self.runtime.gang_jobs.begin_evacuation(
+                        &tenant,
+                        job_id,
+                        req.trigger,
+                        req.target_ranks,
+                        reason,
+                        now,
+                    ) {
+                        Ok(job) => HttpResponse::json(200, serde_json::json!({ "job": job })),
+                        Err(err) => error_response(err),
+                    },
+                )
+            }
+            "checkpoint-shard" => {
+                let req: CheckpointShardBody = match serde_json::from_slice(body) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return Some(HttpResponse::error(
+                            400,
+                            format!("invalid checkpoint-shard payload: {err}"),
+                        ));
+                    }
+                };
+                let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return Some(HttpResponse::error(err.status_code(), err.message())),
+                };
+                Some(
+                    match self.runtime.gang_jobs.record_checkpoint_shard(
+                        &tenant,
+                        job_id,
+                        req.step,
+                        req.shard,
+                        req.storage_tier,
+                        now,
+                    ) {
+                        Ok(out) => HttpResponse::json(200, out),
+                        Err(err) => error_response(err),
+                    },
+                )
+            }
+            _ => None,
         }
     }
 
@@ -13695,6 +14032,7 @@ fn persisted_node_to_metrics(node: &crate::PersistedNode) -> NodeHeartbeatMetric
         trusted_tenant_scope: node.trusted_tenant_scope.clone(),
         host_zram: node.host_zram.clone(),
         surplus_telemetry: node.surplus_telemetry,
+        rdma_topology_domain: node.rdma_topology_domain.clone(),
         attestation_public_key: node.attestation_public_key.clone(),
     }
 }
@@ -16829,8 +17167,14 @@ async fn dispatch_repository_async(
                 let pool = normalize_pool_id(&req.pool).to_owned();
                 let node_id = req.node_id.clone();
                 let poll_now_ms = req.now_unix_ms;
+                let is_preempting = req.preempting;
                 match poll_node_with_orphan_reconcile_async(repo, config, runtime, req).await {
                     Ok(out) => {
+                        if is_preempting {
+                            let _ = runtime
+                                .gang_jobs
+                                .trigger_spot_preemption_for_node(&node_id, poll_now_ms);
+                        }
                         let cutoff = poll_now_ms.saturating_sub(EDGE_HEARTBEAT_TTL_MS);
                         let edge_tunnel_addrs =
                             match repo.list_healthy_edges(Some(&pool), cutoff).await {
@@ -16839,7 +17183,6 @@ async fn dispatch_repository_async(
                                     runtime.healthy_edge_tunnel_addrs(&pool, poll_now_ms)
                                 }
                             };
-                        let _ = &node_id;
                         HttpResponse::json(
                             200,
                             PollView {
@@ -18984,13 +19327,17 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
         || message.contains("cannot delete volume while attached")
         || message.contains("volume has already been deleted")
         || message.contains("not attached to this volume")
+        || message.contains("cannot split an active Gang")
+        || message.contains("batch job action invalid in phase")
+        || message.contains("non-preemptible")
         || message.contains("does not support required runtime compatibility class")
     {
         409
     } else if (message.starts_with("node ")
         || message.starts_with("exchange ")
         || message.starts_with("private network ")
-        || message.starts_with("volume "))
+        || message.starts_with("volume ")
+        || message.starts_with("batch job "))
         && message.ends_with(" was not found")
     {
         404
@@ -36306,6 +36653,695 @@ mod tests {
             Some(telemetry),
             "builder affinity update must preserve surplus_telemetry"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn http_batch_jobs_gang_placement_spot_evacuation_and_cross_node_hydrate_issue_234() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-gang-job-http-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut server = ControlServer::new(dir.join("state.json"));
+        server.config.api_token = Some("admin-secret-234".to_owned());
+        let admin_auth = "Bearer admin-secret-234";
+        assert_eq!(server.gang_jobs().list_jobs(None).len(), 0);
+
+        // Register 2 RDMA domains x 2 GPU nodes each via real /v1/node/poll.
+        for (id, domain, ip) in [
+            ("dom-a-0", "ib-dom-a", "10.30.0.1"),
+            ("dom-a-1", "ib-dom-a", "10.30.0.2"),
+            ("dom-b-0", "ib-dom-b", "10.40.0.1"),
+            ("dom-b-1", "ib-dom-b", "10.40.0.2"),
+        ] {
+            let poll = serde_json::to_vec(&serde_json::json!({
+                "node_id": id,
+                "pool": "gpu-pool",
+                "rdma_topology_domain": domain,
+                "availability_zone": "us-central1-a",
+                "mesh_advertise_addr": format!("{ip}:9292"),
+                "capacity_cpu": 64,
+                "capacity_memory_mib": 262_144,
+                "capacity_cpu_millicores": 64_000,
+                "capacity_gpus": 8,
+                "capabilities": ["rdma_passthrough"],
+                "now_unix_ms": 10_000,
+                "wait_ms": 0,
+            }))
+            .expect("poll json");
+            let r = server
+                .dispatch_async("POST", "/v1/node/poll", Some(admin_auth), &poll)
+                .await;
+            assert_eq!(r.status, 200);
+        }
+
+        // Submit 2-node RDMA Gang Batch Job (unauthenticated fails closed with 401).
+        let submit = serde_json::to_vec(&serde_json::json!({
+            "job_id": "sft-2n",
+            "tenant": "acme",
+            "image_ref": "/rootfs.ext4",
+            "vcpu_count": 8,
+            "memory_mib": 16_384,
+            "gpu_count": 8,
+            "pool": "gpu-pool",
+            "gang": {
+                "world_size": 2,
+                "topology_mode": "same_rdma_domain_required",
+                "rdma_required": true,
+                "master_port": 29_500
+            }
+        }))
+        .expect("submit json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs", None, &submit)
+                .await
+                .status,
+            401
+        );
+        let created = server
+            .dispatch_async("POST", "/v1/jobs", Some(admin_auth), &submit)
+            .await;
+        assert_eq!(created.status, 200);
+        assert_eq!(server.gang_jobs().list_jobs(None).len(), 1);
+
+        // Schedule atomically onto ib-dom-a and start.
+        let sched = server
+            .dispatch_async(
+                "POST",
+                "/v1/jobs/sft-2n/schedule",
+                Some(admin_auth),
+                br#"{"tenant":"acme"}"#,
+            )
+            .await;
+        assert_eq!(sched.status, 200);
+        let sched_json: serde_json::Value = serde_json::from_slice(&sched.body).unwrap();
+        assert_eq!(sched_json["plan"]["topology_domain"], "ib-dom-a");
+        assert_eq!(sched_json["rank_envs"]["0"]["MASTER_ADDR"], "10.30.0.1");
+
+        let started = server
+            .dispatch_async(
+                "POST",
+                "/v1/jobs/sft-2n/start",
+                Some(admin_auth),
+                br#"{"tenant":"acme"}"#,
+            )
+            .await;
+        assert_eq!(started.status, 200);
+
+        // Spot preemption notice on dom-a-1 via /v1/node/poll auto-evacuates the whole Gang!
+        let preempt_poll = serde_json::to_vec(&serde_json::json!({
+            "node_id": "dom-a-1",
+            "pool": "gpu-pool",
+            "rdma_topology_domain": "ib-dom-a",
+            "capacity_cpu": 64,
+            "capacity_memory_mib": 262_144,
+            "capacity_cpu_millicores": 64_000,
+            "capacity_gpus": 8,
+            "capabilities": ["rdma_passthrough"],
+            "preempting": true,
+            "now_unix_ms": 11_000,
+            "wait_ms": 0,
+        }))
+        .expect("preempt poll");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", Some(admin_auth), &preempt_poll)
+                .await
+                .status,
+            200
+        );
+        let after_spot_unauth = server
+            .dispatch_async("GET", "/v1/jobs/sft-2n?tenant=acme", None, b"")
+            .await;
+        assert_eq!(after_spot_unauth.status, 401);
+        let after_spot = server
+            .dispatch_async("GET", "/v1/jobs/sft-2n?tenant=acme", Some(admin_auth), b"")
+            .await;
+        assert_eq!(after_spot.status, 200);
+        let after_spot_json: serde_json::Value = serde_json::from_slice(&after_spot.body).unwrap();
+        assert_eq!(after_spot_json["job"]["phase"], "evacuating");
+
+        // Flush rank 0 & rank 1 shards -> atomic step_1.manifest.json commit -> Suspended.
+        for (rank, ch) in [(0u32, "a"), (1u32, "b")] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "tenant": "acme",
+                "step": 1,
+                "storage_tier": "tier2_write_back_nvme",
+                "shard": {
+                    "rank": rank,
+                    "digest_sha256": ch.repeat(64),
+                    "size_bytes": 1_048_576,
+                    "uri": format!("tier2://ring/sft-2n/step-1/rank-{rank}.bin")
+                }
+            }))
+            .unwrap();
+            let resp = server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/sft-2n/checkpoint-shard",
+                    Some(admin_auth),
+                    &body,
+                )
+                .await;
+            assert_eq!(resp.status, 200);
+        }
+
+        // Cross-node Hydrate onto healthy ib-dom-b -> complete-hydrate -> complete -> Succeeded!
+        let hyd = server
+            .dispatch_async(
+                "POST",
+                "/v1/jobs/sft-2n/hydrate",
+                Some(admin_auth),
+                br#"{"tenant":"acme"}"#,
+            )
+            .await;
+        assert_eq!(hyd.status, 200);
+        let hyd_json: serde_json::Value = serde_json::from_slice(&hyd.body).unwrap();
+        assert_eq!(hyd_json["plan"]["topology_domain"], "ib-dom-b");
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/sft-2n/complete-hydrate",
+                    Some(admin_auth),
+                    br#"{"tenant":"acme","expected_epoch":1}"#,
+                )
+                .await
+                .status,
+            200
+        );
+        let done = server
+            .dispatch_async(
+                "POST",
+                "/v1/jobs/sft-2n/complete",
+                Some(admin_auth),
+                br#"{"tenant":"acme"}"#,
+            )
+            .await;
+        assert_eq!(done.status, 200);
+        let done_json: serde_json::Value = serde_json::from_slice(&done.body).unwrap();
+        assert_eq!(done_json["job"]["phase"], "succeeded");
+        assert_eq!(done_json["job"]["epoch"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn http_batch_jobs_subroutes_error_codes_and_gang_service_replicas_issue_234() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-gang-job-subroutes-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut server = ControlServer::new(dir.join("state.json"));
+        server.config.api_token = Some("admin-secret-234".to_owned());
+        let admin_auth = "Bearer admin-secret-234";
+
+        for (id, domain, ip) in [
+            ("n-a0", "  ib-a ", "10.50.0.1"),
+            ("n-a1", "ib-a", "10.50.0.2"),
+        ] {
+            let poll = serde_json::to_vec(&serde_json::json!({
+                "node_id": id,
+                "pool": "gpu-pool",
+                "rdma_topology_domain": domain,
+                "availability_zone": "us-central1-a",
+                "mesh_advertise_addr": format!("{ip}:9292"),
+                "capacity_cpu": 32,
+                "capacity_memory_mib": 131_072,
+                "capacity_cpu_millicores": 32_000,
+                "capacity_gpus": 8,
+                "capabilities": ["rdma_passthrough"],
+                "now_unix_ms": 10_000,
+                "wait_ms": 0,
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/node/poll", Some(admin_auth), &poll)
+                    .await
+                    .status,
+                200
+            );
+        }
+
+        // Unauthenticated GET /v1/jobs -> 401; malformed POST /v1/jobs -> 400.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/jobs", None, b"")
+                .await
+                .status,
+            401
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs", Some(admin_auth), b"{bad")
+                .await
+                .status,
+            400
+        );
+
+        // Submit job with blank tenant -> resolves to default tenant ("default").
+        let default_tenant_job = serde_json::to_vec(&serde_json::json!({
+            "job_id": "job-def",
+            "tenant": "   ",
+            "image_ref": "/rootfs.ext4",
+            "vcpu_count": 4,
+            "memory_mib": 4096,
+            "gpu_count": 4,
+            "pool": "gpu-pool",
+            "gang": { "world_size": 2, "rdma_required": true }
+        }))
+        .unwrap();
+        let created_def = server
+            .dispatch_async("POST", "/v1/jobs", Some(admin_auth), &default_tenant_job)
+            .await;
+        assert_eq!(created_def.status, 200);
+        let created_def_json: serde_json::Value =
+            serde_json::from_slice(&created_def.body).unwrap();
+        assert_eq!(created_def_json["job"]["spec"]["tenant"], "default");
+
+        // Duplicate job -> 409; GET /v1/jobs lists job-def; unknown job -> 404.
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs", Some(admin_auth), &default_tenant_job)
+                .await
+                .status,
+            409
+        );
+        let list_resp = server
+            .dispatch_async("GET", "/v1/jobs?tenant=default", Some(admin_auth), b"")
+            .await;
+        assert_eq!(list_resp.status, 200);
+        let list_json: serde_json::Value = serde_json::from_slice(&list_resp.body).unwrap();
+        assert_eq!(list_json["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/jobs/missing", Some(admin_auth), b"")
+                .await
+                .status,
+            404
+        );
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/jobs/job-def", Some(admin_auth), b"")
+                .await
+                .status,
+            404
+        );
+        let empty_job_resp = server
+            .dispatch_async("POST", "/v1/jobs//schedule", Some(admin_auth), b"")
+            .await;
+        assert_eq!(empty_job_resp.status, 404);
+        assert!(
+            !String::from_utf8_lossy(&empty_job_resp.body).contains("batch job "),
+            "empty job_id must fall through to route-not-found, not job lookup"
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs/job-def/a/b", Some(admin_auth), b"")
+                .await
+                .status,
+            404
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs/job-def/bogus", Some(admin_auth), b"")
+                .await
+                .status,
+            404
+        );
+
+        // Schedule with empty body (uses default tenant), malformed body -> 400, rollback -> 200.
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-def/schedule",
+                    Some(admin_auth),
+                    b"{bad"
+                )
+                .await
+                .status,
+            400
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs/job-def/schedule", Some(admin_auth), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-def/rollback",
+                    Some(admin_auth),
+                    b"{bad"
+                )
+                .await
+                .status,
+            400
+        );
+        let rb = server
+            .dispatch_async("POST", "/v1/jobs/job-def/rollback", Some(admin_auth), b"")
+            .await;
+        assert_eq!(rb.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&rb.body).unwrap()["job"]["phase"],
+            "queued"
+        );
+
+        // Re-schedule, start (empty body & bad body), partial evacuate -> 409, whole-gang evacuate -> abort-evacuation -> running.
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs/job-def/schedule", Some(admin_auth), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs/job-def/start", Some(admin_auth), b"{bad")
+                .await
+                .status,
+            400
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs/job-def/start", Some(admin_auth), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-def/evacuate",
+                    Some(admin_auth),
+                    b"{bad"
+                )
+                .await
+                .status,
+            400
+        );
+        let split_evac = server
+            .dispatch_async(
+                "POST",
+                "/v1/jobs/job-def/evacuate",
+                Some(admin_auth),
+                br#"{"trigger":"spot_preemption","target_ranks":[1]}"#,
+            )
+            .await;
+        assert_eq!(split_evac.status, 409);
+
+        let whole_evac = server
+            .dispatch_async(
+                "POST",
+                "/v1/jobs/job-def/evacuate",
+                Some(admin_auth),
+                br#"{"trigger":"spot_preemption","target_ranks":[0,1]}"#,
+            )
+            .await;
+        assert_eq!(whole_evac.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&whole_evac.body).unwrap()["job"]["evacuation_reason"],
+            "explicit_gang_evacuate"
+        );
+        let ab_evac = server
+            .dispatch_async(
+                "POST",
+                "/v1/jobs/job-def/abort-evacuation",
+                Some(admin_auth),
+                br#"{"expected_epoch":1}"#,
+            )
+            .await;
+        assert_eq!(ab_evac.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ab_evac.body).unwrap()["job"]["phase"],
+            "running"
+        );
+
+        // Evacuate -> checkpoint-shard (bad JSON -> 400; 2 ranks -> Suspended) -> hydrate -> abort-hydrate -> hydrate -> bad-epoch complete-hydrate -> 409 -> good complete-hydrate -> rank-failure -> cancel.
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-def/evacuate",
+                    Some(admin_auth),
+                    br#"{"trigger":"spot_preemption","target_ranks":[0,1],"reason":"spot_30s"}"#,
+                )
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-def/checkpoint-shard",
+                    Some(admin_auth),
+                    b"{bad",
+                )
+                .await
+                .status,
+            400
+        );
+        for (rank, ch) in [(0u32, "c"), (1u32, "d")] {
+            let shard_body = serde_json::to_vec(&serde_json::json!({
+                "step": 1,
+                "shard": {
+                    "rank": rank,
+                    "digest_sha256": ch.repeat(64),
+                    "size_bytes": 4096,
+                    "uri": format!("tier2://ring/job-def/step-1/rank-{rank}.bin")
+                }
+            }))
+            .unwrap();
+            let resp = server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-def/checkpoint-shard",
+                    Some(admin_auth),
+                    &shard_body,
+                )
+                .await;
+            assert_eq!(resp.status, 200);
+            let parsed: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(parsed["manifest_committed"], rank == 1);
+        }
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs/job-def/hydrate", Some(admin_auth), b"")
+                .await
+                .status,
+            200
+        );
+        let ab_hyd = server
+            .dispatch_async(
+                "POST",
+                "/v1/jobs/job-def/abort-hydrate",
+                Some(admin_auth),
+                br#"{"expected_epoch":1}"#,
+            )
+            .await;
+        assert_eq!(ab_hyd.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ab_hyd.body).unwrap()["job"]["phase"],
+            "suspended"
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs/job-def/hydrate", Some(admin_auth), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-def/complete-hydrate",
+                    Some(admin_auth),
+                    br#"{"expected_epoch":99}"#,
+                )
+                .await
+                .status,
+            409
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-def/complete-hydrate",
+                    Some(admin_auth),
+                    br#"{"expected_epoch":1}"#,
+                )
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-def/rank-failure",
+                    Some(admin_auth),
+                    b"{bad"
+                )
+                .await
+                .status,
+            400
+        );
+        let rf = server
+            .dispatch_async(
+                "POST",
+                "/v1/jobs/job-def/rank-failure",
+                Some(admin_auth),
+                br#"{"rank":1}"#,
+            )
+            .await;
+        assert_eq!(rf.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&rf.body).unwrap()["job"]["phase"],
+            "suspended"
+        );
+        let cancelled = server
+            .dispatch_async("POST", "/v1/jobs/job-def/cancel", Some(admin_auth), b"")
+            .await;
+        assert_eq!(cancelled.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&cancelled.body).unwrap()["job"]["phase"],
+            "cancelled"
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs/job-def/schedule", Some(admin_auth), b"")
+                .await
+                .status,
+            409
+        );
+
+        // Non-preemptible job rejects evacuation with 409.
+        let pinned_job = serde_json::to_vec(&serde_json::json!({
+            "job_id": "job-pinned",
+            "tenant": "acme",
+            "image_ref": "/rootfs.ext4",
+            "preemptible": false,
+            "gpu_count": 2,
+            "pool": "gpu-pool",
+            "gang": { "world_size": 2 }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/jobs", Some(admin_auth), &pinned_job)
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-pinned/schedule",
+                    Some(admin_auth),
+                    br#"{"tenant":"acme"}"#,
+                )
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-pinned/start",
+                    Some(admin_auth),
+                    br#"{"tenant":"acme"}"#,
+                )
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/jobs/job-pinned/evacuate",
+                    Some(admin_auth),
+                    br#"{"tenant":"acme","trigger":"higher_priority_service","target_ranks":[0,1]}"#,
+                )
+                .await
+                .status,
+            409
+        );
+
+        // ServiceRouter HTTP replica registration with gang_rank routes strictly to rank=0.
+        server.config.preview_domain = "apps.mabox.dev".to_owned();
+        let svc_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "service_id": "moe-http",
+            "auth_mode": "public",
+            "revision": {
+                "revision_id": "rev-1",
+                "template_id": "tpl-moe",
+                "port": 8080
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/services", Some(admin_auth), &svc_body)
+                .await
+                .status,
+            200
+        );
+        for rank in 0..2u32 {
+            let rep_body = serde_json::to_vec(&serde_json::json!({
+                "tenant": "acme",
+                "revision_id": "rev-1",
+                "sandbox_id": format!("sb-http-r{rank}"),
+                "node_id": format!("n-a{rank}"),
+                "isolation_class": "micro_vm",
+                "health_state": "ready",
+                "gang_rank": rank
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async(
+                        "POST",
+                        "/v1/services/moe-http/replicas",
+                        Some(admin_auth),
+                        &rep_body,
+                    )
+                    .await
+                    .status,
+                200
+            );
+        }
+        let route_resp = server
+            .dispatch_async(
+                "GET",
+                "/v1/ingress/service-route?host=moe-http.acme.apps.mabox.dev",
+                Some(admin_auth),
+                b"",
+            )
+            .await;
+        assert_eq!(route_resp.status, 200);
+        let route_json: serde_json::Value = serde_json::from_slice(&route_resp.body).unwrap();
+        let routed_replicas = route_json["revisions"][0]["replicas"].as_array().unwrap();
+        assert_eq!(routed_replicas.len(), 1);
+        assert_eq!(routed_replicas[0]["sandbox_id"], "sb-http-r0");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

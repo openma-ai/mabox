@@ -710,6 +710,11 @@ pub struct ServiceReplica {
     pub health_state: ReplicaHealthState,
     pub created_unix_ms: u64,
     pub last_active_unix_ms: u64,
+    /// Optional Multi-Node Gang rank (`Some(0)` = Leader, `Some(r > 0)` = Worker,
+    /// `None` = standard single-node replica; Issue #234). `ServiceRouter` routes
+    /// external ingress traffic exclusively to `rank=0` (Leader) or non-Gang replicas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gang_rank: Option<u32>,
 }
 
 /// Wire endpoint for one replica included in [`ServiceRouteSnapshot`].
@@ -2201,6 +2206,7 @@ pub fn build_service_route_snapshot(
                 rep.tenant == svc.tenant
                     && rep.service_id == svc.service_id
                     && rep.revision_id == rev.revision_id
+                    && rep.gang_rank.is_none_or(|rank| rank == 0)
             })
             .map(|rep| ServiceReplicaEndpoint {
                 sandbox_id: rep.sandbox_id.clone(),
@@ -2400,6 +2406,7 @@ mod tests {
                 health_state: ReplicaHealthState::Ready,
                 created_unix_ms: 1_350,
                 last_active_unix_ms: 1_350,
+                gang_rank: None,
             },
             1_350,
         )
@@ -2560,6 +2567,7 @@ mod tests {
                     health_state: ReplicaHealthState::Ready,
                     created_unix_ms: 1_100,
                     last_active_unix_ms: 1_100,
+                    gang_rank: None,
                 },
                 1_100,
             )
@@ -2668,6 +2676,7 @@ mod tests {
                 health_state: ReplicaHealthState::Ready,
                 created_unix_ms: 1_000,
                 last_active_unix_ms: 1_000,
+                gang_rank: None,
             },
             1_000,
         )
@@ -2974,6 +2983,7 @@ mod tests {
                     health_state: ReplicaHealthState::Ready,
                     created_unix_ms: 1_000,
                     last_active_unix_ms: 10_000,
+                    gang_rank: None,
                 },
                 10_000,
             )
@@ -3165,6 +3175,7 @@ mod tests {
                     health_state: ReplicaHealthState::Ready,
                     created_unix_ms: 1_000,
                     last_active_unix_ms: 10_000,
+                    gang_rank: None,
                 },
                 10_000,
             )
@@ -3209,10 +3220,55 @@ mod tests {
                 health_state: ReplicaHealthState::Ready,
                 created_unix_ms: 1_000,
                 last_active_unix_ms: 10_000,
+                gang_rank: None,
             });
         }
         let plan_partial =
             idle_hub.compute_reconcile_plan_from_state(&snap_partial, || 1, 15_000, 5_000, 10_000);
         assert_eq!(plan_partial.drain.len(), 2);
+    }
+
+    #[test]
+    fn gang_service_routes_external_ingress_exclusively_to_leader_rank_zero_issue_234() {
+        let hub = ServiceRegistryHub::new();
+        let rev = sample_revision(
+            "acme",
+            "moe-infer",
+            "rev-1",
+            ServiceScalingPolicy::default(),
+        );
+        hub.upsert_service(
+            sample_service("acme", "moe-infer", "moe.acme.apps.mabox.dev"),
+            Some(rev),
+            1_000,
+        )
+        .expect("upsert service");
+        for rank in 0..4u32 {
+            hub.upsert_replica(
+                ServiceReplica {
+                    tenant: "acme".to_owned(),
+                    service_id: "moe-infer".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    sandbox_id: format!("sb-moe-rank-{rank}"),
+                    node_id: Some(format!("gpu-n{rank}")),
+                    isolation_class: IsolationClass::MicroVm,
+                    health_state: ReplicaHealthState::Ready,
+                    created_unix_ms: 1_000,
+                    last_active_unix_ms: 1_000,
+                    gang_rank: Some(rank),
+                },
+                1_000,
+            )
+            .expect("upsert rank replica");
+        }
+        // All 4 ranks are registered in service directory, yet ServiceRouter
+        // route snapshot exposes ONLY rank=0 (Leader) for external ingress.
+        assert_eq!(hub.list_replicas("acme", "moe-infer").len(), 4);
+        let route = hub
+            .resolve_service_route("moe.acme.apps.mabox.dev")
+            .expect("route snapshot");
+        assert_eq!(route.revisions.len(), 1);
+        assert_eq!(route.revisions[0].replicas.len(), 1);
+        assert_eq!(route.revisions[0].replicas[0].sandbox_id, "sb-moe-rank-0");
     }
 }

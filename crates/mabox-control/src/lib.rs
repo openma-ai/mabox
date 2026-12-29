@@ -40,6 +40,7 @@ pub mod auth;
 pub mod autoscaler;
 pub mod checkpoints;
 pub mod exchanges;
+pub mod gang_jobs;
 pub mod harness;
 pub mod http_client;
 pub mod http_server;
@@ -101,6 +102,10 @@ pub use exchanges::{
     apply_create_exchange, apply_seal_pack, build_exchange_ranges_response, normalize_hex_sha256,
     resolve_pack_peer_hints, resolve_pack_peer_hints_in_az, validate_exchange_id,
     validate_pack_or_barrier_id,
+};
+pub use gang_jobs::{
+    GangCoupledFailureOutcome, GangJobHub, GangScheduleOutcome, GangShardCommitOutcome,
+    SpotJobEvacuationPlan,
 };
 pub use harness::{
     DEFAULT_HARNESS_BIN_REL_PATH, DEFAULT_HARNESS_MOUNT_PATH, HarnessCatalog, HarnessManifest,
@@ -5680,6 +5685,9 @@ impl ControlStore for MemoryStore {
             existing.trusted_tenant_scope = metrics.trusted_tenant_scope;
             existing.host_zram = metrics.host_zram;
             existing.surplus_telemetry = metrics.surplus_telemetry;
+            if let Some(domain) = normalize_rdma_topology_domain(metrics.rdma_topology_domain) {
+                existing.rdma_topology_domain = Some(domain);
+            }
             if let Some(pk) = metrics.attestation_public_key {
                 existing.attestation_public_key = Some(pk.clone());
                 upsert_attestation_key_in_vec(&mut self.state.attestation_keys, pk);
@@ -5734,6 +5742,7 @@ impl ControlStore for MemoryStore {
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
                 host_zram: metrics.host_zram,
                 surplus_telemetry: metrics.surplus_telemetry,
+                rdma_topology_domain: normalize_rdma_topology_domain(metrics.rdma_topology_domain),
                 attestation_public_key,
                 unexpected_restart_count: 0,
                 last_unexpected_restart_unix_ms: None,
@@ -6411,10 +6420,27 @@ pub struct NodeHeartbeatMetrics {
     /// Optional single-host `R + S` surplus oversubscription partition telemetry (Issue #235).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surplus_telemetry: Option<HostSurplusTelemetry>,
+    /// Optional RDMA / switch fabric topology domain for atomic Multi-Node Gang
+    /// placement (Issue #234; falls back to `availability_zone` when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma_topology_domain: Option<String>,
     /// Optional host Ed25519 public key advertised for verifying execution and
     /// checkpoint attestation receipts (NEVER contains private key material).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation_public_key: Option<AttestationPublicKey>,
+}
+
+/// Normalizes an optional RDMA / switch topology domain label (trimmed non-empty).
+#[must_use]
+pub fn normalize_rdma_topology_domain(raw: Option<String>) -> Option<String> {
+    raw.and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
 }
 
 impl Default for NodeHeartbeatMetrics {
@@ -6451,6 +6477,7 @@ impl Default for NodeHeartbeatMetrics {
             trusted_tenant_scope: None,
             host_zram: None,
             surplus_telemetry: None,
+            rdma_topology_domain: None,
             attestation_public_key: None,
         }
     }
@@ -6524,6 +6551,8 @@ pub struct PersistedNode {
     pub host_zram: Option<HostZramStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surplus_telemetry: Option<HostSurplusTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma_topology_domain: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation_public_key: Option<AttestationPublicKey>,
     /// Cumulative unexpected restarts / fail-closed reattach count persisted
@@ -6615,6 +6644,8 @@ pub struct NodeCapacityView {
     pub pool: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub availability_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma_topology_domain: Option<String>,
     #[serde(default, skip_serializing_if = "NodeRole::is_default")]
     pub role: NodeRole,
     pub last_heartbeat_unix_ms: u64,
@@ -7479,6 +7510,7 @@ pub(crate) fn build_node_capacity_view(
         id: node.id.clone(),
         pool: node.pool_id().to_owned(),
         availability_zone: node.availability_zone.clone(),
+        rdma_topology_domain: node.rdma_topology_domain.clone(),
         role: node.role,
         last_heartbeat_unix_ms: node.last_heartbeat_unix_ms,
         capacity_cpu: node.capacity_cpu,
@@ -11544,6 +11576,11 @@ pub enum ControlError {
         volume_id: String,
     },
     VolumeConflict(String),
+    JobNotFound {
+        tenant: String,
+        job_id: String,
+    },
+    JobConflict(String),
     NodeNotFound(NodeId),
     IdempotencyConflict,
     RevisionConflict {
@@ -11571,6 +11608,7 @@ impl fmt::Display for ControlError {
             Self::InvalidIdentity(message)
             | Self::InvalidSpec(message)
             | Self::VolumeConflict(message)
+            | Self::JobConflict(message)
             | Self::InvalidNodeState(message) => formatter.write_str(message),
             Self::AlreadyExists(key) => write!(formatter, "sandbox {} already exists", key.sandbox),
             Self::NotFound(key) => write!(formatter, "sandbox {} was not found", key.sandbox),
@@ -11584,6 +11622,9 @@ impl fmt::Display for ControlError {
             ),
             Self::VolumeNotFound { tenant, volume_id } => {
                 write!(formatter, "volume {tenant}/{volume_id} was not found")
+            }
+            Self::JobNotFound { tenant, job_id } => {
+                write!(formatter, "batch job {tenant}/{job_id} was not found")
             }
             Self::NodeNotFound(node) => write!(formatter, "node {node} was not found"),
             Self::IdempotencyConflict => {
@@ -12097,6 +12138,11 @@ impl<S: ControlStore> ControlPlane<S> {
                     .clone_from(&metrics.trusted_tenant_scope);
                 existing.host_zram.clone_from(&metrics.host_zram);
                 existing.surplus_telemetry = metrics.surplus_telemetry;
+                if let Some(domain) =
+                    normalize_rdma_topology_domain(metrics.rdma_topology_domain.clone())
+                {
+                    existing.rdma_topology_domain = Some(domain);
+                }
                 if let Some(pk) = &metrics.attestation_public_key {
                     existing.attestation_public_key = Some(pk.clone());
                     upsert_attestation_key_in_vec(&mut state.attestation_keys, pk.clone());
@@ -12149,6 +12195,9 @@ impl<S: ControlStore> ControlPlane<S> {
                     trusted_tenant_scope: metrics.trusted_tenant_scope.clone(),
                     host_zram: metrics.host_zram.clone(),
                     surplus_telemetry: metrics.surplus_telemetry,
+                    rdma_topology_domain: normalize_rdma_topology_domain(
+                        metrics.rdma_topology_domain.clone(),
+                    ),
                     attestation_public_key: metrics.attestation_public_key.clone(),
                     unexpected_restart_count: 0,
                     last_unexpected_restart_unix_ms: None,

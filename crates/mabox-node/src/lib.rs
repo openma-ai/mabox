@@ -63,6 +63,7 @@ pub mod egress_proxy;
 pub mod engine_kit;
 pub mod evacuate_hydrate;
 pub mod exchange_vfs;
+pub mod gang_checkpoint;
 mod gvisor;
 pub mod isolate;
 pub mod lazy_erofs;

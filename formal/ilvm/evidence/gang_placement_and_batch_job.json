@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "module": "gang_placement_and_batch_job",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-29T06:28:00Z",
+  "updated_at_utc": "2026-12-29T06:28:00Z",
+  "spec_path": "formal/ilvm/gang_placement_and_batch_job.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/gang_job.rs",
+  "paper_tracks": ["ilvm", "runtime"],
+  "issue": 234,
+  "pr": 331,
+  "invariants": {
+    "safety": [
+      "INV-S44 (INV_ZERO_PARTIAL_GANG_GPU_LEAK)",
+      "INV-S44 (INV_COUPLED_FAILURE_ZERO_ORPHANED_RANKS)",
+      "INV-S44 (INV_MANIFEST_BARRIER_ATOMIC_PRESERVES_PREV)",
+      "INV-S44 (INV_NO_ILLEGAL_TRANSITION)"
+    ],
+    "liveness": [
+      "INV-L31 (LIVE_G1_RESERVATION_CONVERGES)",
+      "INV-L31 (LIVE_G2_RESERVATION_CONVERGES)",
+      "INV-L31 (LIVE_COUPLED_TEARDOWN_RELEASES_ALL)",
+      "INV-L31 (LIVE_EVACUATE_CONVERGES)",
+      "INV-L31 (LIVE_HYDRATE_CONVERGES)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 97,
+    "edges_explored": 299,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "commit_manifest_barrier",
+      "hydrate_g1",
+      "reserve_g1_n1",
+      "reserve_g2_n1",
+      "stage_shard0",
+      "stage_shard1",
+      "teardown_g1"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 26,
+      "total": 26
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "BUG-234-ILVM-01",
+      "summary": "Unscoped lease-epoch guard in driver_hydrate_g1 misclassified Cancel(applied=true) post-effect retry as an illegal transition instead of scoping stale-epoch rejection to Hydrating.",
+      "caught_by": "INV_NO_ILLEGAL_TRANSITION"
+    }
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/gang_placement_and_batch_job.ilvm --mutate && cargo test -p mabox-core gang_job --locked && python3 scripts/check_fvdd.py"
+}

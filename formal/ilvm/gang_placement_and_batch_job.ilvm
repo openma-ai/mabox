@@ -1,0 +1,527 @@
+// First-Principles ILVM v1.0 specification: Multi-Node Gang (LeaderWorkerSet)
+// Atomic Topology-Domain Placement, Coupled Failure Semantics, and Preemptible
+// Batch Job Spot 30s Evacuation with Atomic Multi-Rank Manifest Barrier
+// (Issue #234, INV-S44 / INV-L31).
+//
+// Proves all mandatory safety & liveness invariants:
+//   1. INV_GANG_ATOMIC_ZERO_LEAK: Under concurrent competing 2-node Gang
+//      requests (`g1`, `g2`) sharing a 2-node RDMA topology domain (`n0`, `n1`),
+//      canonical ordered reservation (`n0` before `n1`) + all-or-nothing
+//      rollback guarantees exact GPU slot conservation
+//      (`n0_free + g1_h0 + g2_h0 == 1 && n1_free + g1_h1 + g2_h1 == 1`),
+//      zero circular-wait deadlock (`!(g1_h0 == 1 && g2_h1 == 1)`),
+//      all-or-nothing `Active` ownership, and zero held GPUs in
+//      `Idle | Suspended | Succeeded | Failed`.
+//   2. INV_COUPLED_FAILURE_NO_ORPHANS: Whenever Leader (`rank0`) or Worker
+//      (`rank1`) dies, the Gang immediately leaves `Active` into `Failing`
+//      and tears down any surviving sibling rank; no orphaned worker rank
+//      ever remains live while the Gang is `Active` with a dead sibling or
+//      in any non-executing phase, and active Gangs are never partially split.
+//   3. INV_ATOMIC_MANIFEST_BARRIER: Resumable `committed_step` (`step_N.manifest.json`)
+//      advances ONLY after ALL ranks stage verified shards and the atomic
+//      barrier commits (`manifest_acked => manifest_written`); crash/timeout
+//      of any rank mid-checkpoint discards partial shards and leaves
+//      `step_{N-1}` intact and readable.
+//   4. INV_NO_ILLEGAL_TRANSITION: Every flow enforces strict preconditions
+//      and post-effect driver commit soundness (`ever_illegal_transition == false`).
+//   5. Liveness (`LIVE_G1_RESERVATION_CONVERGES`, `LIVE_G2_RESERVATION_CONVERGES`,
+//      `LIVE_FAILURE_TEARDOWN_CONVERGES`, `LIVE_EVACUATION_CONVERGES`,
+//      `LIVE_HYDRATION_CONVERGES`): Every in-flight reservation, failure
+//      teardown, Spot evacuation, and cross-node hydration settles cleanly
+//      without deadlock or leaked GPUs.
+
+module gang_placement_and_batch_job version 1
+
+type GangPhase = enum {
+  Idle,
+  Reserving,
+  Active,
+  Failing,
+  Evacuating,
+  Suspended,
+  Hydrating,
+  Succeeded,
+  Failed
+}
+
+state GangAndBatchJobCluster {
+  // 2-node RDMA topology domain GPU slots (1 GPU per node).
+  n0_free: u64 = 1,
+  n1_free: u64 = 1,
+
+  // Primary Preemptible Batch Job Gang (world_size = 2).
+  g1_phase: GangPhase = Idle,
+  g1_h0: u64 = 0,
+  g1_h1: u64 = 0,
+
+  // Competing concurrent Gang request (world_size = 2) contending on same domain.
+  g2_phase: GangPhase = Idle,
+  g2_h0: u64 = 0,
+  g2_h1: u64 = 0,
+
+  // Per-rank liveness for Gang 1 (rank 0 = Leader, rank 1 = Worker).
+  rank0_live: bool = false,
+  rank1_live: bool = false,
+
+  // Multi-rank checkpoint staging for atomic step_N.manifest.json barrier.
+  shard0_staged: bool = false,
+  shard1_staged: bool = false,
+
+  // Monotonic committed step (0 = initial, 1 = step_1.manifest.json committed)
+  // and monotonic lease epoch (1..=2) fencing stale source ranks on Hydrate.
+  monotonic committed_step: u64 = 0,
+  monotonic lease_epoch: u64 = 1,
+
+  // Effect-vs-ack soundness witnesses.
+  manifest_written: bool = false,
+  manifest_acked: bool = false,
+  hydrate_written: bool = false,
+  hydrate_acked: bool = false,
+
+  // Safety violation latches (must remain false in every reachable state).
+  ever_corrupt_manifest: bool = false,
+  ever_stale_epoch: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  // Atomically acquires node 1 for Gang 1 after node 0 is already reserved.
+  mutating driver_reserve_g1_n1() -> ()
+    apply {
+      if g1_phase == Reserving && g1_h0 == 1 && g1_h1 == 0 && n1_free == 1 {
+        n1_free = 0;
+        g1_h1 = 1;
+        rank0_live = true;
+        rank1_live = true;
+        g1_phase = Active;
+      }
+    };
+
+  // Atomically acquires node 1 for competing Gang 2 after node 0 is already reserved.
+  mutating driver_reserve_g2_n1() -> ()
+    apply {
+      if g2_phase == Reserving && g2_h0 == 1 && g2_h1 == 0 && n1_free == 1 {
+        n1_free = 0;
+        g2_h1 = 1;
+        g2_phase = Active;
+      }
+    };
+
+  // Coupled failure teardown: kills any surviving sibling rank and releases all GPUs.
+  mutating driver_teardown_g1() -> ()
+    apply {
+      if g1_phase == Failing {
+        rank0_live = false;
+        rank1_live = false;
+        shard0_staged = false;
+        shard1_staged = false;
+        n0_free = n0_free + g1_h0;
+        n1_free = n1_free + g1_h1;
+        g1_h0 = 0;
+        g1_h1 = 0;
+        g1_phase = Failed;
+      }
+    };
+
+  // Rank 0 flushes its checkpoint shard to Tier-2 WriteBack NVMe Ring.
+  mutating driver_stage_shard0() -> ()
+    apply {
+      if g1_phase == Evacuating && shard0_staged == false && rank0_live == true && rank1_live == true {
+        shard0_staged = true;
+      }
+    };
+
+  // Rank 1 flushes its checkpoint shard to Tier-2 WriteBack NVMe Ring.
+  mutating driver_stage_shard1() -> ()
+    apply {
+      if g1_phase == Evacuating && shard0_staged == true && shard1_staged == false && rank0_live == true && rank1_live == true {
+        shard1_staged = true;
+      }
+    };
+
+  // Atomic multi-rank manifest barrier commit (step_N.manifest.json) + whole-Gang suspend.
+  mutating driver_commit_manifest_and_suspend(expected_epoch: u64) -> ()
+    apply {
+      if g1_phase == Evacuating && committed_step == 0 {
+        if expected_epoch != lease_epoch {
+          ever_stale_epoch = true;
+        } else {
+          if shard0_staged != true || shard1_staged != true {
+            ever_corrupt_manifest = true;
+          } else {
+            committed_step = 1;
+            manifest_written = true;
+            shard0_staged = false;
+            shard1_staged = false;
+            rank0_live = false;
+            rank1_live = false;
+            n0_free = n0_free + g1_h0;
+            n1_free = n1_free + g1_h1;
+            g1_h0 = 0;
+            g1_h1 = 0;
+            g1_phase = Suspended;
+          }
+        }
+      }
+    };
+
+  // Whole-Gang Hydrate from committed step_N.manifest.json, advancing monotonic lease_epoch.
+  mutating driver_hydrate_g1(expected_epoch: u64) -> ()
+    apply {
+      if g1_phase == Hydrating && committed_step == 1 && lease_epoch == 1 && g1_h0 == 1 && g1_h1 == 1 {
+        if expected_epoch != lease_epoch {
+          ever_stale_epoch = true;
+        } else {
+          lease_epoch = 2;
+          rank0_live = true;
+          rank1_live = true;
+          hydrate_written = true;
+          g1_phase = Active;
+        }
+      }
+    };
+}
+
+invariant INV_GANG_ATOMIC_ZERO_LEAK "Exact GPU conservation, zero circular-wait deadlock, all-or-nothing Active placement, and zero leaked GPUs" {
+  n0_free <= 1 &&
+  n1_free <= 1 &&
+  g1_h0 <= 1 &&
+  g1_h1 <= 1 &&
+  g2_h0 <= 1 &&
+  g2_h1 <= 1 &&
+  n0_free + g1_h0 + g2_h0 == 1 &&
+  n1_free + g1_h1 + g2_h1 == 1 &&
+  !(g1_h0 == 1 && g2_h1 == 1) &&
+  !(g2_h0 == 1 && g1_h1 == 1) &&
+  (g1_phase == Active => g1_h0 == 1 && g1_h1 == 1) &&
+  (g1_phase == Evacuating => g1_h0 == 1 && g1_h1 == 1) &&
+  (g1_phase == Hydrating => g1_h0 == 1 && g1_h1 == 1) &&
+  ((g1_phase == Idle || g1_phase == Suspended || g1_phase == Succeeded || g1_phase == Failed) => g1_h0 == 0 && g1_h1 == 0) &&
+  (g2_phase == Active => g2_h0 == 1 && g2_h1 == 1) &&
+  (g2_phase == Idle => g2_h0 == 0 && g2_h1 == 0)
+}
+
+invariant INV_COUPLED_FAILURE_NO_ORPHANS "Zero orphaned Active worker ranks after Leader or sibling death and zero live ranks in non-running phases" {
+  (g1_phase == Active => rank0_live == true && rank1_live == true) &&
+  (g1_phase == Evacuating => rank0_live == true && rank1_live == true) &&
+  (g1_phase == Failing => (rank0_live == false || rank1_live == false)) &&
+  ((g1_phase == Idle || g1_phase == Reserving || g1_phase == Suspended || g1_phase == Hydrating || g1_phase == Succeeded || g1_phase == Failed) => rank0_live == false && rank1_live == false)
+}
+
+invariant INV_ATOMIC_MANIFEST_BARRIER "Resumable manifest step commits only when all K rank shards succeed and monotonic epoch fences stale Hydrate" {
+  ever_corrupt_manifest == false &&
+  ever_stale_epoch == false &&
+  committed_step <= 1 &&
+  lease_epoch >= 1 &&
+  lease_epoch <= 2 &&
+  (g1_phase == Suspended => committed_step == 1 && manifest_written == true) &&
+  (g1_phase == Hydrating => committed_step == 1) &&
+  (g1_phase != Evacuating => shard0_staged == false && shard1_staged == false) &&
+  (shard1_staged == true => shard0_staged == true) &&
+  (manifest_acked == true => manifest_written == true && committed_step == 1) &&
+  (hydrate_acked == true => hydrate_written == true && lease_epoch == 2)
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "All Gang and Batch Job flows enforce strict preconditions and post-effect driver soundness" {
+  ever_illegal_transition == false
+}
+
+eventually strong_fair LIVE_G1_RESERVATION_CONVERGES "Every in-flight Gang 1 reservation settles cleanly to Active or rolled-back Idle" {
+  g1_phase == Reserving ~> g1_phase != Reserving
+}
+
+eventually strong_fair LIVE_G2_RESERVATION_CONVERGES "Every in-flight Gang 2 reservation settles cleanly to Active or rolled-back Idle" {
+  g2_phase == Reserving ~> g2_phase != Reserving
+}
+
+eventually strong_fair LIVE_FAILURE_TEARDOWN_CONVERGES "Every Failing Gang tears down surviving sibling ranks cleanly to Failed with zero leaked GPUs" {
+  g1_phase == Failing ~> g1_phase == Failed
+}
+
+eventually strong_fair LIVE_EVACUATION_CONVERGES "Every Spot 30s Evacuation settles cleanly to Suspended or Failing without wedged shards" {
+  g1_phase == Evacuating ~> (g1_phase == Suspended || g1_phase == Failing)
+}
+
+eventually strong_fair LIVE_HYDRATION_CONVERGES "Every cross-node Hydration settles cleanly to Active or rolled-back Suspended" {
+  g1_phase == Hydrating ~> (g1_phase == Active || g1_phase == Suspended)
+}
+
+// --- 1. Canonical Ordered Atomic Reservation (Competing Gangs g1 & g2) ---
+
+flow g1_reserve_all_or_nothing()
+  requires g1_phase == Idle && n0_free == 1 && committed_step == 0 && lease_epoch == 1
+{
+  if g1_phase != Idle || n0_free != 1 || committed_step != 0 || lease_epoch != 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_g1_reserve");
+  }
+  n0_free = 0;
+  g1_h0 = 1;
+  g1_phase = Reserving;
+
+  @reserve_g1_n1
+  perform driver_reserve_g1_n1() on {
+    Rejected | Ambiguous => {
+      if g1_phase == Reserving {
+        n0_free = n0_free + g1_h0;
+        g1_h0 = 0;
+        g1_phase = Idle;
+      }
+      return Err("g1_reserve_rolled_back");
+    }
+  };
+
+  if g1_phase != Active || g1_h0 != 1 || g1_h1 != 1 {
+    ever_illegal_transition = true;
+    return Err("g1_reserve_not_applied");
+  }
+  return Ok();
+}
+
+flow g2_reserve_all_or_nothing()
+  requires g2_phase == Idle && n0_free == 1
+{
+  if g2_phase != Idle || n0_free != 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_g2_reserve");
+  }
+  n0_free = 0;
+  g2_h0 = 1;
+  g2_phase = Reserving;
+
+  @reserve_g2_n1
+  perform driver_reserve_g2_n1() on {
+    Rejected | Ambiguous => {
+      if g2_phase == Reserving {
+        n0_free = n0_free + g2_h0;
+        g2_h0 = 0;
+        g2_phase = Idle;
+      }
+      return Err("g2_reserve_rolled_back");
+    }
+  };
+
+  if g2_phase != Active || g2_h0 != 1 || g2_h1 != 1 {
+    ever_illegal_transition = true;
+    return Err("g2_reserve_not_applied");
+  }
+  return Ok();
+}
+
+flow g2_release_active()
+  requires g2_phase == Active
+{
+  if g2_phase != Active {
+    ever_illegal_transition = true;
+    return Err("illegal_g2_release");
+  }
+  n0_free = n0_free + g2_h0;
+  n1_free = n1_free + g2_h1;
+  g2_h0 = 0;
+  g2_h1 = 0;
+  g2_phase = Idle;
+  return Ok();
+}
+
+// --- 2. Coupled Failure Semantics (Leader or Worker Death -> Whole-Gang Teardown) ---
+
+flow g1_leader_rank0_dies()
+  requires g1_phase == Active && rank0_live == true
+{
+  if g1_phase != Active || rank0_live != true {
+    ever_illegal_transition = true;
+    return Err("illegal_rank0_die");
+  }
+  rank0_live = false;
+  g1_phase = Failing;
+  return Ok();
+}
+
+flow g1_worker_rank1_dies()
+  requires g1_phase == Active && rank1_live == true
+{
+  if g1_phase != Active || rank1_live != true {
+    ever_illegal_transition = true;
+    return Err("illegal_rank1_die");
+  }
+  rank1_live = false;
+  g1_phase = Failing;
+  return Ok();
+}
+
+flow g1_execute_coupled_teardown()
+  requires g1_phase == Failing
+{
+  if g1_phase != Failing {
+    ever_illegal_transition = true;
+    return Err("illegal_teardown");
+  }
+  @teardown_g1
+  perform driver_teardown_g1() on {
+    Rejected | Ambiguous => {
+      return Err("teardown_retry");
+    }
+  };
+
+  if g1_phase != Failed || g1_h0 != 0 || g1_h1 != 0 {
+    ever_illegal_transition = true;
+    return Err("teardown_not_applied");
+  }
+  return Ok();
+}
+
+// --- 3. Spot 30s Whole-Gang Evacuation & Atomic Multi-Rank Manifest Barrier ---
+
+flow g1_begin_spot_evacuate()
+  requires g1_phase == Active && rank0_live == true && rank1_live == true && committed_step == 0
+{
+  if g1_phase != Active || rank0_live != true || rank1_live != true || committed_step != 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_begin_evacuate");
+  }
+  g1_phase = Evacuating;
+  shard0_staged = false;
+  shard1_staged = false;
+  manifest_written = false;
+  manifest_acked = false;
+  return Ok();
+}
+
+flow g1_flush_rank0_shard()
+  requires g1_phase == Evacuating && shard0_staged == false
+{
+  if g1_phase != Evacuating || shard0_staged != false {
+    ever_illegal_transition = true;
+    return Err("illegal_stage_shard0");
+  }
+  @stage_shard0
+  perform driver_stage_shard0() on {
+    Rejected | Ambiguous => {
+      if g1_phase == Evacuating {
+        shard0_staged = false;
+        shard1_staged = false;
+        rank0_live = false;
+        g1_phase = Failing;
+      }
+      return Err("shard0_failed_intact_prev_step");
+    }
+  };
+
+  if shard0_staged != true {
+    ever_illegal_transition = true;
+    return Err("shard0_not_applied");
+  }
+  return Ok();
+}
+
+flow g1_flush_rank1_shard()
+  requires g1_phase == Evacuating && shard0_staged == true && shard1_staged == false
+{
+  if g1_phase != Evacuating || shard0_staged != true || shard1_staged != false {
+    ever_illegal_transition = true;
+    return Err("illegal_stage_shard1");
+  }
+  @stage_shard1
+  perform driver_stage_shard1() on {
+    Rejected | Ambiguous => {
+      if g1_phase == Evacuating {
+        shard0_staged = false;
+        shard1_staged = false;
+        rank1_live = false;
+        g1_phase = Failing;
+      }
+      return Err("shard1_failed_intact_prev_step");
+    }
+  };
+
+  if shard1_staged != true {
+    ever_illegal_transition = true;
+    return Err("shard1_not_applied");
+  }
+  return Ok();
+}
+
+flow g1_commit_manifest_and_suspend()
+  requires g1_phase == Evacuating && shard0_staged == true && shard1_staged == true && committed_step == 0
+{
+  if g1_phase != Evacuating || shard0_staged != true || shard1_staged != true || committed_step != 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_commit_manifest");
+  }
+  let ep = lease_epoch;
+
+  @commit_manifest_barrier
+  perform driver_commit_manifest_and_suspend(ep) on {
+    Rejected | Ambiguous => {
+      if g1_phase == Evacuating {
+        shard0_staged = false;
+        shard1_staged = false;
+        rank0_live = false;
+        g1_phase = Failing;
+      }
+      return Err("manifest_barrier_aborted");
+    }
+  };
+
+  if g1_phase != Suspended || manifest_written != true || committed_step != 1 {
+    ever_illegal_transition = true;
+    return Err("manifest_not_applied");
+  }
+  manifest_acked = true;
+  return Ok();
+}
+
+// --- 4. Cross-Node Whole-Gang Hydrate & Terminal Succeeded ---
+
+flow g1_hydrate_from_committed_manifest()
+  requires g1_phase == Suspended && committed_step == 1 && lease_epoch == 1 && n0_free == 1 && n1_free == 1
+{
+  if g1_phase != Suspended || committed_step != 1 || lease_epoch != 1 || n0_free != 1 || n1_free != 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_hydrate");
+  }
+  let ep = lease_epoch;
+  n0_free = 0;
+  n1_free = 0;
+  g1_h0 = 1;
+  g1_h1 = 1;
+  g1_phase = Hydrating;
+
+  @hydrate_g1
+  perform driver_hydrate_g1(ep) on {
+    Rejected | Ambiguous => {
+      if g1_phase == Hydrating {
+        n0_free = n0_free + g1_h0;
+        n1_free = n1_free + g1_h1;
+        g1_h0 = 0;
+        g1_h1 = 0;
+        g1_phase = Suspended;
+      }
+      return Err("hydrate_rolled_back_to_suspended");
+    }
+  };
+
+  if g1_phase != Active || hydrate_written != true || lease_epoch != 2 {
+    ever_illegal_transition = true;
+    return Err("hydrate_not_applied");
+  }
+  hydrate_acked = true;
+  return Ok();
+}
+
+flow g1_finish_succeeded()
+  requires g1_phase == Active && rank0_live == true && rank1_live == true
+{
+  if g1_phase != Active || rank0_live != true || rank1_live != true {
+    ever_illegal_transition = true;
+    return Err("illegal_finish");
+  }
+  rank0_live = false;
+  rank1_live = false;
+  n0_free = n0_free + g1_h0;
+  n1_free = n1_free + g1_h1;
+  g1_h0 = 0;
+  g1_h1 = 0;
+  g1_phase = Succeeded;
+  return Ok();
+}

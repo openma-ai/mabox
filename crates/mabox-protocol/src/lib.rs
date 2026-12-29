@@ -4,6 +4,7 @@ pub mod acp;
 pub mod attestation;
 pub mod events;
 pub mod exchange;
+pub mod gang_job;
 pub mod mesh;
 pub mod parking;
 pub mod peer;
@@ -25,6 +26,14 @@ pub use exchange::{
     ExchangePackItem, ExchangePackPartition, ExchangePackRecord, ExchangePartitionRangeEntry,
     ExchangePartitionScheme, ExchangeRangeEntry, ExchangeRangeQuery, ExchangeRangesResponse,
     ExchangeRecord, SealPackRequest,
+};
+pub use gang_job::{
+    BatchJobRecordWire, BatchJobSpecWire, DEFAULT_GANG_HEARTBEAT_GRACE_MS,
+    DEFAULT_GANG_MASTER_PORT, DEFAULT_GANG_MIN_IDLE_FLIP_RATIO, DEFAULT_JOB_DRAIN_BUDGET_MS,
+    DEFAULT_JOB_MAX_RETRIES, DEFAULT_JOB_PRIORITY, GangCheckpointManifestWire,
+    GangCheckpointShardWire, GangMemberStateWire, GangMemberWire, GangSpecWire,
+    GangTopologyModeWire, MAX_GANG_MANIFEST_BYTES, decode_gang_manifest_json,
+    encode_gang_manifest_json, gang_manifest_filename, validate_batch_job_id,
 };
 pub use mesh::{
     ClonePrivateNetworkRequest, CreatePrivateNetworkRequest, NodePrivateNetworkSync,

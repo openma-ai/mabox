@@ -7697,6 +7697,7 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .ok()
             .flatten()
             .map(|v| v.0),
+        rdma_topology_domain: None,
         attestation_public_key: row
             .try_get::<_, Option<Json<crate::AttestationPublicKey>>>(34)
             .ok()

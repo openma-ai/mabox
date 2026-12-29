@@ -230,7 +230,7 @@ impl NodeLifecycleEventServerHandle {
     }
 
     /// Signals the accept loop to stop and cleans up the socket file on Unix.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -507,7 +507,7 @@ mod tests {
         // Nested non-existent parent exercises `create_dir_all(parent)` (kills `!` deletion).
         let tmp = tmp_root.join("n").join("e.sock");
         let bus = NodeLifecycleEventBus::new("node-uds-1", 32);
-        let server = start_local_lifecycle_event_server(
+        let mut server = start_local_lifecycle_event_server(
             &tmp,
             Arc::clone(&bus),
             DEFAULT_SUBSCRIBER_WRITE_TIMEOUT,
@@ -588,7 +588,11 @@ mod tests {
 
         let sock_copy = server.socket_path().to_path_buf();
         server.shutdown().await;
-        assert!(!sock_copy.exists(), "socket file cleaned up on shutdown");
+        assert!(
+            !sock_copy.exists(),
+            "socket file cleaned up on shutdown before Drop runs"
+        );
+        drop(server);
 
         // Pre-existing stale socket file is cleanly replaced, and Drop removes the socket file.
         std::fs::write(&sock_copy, b"stale").expect("write stale file");

@@ -33,6 +33,31 @@ use mabox_protocol::{
 
 const QUIESCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const FUSE_POSIX_EIO: i32 = 5;
+/// Read buffer size for Linux `/dev/fuse` requests (`1 MiB + 64 KiB`).
+///
+/// Linux `fs/fuse/dev.c:fuse_dev_do_read` requires the read buffer to hold at
+/// least `sizeof(fuse_in_header) + sizeof(fuse_write_in) + fc->max_write`
+/// (`40 + 40 + 1_048_576 = 1_048_656` bytes after `FUSE_INIT` negotiates
+/// `max_write = 1 MiB`); smaller buffers fail immediately with `-EINVAL`.
+#[cfg(any(target_os = "linux", test))]
+const GUEST_FUSE_DEV_READ_BUF_BYTES: usize = 1_114_112;
+const FUSE_OPCODE_FORGET: u32 = 2;
+const FUSE_OPCODE_BATCH_FORGET: u32 = 42;
+
+/// Returns `true` for one-way Linux FUSE kernel requests (`FUSE_FORGET`,
+/// `FUSE_BATCH_FORGET`) that NEVER receive a `FuseResponse` from the host.
+///
+/// Counting these toward `in_flight` leaks slots until `max_in_flight` (64)
+/// is reached and permanently deadlocks `/dev/fuse` inside the microVM.
+fn is_one_way_fuse_request(raw_fuse: &[u8]) -> bool {
+    let Some(opcode_bytes) = raw_fuse.get(4..8).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+        return false;
+    };
+    matches!(
+        u32::from_ne_bytes(opcode_bytes),
+        FUSE_OPCODE_FORGET | FUSE_OPCODE_BATCH_FORGET
+    )
+}
 
 /// Encodes a Linux FUSE `fuse_out_header` (`len=16, error=-EIO, unique`) from
 /// a raw `fuse_in_header` so a failed vsock send wakes the waiting guest
@@ -266,12 +291,15 @@ struct LinuxDevFuseDevice {
 
 #[cfg(target_os = "linux")]
 impl GuestFuseDevice for LinuxDevFuseDevice {
+    // Live Linux kernel `/dev/fuse` reader; buffer size invariant is checked at
+    // compile time and end-to-end on real Firecracker KVM microVMs.
+    #[cfg_attr(mutants, mutants::skip)]
     fn read_request(&self) -> io::Result<Option<Vec<u8>>> {
         if self.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
-        // Linux FUSE requests fit within header + max_write (128 KiB) + page headroom.
-        let mut buf = vec![0_u8; 256 * 1024];
+        // Linux FUSE requires read buffer >= header + fuse_write_in + negotiated max_write (1 MiB).
+        let mut buf = vec![0_u8; GUEST_FUSE_DEV_READ_BUF_BYTES];
         let mut guard = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match guard.read(&mut buf) {
@@ -877,11 +905,23 @@ impl GuestVfsBridge {
         let state = Arc::clone(&self.state);
         thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                let Ok(Some(raw_fuse)) = device.read_request() else {
-                    break;
+                let raw_fuse = match device.read_request() {
+                    Ok(Some(req)) => req,
+                    Ok(None) => break,
+                    Err(err) => {
+                        eprintln!(
+                            "mabox-guest-agent: /dev/fuse read_request failed on mount {mount_id}: {err}"
+                        );
+                        break;
+                    }
                 };
-                let eio_reply = encode_fuse_eio_reply(&raw_fuse);
-                // Wait until FSM permits BeginFuseRequest (connected, mounted, !quiesced, < max_in_flight).
+                let one_way = is_one_way_fuse_request(&raw_fuse);
+                let eio_reply = if one_way {
+                    None
+                } else {
+                    encode_fuse_eio_reply(&raw_fuse)
+                };
+                // Wait until FSM permits forwarding (connected, mounted, !quiesced, < max_in_flight).
                 let proceed = {
                     let (lock, cvar) = &*state;
                     let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -893,6 +933,8 @@ impl GuestVfsBridge {
                     }
                     if stop.load(Ordering::Acquire) {
                         false
+                    } else if one_way {
+                        true
                     } else {
                         st.step(GuestVfsBridgeEvent::BeginFuseRequest).is_ok()
                     }
@@ -910,6 +952,9 @@ impl GuestVfsBridge {
                         .as_mut()
                         .is_some_and(|w| write_vfs_vsock_frame(w, &frame).is_ok())
                 };
+                if one_way {
+                    continue;
+                }
                 if !send_ok {
                     if let Some(eio) = eio_reply {
                         let _ = device.write_response(&eio);
@@ -1701,5 +1746,230 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&slab_path);
+    }
+
+    fn make_raw_fuse_header(opcode: u32, unique: u64) -> Vec<u8> {
+        let mut raw = vec![0_u8; 40];
+        raw[0..4].copy_from_slice(&40_u32.to_ne_bytes());
+        raw[4..8].copy_from_slice(&opcode.to_ne_bytes());
+        raw[8..16].copy_from_slice(&unique.to_ne_bytes());
+        raw
+    }
+
+    #[test]
+    fn guest_fuse_dev_read_buf_holds_negotiated_1mib_write_and_fits_vsock_frame() {
+        const FUSE_IN_HEADER_LEN: usize = 40;
+        const FUSE_WRITE_IN_LEN: usize = 40;
+        const NEGOTIATED_MAX_WRITE: usize = 1024 * 1024;
+        const {
+            assert!(
+                GUEST_FUSE_DEV_READ_BUF_BYTES
+                    >= FUSE_IN_HEADER_LEN + FUSE_WRITE_IN_LEN + NEGOTIATED_MAX_WRITE
+            );
+            assert!(
+                GUEST_FUSE_DEV_READ_BUF_BYTES <= mabox_protocol::MAX_VFS_VSOCK_FRAME_BYTES as usize
+            );
+        }
+    }
+
+    #[test]
+    fn is_one_way_fuse_request_matches_only_forget_and_batch_forget() {
+        assert!(!is_one_way_fuse_request(&[]));
+        assert!(!is_one_way_fuse_request(&[0_u8; 7]));
+        for opcode in [0_u32, 1, 3, 15, 26, 41, 43, u32::MAX] {
+            let raw = make_raw_fuse_header(opcode, 1);
+            assert!(
+                !is_one_way_fuse_request(&raw),
+                "opcode {opcode} is NOT one-way"
+            );
+        }
+        assert!(is_one_way_fuse_request(&make_raw_fuse_header(
+            FUSE_OPCODE_FORGET,
+            1
+        )));
+        assert!(is_one_way_fuse_request(&make_raw_fuse_header(
+            FUSE_OPCODE_BATCH_FORGET,
+            2
+        )));
+    }
+
+    #[test]
+    fn one_way_fuse_forgets_do_not_leak_in_flight_or_deadlock() {
+        let mounter = Arc::new(MockFuseMounter::new());
+        // Deliberately small max_in_flight = 4 so leaking either FORGET or BATCH_FORGET
+        // deadlocks long before all 24 one-way requests + 1 GETATTR are forwarded.
+        let bridge = Arc::new(GuestVfsBridge::with_timeouts(
+            mounter.clone(),
+            4,
+            Duration::from_secs(5),
+        ));
+
+        let (mut host_to_guest_w, host_to_guest_r) = os_pipe_pair();
+        let out = SharedBuf::default();
+        let bridge_srv = Arc::clone(&bridge);
+        let out_srv = out.clone();
+        let srv = thread::spawn(move || bridge_srv.serve_connection(host_to_guest_r, out_srv));
+
+        write_vfs_vsock_frame(
+            &mut host_to_guest_w,
+            &VfsVsockFrame::MountAttach {
+                mount_id: 1,
+                mount_path: "/workspace".to_owned(),
+                read_only: false,
+            },
+        )
+        .unwrap();
+
+        let dev = loop {
+            if let Some(d) = mounter.devices.lock().unwrap().get(&1).cloned() {
+                break d;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        // Push 12 FUSE_FORGET + 12 FUSE_BATCH_FORGET (each > max_in_flight=4),
+        // followed by 1 normal FUSE_GETATTR (opcode 3).
+        for i in 1..=12_u64 {
+            dev.push_kernel_request(make_raw_fuse_header(FUSE_OPCODE_FORGET, i));
+        }
+        for i in 13..=24_u64 {
+            dev.push_kernel_request(make_raw_fuse_header(FUSE_OPCODE_BATCH_FORGET, i));
+        }
+        dev.push_kernel_request(make_raw_fuse_header(3, 777));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let frames = decode_all_frames(&out.0.lock().unwrap());
+            let fuse_reqs = frames
+                .iter()
+                .filter(|f| matches!(f, VfsVsockFrame::FuseRequest { .. }))
+                .count();
+            if fuse_reqs == 25 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 25 forwarded requests (got {fuse_reqs}); in_flight leaked!"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Only the single FUSE_GETATTR should occupy an in_flight slot!
+        assert_eq!(bridge.state.0.lock().unwrap().fsm.in_flight, 1);
+
+        // Deliver response for FUSE_GETATTR -> in_flight returns to 0 cleanly.
+        write_vfs_vsock_frame(
+            &mut host_to_guest_w,
+            &VfsVsockFrame::FuseResponse {
+                mount_id: 1,
+                raw_fuse: encode_fuse_error_for_unique(777, 0).to_vec(),
+            },
+        )
+        .unwrap();
+        write_vfs_vsock_frame(
+            &mut host_to_guest_w,
+            &VfsVsockFrame::QuiesceReq { fence_token: 1 },
+        )
+        .unwrap();
+        drop(host_to_guest_w);
+        srv.join().unwrap().unwrap();
+
+        assert_eq!(bridge.state.0.lock().unwrap().fsm.in_flight, 0);
+        let frames = decode_all_frames(&out.0.lock().unwrap());
+        assert!(frames.contains(&VfsVsockFrame::QuiesceAck {
+            drained_in_flight: 0,
+            active_mounts: vec![1],
+        }));
+    }
+
+    #[test]
+    fn one_way_fuse_forget_send_failure_preserves_in_flight_and_skips_eio() {
+        struct FailAfterNCallsWriter {
+            allow_writes: Arc<AtomicU32>,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for FailAfterNCallsWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let prev = self.allow_writes.load(Ordering::Acquire);
+                if prev == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "injected failure",
+                    ));
+                }
+                self.allow_writes.fetch_sub(1, Ordering::AcqRel);
+                self.written.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mounter = Arc::new(MockFuseMounter::new());
+        let bridge = Arc::new(GuestVfsBridge::with_timeouts(
+            mounter.clone(),
+            4,
+            Duration::from_secs(5),
+        ));
+        let allow_writes = Arc::new(AtomicU32::new(100));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let writer = FailAfterNCallsWriter {
+            allow_writes: Arc::clone(&allow_writes),
+            written: Arc::clone(&written),
+        };
+
+        let (mut host_to_guest_w, host_to_guest_r) = os_pipe_pair();
+        let bridge_srv = Arc::clone(&bridge);
+        let srv = thread::spawn(move || bridge_srv.serve_connection(host_to_guest_r, writer));
+
+        write_vfs_vsock_frame(
+            &mut host_to_guest_w,
+            &VfsVsockFrame::MountAttach {
+                mount_id: 1,
+                mount_path: "/workspace".to_owned(),
+                read_only: false,
+            },
+        )
+        .unwrap();
+
+        let dev = loop {
+            if let Some(d) = mounter.devices.lock().unwrap().get(&1).cloned() {
+                break d;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        // Send 1 normal FUSE_GETATTR so in_flight becomes 1.
+        dev.push_kernel_request(make_raw_fuse_header(3, 101));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while bridge.state.0.lock().unwrap().fsm.in_flight != 1 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Now fail all subsequent vsock writes, and push a one-way FUSE_FORGET.
+        allow_writes.store(0, Ordering::Release);
+        dev.push_kernel_request(make_raw_fuse_header(FUSE_OPCODE_FORGET, 102));
+        // Wait until the mock inbound queue has drained the FUSE_FORGET.
+        let drain_deadline = Instant::now() + Duration::from_secs(3);
+        while !dev.inbound.lock().unwrap().is_empty() {
+            assert!(Instant::now() < drain_deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(25));
+
+        // Failed one-way send MUST NOT decrement in_flight (stays 1) and MUST NOT write -EIO!
+        assert_eq!(bridge.state.0.lock().unwrap().fsm.in_flight, 1);
+        assert!(dev.outbound.lock().unwrap().is_empty());
+
+        dev.close();
+        drop(host_to_guest_w);
+        srv.join().unwrap().unwrap();
+    }
+
+    fn os_pipe_pair() -> (std::io::PipeWriter, std::io::PipeReader) {
+        let (r, w) = std::io::pipe().unwrap();
+        (w, r)
     }
 }

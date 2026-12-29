@@ -429,6 +429,7 @@ mod tests {
 
         // Fail-closed validation cases (every branch & boundary).
         assert!(decode_gang_manifest_json(&[]).is_err());
+        #[cfg(not(miri))]
         assert!(decode_gang_manifest_json(&vec![b' '; MAX_GANG_MANIFEST_BYTES + 1]).is_err());
         assert!(decode_gang_manifest_json(b"{not-json").is_err());
         let mut missing_rank = manifest.clone();
@@ -477,32 +478,38 @@ mod tests {
             .digest_sha256 = hex64('0');
         assert!(encode_gang_manifest_json(&bad_digest_digit_ok).is_ok());
         // Exact-boundary and +1 valid-JSON manifests (kills `> -> >=`, `> -> ==`, `|| -> &&`).
-        let mut exact_manifest = manifest.clone();
-        exact_manifest.shards.get_mut(&0).expect("r0").uri = "u".to_owned();
-        let base_len = serde_json::to_vec(&exact_manifest)
-            .expect("base json")
-            .len();
-        let pad_len = MAX_GANG_MANIFEST_BYTES - base_len + 1;
-        exact_manifest.shards.get_mut(&0).expect("r0").uri = "u".repeat(pad_len);
-        let exact_bytes =
-            encode_gang_manifest_json(&exact_manifest).expect("exact MAX_GANG_MANIFEST_BYTES ok");
-        assert_eq!(exact_bytes.len(), MAX_GANG_MANIFEST_BYTES);
-        assert_eq!(
-            decode_gang_manifest_json(&exact_bytes).expect("decode exact max ok"),
-            exact_manifest
-        );
+        // Guarded under `not(miri)` because serializing/parsing 4 MiB JSON byte-by-byte
+        // under Miri takes >60 minutes while native tests + `cargo-mutants` run in <0.2s.
+        #[cfg(not(miri))]
+        {
+            let mut exact_manifest = manifest.clone();
+            exact_manifest.shards.get_mut(&0).expect("r0").uri = "u".to_owned();
+            let base_len = serde_json::to_vec(&exact_manifest)
+                .expect("base json")
+                .len();
+            let pad_len = MAX_GANG_MANIFEST_BYTES - base_len + 1;
+            exact_manifest.shards.get_mut(&0).expect("r0").uri = "u".repeat(pad_len);
+            let exact_bytes = encode_gang_manifest_json(&exact_manifest)
+                .expect("exact MAX_GANG_MANIFEST_BYTES ok");
+            assert_eq!(exact_bytes.len(), MAX_GANG_MANIFEST_BYTES);
+            assert_eq!(
+                decode_gang_manifest_json(&exact_bytes).expect("decode exact max ok"),
+                exact_manifest
+            );
 
-        let mut oversized_manifest = exact_manifest;
-        oversized_manifest
-            .shards
-            .get_mut(&0)
-            .expect("r0")
-            .uri
-            .push('u');
-        let oversized_valid_json = serde_json::to_vec(&oversized_manifest).expect("valid +1 json");
-        assert_eq!(oversized_valid_json.len(), MAX_GANG_MANIFEST_BYTES + 1);
-        assert!(encode_gang_manifest_json(&oversized_manifest).is_err());
-        assert!(decode_gang_manifest_json(&oversized_valid_json).is_err());
+            let mut oversized_manifest = exact_manifest;
+            oversized_manifest
+                .shards
+                .get_mut(&0)
+                .expect("r0")
+                .uri
+                .push('u');
+            let oversized_valid_json =
+                serde_json::to_vec(&oversized_manifest).expect("valid +1 json");
+            assert_eq!(oversized_valid_json.len(), MAX_GANG_MANIFEST_BYTES + 1);
+            assert!(encode_gang_manifest_json(&oversized_manifest).is_err());
+            assert!(decode_gang_manifest_json(&oversized_valid_json).is_err());
+        }
         let mut bad_digest = manifest;
         bad_digest.shards.get_mut(&0).expect("r0").digest_sha256 = "xyz".to_owned();
         assert!(encode_gang_manifest_json(&bad_digest).is_err());

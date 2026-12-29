@@ -132,6 +132,7 @@ async fn public_keys_endpoint_supports_key_rotation_and_filtering() {
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
+            surplus_telemetry: None,
             attestation_public_key: Some(pk),
             reattach_mode: None,
             reattached_sandboxes: Vec::new(),

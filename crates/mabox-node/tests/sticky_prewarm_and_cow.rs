@@ -111,6 +111,7 @@ impl ControlTransport for InProcessTransport {
                 gpu_arch: request.gpu_arch,
                 cuda_checkpoint_available: request.cuda_checkpoint_available,
                 trusted_tenant_scope: request.trusted_tenant_scope,
+                surplus_telemetry: request.surplus_telemetry,
                 attestation_public_key: None,
                 in_flight_operation_ids: request.in_flight_operation_ids,
             })
@@ -427,6 +428,8 @@ impl TestWorker {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();

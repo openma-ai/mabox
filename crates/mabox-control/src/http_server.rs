@@ -1104,6 +1104,8 @@ struct NodePollRequest {
     #[serde(default)]
     host_zram: Option<crate::HostZramStatus>,
     #[serde(default)]
+    surplus_telemetry: Option<crate::HostSurplusTelemetry>,
+    #[serde(default)]
     attestation_public_key: Option<crate::AttestationPublicKey>,
     #[serde(default)]
     reattach_mode: Option<String>,
@@ -1165,6 +1167,7 @@ impl NodePollRequest {
             cuda_checkpoint_available: self.cuda_checkpoint_available,
             trusted_tenant_scope: self.trusted_tenant_scope.clone(),
             host_zram: self.host_zram.clone(),
+            surplus_telemetry: self.surplus_telemetry,
             attestation_public_key: self.attestation_public_key.clone(),
         }
     }
@@ -3307,6 +3310,7 @@ pub struct TypedNodePoll {
     pub cuda_checkpoint_available: bool,
     pub trusted_tenant_scope: Option<String>,
     pub host_zram: Option<crate::HostZramStatus>,
+    pub surplus_telemetry: Option<crate::HostSurplusTelemetry>,
     pub attestation_public_key: Option<crate::AttestationPublicKey>,
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
@@ -3693,6 +3697,7 @@ impl ControlServer {
             cuda_checkpoint_available: req.cuda_checkpoint_available,
             trusted_tenant_scope: req.trusted_tenant_scope,
             host_zram: req.host_zram,
+            surplus_telemetry: req.surplus_telemetry,
             attestation_public_key: req.attestation_public_key,
             reattach_mode: req.reattach_mode,
             reattached_sandboxes: req
@@ -3755,6 +3760,7 @@ impl ControlServer {
             cuda_checkpoint_available: base.cuda_checkpoint_available,
             trusted_tenant_scope: base.trusted_tenant_scope,
             host_zram: base.host_zram,
+            surplus_telemetry: base.surplus_telemetry,
             attestation_public_key: base.attestation_public_key,
             reattach_mode: base.reattach_mode,
             reattached_sandboxes: base
@@ -13688,6 +13694,7 @@ fn persisted_node_to_metrics(node: &crate::PersistedNode) -> NodeHeartbeatMetric
         cuda_checkpoint_available: node.cuda_checkpoint_available,
         trusted_tenant_scope: node.trusted_tenant_scope.clone(),
         host_zram: node.host_zram.clone(),
+        surplus_telemetry: node.surplus_telemetry,
         attestation_public_key: node.attestation_public_key.clone(),
     }
 }
@@ -13889,7 +13896,8 @@ async fn validate_explicit_target_node_narrow(
     let Some(target_node) = repo.get_node(explicit_node.as_str()).await? else {
         return Ok(());
     };
-    let target_cap = crate::build_node_capacity_view(&target_node, (0, 0, 0, 0, 0, 0, 0));
+    let target_cap =
+        crate::build_node_capacity_view(&target_node, crate::NodeResourceUsage::default());
     if target_cap.role.is_cache_only() {
         return Err(ControlError::InvalidNodeState(format!(
             "node {explicit_node} has role cache_only and cannot accept {action_verb}"
@@ -17947,6 +17955,7 @@ async fn record_builder_template_affinity_async(
         cuda_checkpoint_available: existing.cuda_checkpoint_available,
         trusted_tenant_scope: existing.trusted_tenant_scope.clone(),
         host_zram: existing.host_zram.clone(),
+        surplus_telemetry: existing.surplus_telemetry,
         attestation_public_key: existing.attestation_public_key.clone(),
     };
     let ts = existing

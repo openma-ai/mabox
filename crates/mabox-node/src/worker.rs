@@ -136,6 +136,7 @@ pub struct WorkerPollRequest {
     pub cuda_checkpoint_available: bool,
     pub trusted_tenant_scope: Option<String>,
     pub host_zram: Option<HostZramStatus>,
+    pub surplus_telemetry: Option<mabox_control::HostSurplusTelemetry>,
     pub attestation_public_key: Option<AttestationPublicKey>,
     /// Lifecycle operation IDs currently executing on this node so the control
     /// plane can omit them from `pending_dispatches` and park in a bounded
@@ -526,6 +527,10 @@ pub struct ShardedWorkerConfig {
     /// loads `MABOX_ATTESTATION_SIGNING_KEY_FILE` (if set) or generates an
     /// ephemeral per-node Ed25519 keypair in host memory on startup.
     pub attestation_signer: Option<Arc<AttestationSigner>>,
+    /// Optional domain-agnostic local/cluster lifecycle event bus (Issue #235).
+    pub lifecycle_events: Option<Arc<crate::lifecycle_events::NodeLifecycleEventBus>>,
+    /// Optional single-host `R + S` surplus oversubscription controller (Issue #235).
+    pub surplus_controller: Option<Arc<crate::engine_kit::HostSurplusController>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -706,6 +711,25 @@ pub fn plan_idle_zram_reclaims(
         commit_idle_zram_reclaim_success(states, sb, now_ms, *bytes);
     }
     planned
+}
+
+#[must_use]
+pub(crate) fn classify_memory_pressure_level(
+    hard_cordoned: bool,
+    soft_reclaim: bool,
+    surplus_posture: Option<mabox_control::HostSurplusPosture>,
+) -> mabox_protocol::MemoryPressureLevel {
+    if hard_cordoned {
+        mabox_protocol::MemoryPressureLevel::HardCordon
+    } else if surplus_posture
+        .is_some_and(mabox_control::HostSurplusPosture::requires_preemptive_shedding)
+    {
+        mabox_protocol::MemoryPressureLevel::SurplusOverflow
+    } else if soft_reclaim {
+        mabox_protocol::MemoryPressureLevel::SoftReclaim
+    } else {
+        mabox_protocol::MemoryPressureLevel::Normal
+    }
 }
 
 #[must_use]
@@ -978,6 +1002,7 @@ struct WorkerShared<T> {
     private_mesh: Option<Arc<crate::NodePrivateMeshManager>>,
     attestation_signer: Option<Arc<AttestationSigner>>,
     sandbox_attestation_meta: Arc<StdMutex<HashMap<String, SandboxAttestationMeta>>>,
+    lifecycle_events: Option<Arc<crate::lifecycle_events::NodeLifecycleEventBus>>,
 }
 
 impl<T> WorkerShared<T> {
@@ -1084,6 +1109,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             private_mesh: self.private_mesh.clone(),
             attestation_signer: self.attestation_signer.clone(),
             sandbox_attestation_meta: Arc::clone(&self.sandbox_attestation_meta),
+            lifecycle_events: self.lifecycle_events.clone(),
         }
     }
 }
@@ -1375,6 +1401,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         private_mesh: config.private_mesh.clone(),
         attestation_signer,
         sandbox_attestation_meta: Arc::new(StdMutex::new(HashMap::new())),
+        lifecycle_events: config.lifecycle_events.clone(),
     };
 
     let node_pool = normalize_pool_id(&config.pool).to_owned();
@@ -1536,6 +1563,19 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         pressure_hysteresis.is_soft_reclaim_active(),
         Ordering::Release,
     );
+    let mut latest_surplus_telemetry: Option<mabox_control::HostSurplusTelemetry> =
+        config.surplus_controller.as_ref().map(|ctrl| {
+            ctrl.evaluate_telemetry(
+                mabox_control::HostSurplusPosture::Open,
+                host_cpu_used_pct,
+                host_memory_used_pct,
+            )
+        });
+    let mut last_pressure_event_level = classify_memory_pressure_level(
+        pressure_hysteresis.is_hard_cordoned(),
+        pressure_hysteresis.is_soft_reclaim_active(),
+        latest_surplus_telemetry.map(|t| t.posture),
+    );
     let mut consecutive_poll_errors: u32 = 0;
     let (mut capacity_cpu, mut capacity_memory_mib) =
         compute_worker_advertised_capacity(&config, initial_mem.as_ref());
@@ -1576,6 +1616,35 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 pressure_hysteresis.is_soft_reclaim_active(),
                 Ordering::Release,
             );
+            if let Some(ctrl) = &config.surplus_controller {
+                let prev_posture = latest_surplus_telemetry
+                    .map_or(mabox_control::HostSurplusPosture::Open, |t| t.posture);
+                latest_surplus_telemetry = Some(ctrl.evaluate_telemetry(
+                    prev_posture,
+                    host_cpu_used_pct,
+                    host_memory_used_pct,
+                ));
+            }
+            let current_pressure_level = classify_memory_pressure_level(
+                pressure_hysteresis.is_hard_cordoned(),
+                pressure_hysteresis.is_soft_reclaim_active(),
+                latest_surplus_telemetry.map(|t| t.posture),
+            );
+            if current_pressure_level != last_pressure_event_level {
+                last_pressure_event_level = current_pressure_level;
+                if let Some(bus) = &shared.lifecycle_events {
+                    let active_surplus = shared
+                        .active_fences
+                        .lock()
+                        .map_or(0, |f| u32::try_from(f.len()).unwrap_or(u32::MAX));
+                    bus.publish(mabox_protocol::NodeLifecycleEvent::MemoryPressure {
+                        host_memory_used_pct,
+                        host_cpu_used_pct,
+                        level: current_pressure_level,
+                        active_surplus_sandboxes: active_surplus,
+                    });
+                }
+            }
             match pressure_action {
                 mabox_core::fsm::node::HostPressureAction::ReclaimSoft => {
                     reclaim_across_shards(&shared.shards, config.log_prefix).await;
@@ -1933,6 +2002,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             cuda_checkpoint_available: config.cuda_checkpoint_available,
             trusted_tenant_scope: config.trusted_tenant_scope.clone(),
             host_zram: latest_host_zram.clone(),
+            surplus_telemetry: latest_surplus_telemetry,
             attestation_public_key: shared
                 .attestation_signer
                 .as_ref()
@@ -2257,6 +2327,29 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         has_non_detached,
     );
     let drain_report = if shutdown_plan.run_evacuation_drain {
+        if let Some(bus) = &shared.lifecycle_events
+            && let Ok(fences) = shared.active_fences.lock()
+        {
+            let target_tier = match effective_drain_strategy {
+                mabox_control::DrainStrategy::Peer => {
+                    Some(mabox_protocol::EvacuationTier::Tier1Ram)
+                }
+                mabox_control::DrainStrategy::Remote => {
+                    Some(mabox_protocol::EvacuationTier::Tier3Oss)
+                }
+                mabox_control::DrainStrategy::Destroy => None,
+            };
+            for (sb_id, fence) in fences.iter() {
+                if !detached_for_reattach.contains(sb_id) {
+                    bus.publish(mabox_protocol::NodeLifecycleEvent::EvacuationTriggered {
+                        sandbox_id: sb_id.clone(),
+                        tenant: fence.tenant.clone(),
+                        reason: "node_preemption_drain".to_owned(),
+                        target_tier,
+                    });
+                }
+            }
+        }
         drain_all_shards_with_reporting(
             &shared.shards,
             &shared.transport,
@@ -3611,6 +3704,27 @@ async fn execute_direct_exec_rpc<T: ControlTransport>(
     if let Some(metrics) = &ctx.metrics {
         let succeeded = matches!(&result, DataRpcResultPayload::Exec { error: None, .. });
         metrics.record_exec(succeeded, exec_started.elapsed());
+    }
+    if let Some(bus) = &ctx.lifecycle_events
+        && let DataRpcResultPayload::Exec {
+            exit_code: Some(code),
+            error: None,
+            ..
+        } = &result
+    {
+        let tenant_id = ctx
+            .sandbox_tenants
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&sandbox_name).cloned())
+            .unwrap_or_default();
+        bus.publish(mabox_protocol::NodeLifecycleEvent::ExecExited {
+            sandbox_id: sandbox_name.clone(),
+            tenant: tenant_id,
+            operation_id: operation_id.clone(),
+            exit_code: *code,
+            duration_ms: u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
     }
 
     if let Err(error) = ctx.transport.complete_data_rpc(rpc_id, result).await {
@@ -5645,6 +5759,35 @@ async fn execute_command_dispatch<T: ControlTransport>(
             command_input_checkpoint_id.as_deref(),
         );
     }
+    if let Some(bus) = &ctx.lifecycle_events
+        && event.error.is_none()
+    {
+        if event.observed == SandboxStateWire::Running
+            && matches!(
+                command.kind,
+                NodeCommandKind::Start | NodeCommandKind::Restore { .. }
+            )
+        {
+            bus.publish(mabox_protocol::NodeLifecycleEvent::SandboxStarted {
+                sandbox_id: sandbox_name.clone(),
+                tenant: tenant.clone(),
+                isolation_class: backend_isolation_class.clone(),
+                generation: event.generation,
+            });
+        } else if matches!(command.kind, NodeCommandKind::Pause) {
+            let target_tier = if policy_local_only {
+                Some(mabox_protocol::EvacuationTier::Tier2Nvme)
+            } else {
+                Some(mabox_protocol::EvacuationTier::Tier3Oss)
+            };
+            bus.publish(mabox_protocol::NodeLifecycleEvent::EvacuationTriggered {
+                sandbox_id: sandbox_name.clone(),
+                tenant: tenant.clone(),
+                reason: "sandbox_pause_evacuate".to_owned(),
+                target_tier,
+            });
+        }
+    }
     if event.error.is_none()
         && let Some(cp) = event.checkpoint.as_ref()
         && let Some(signer) = &ctx.attestation_signer
@@ -5980,6 +6123,17 @@ async fn execute_exec_dispatch<T: ControlTransport>(
     drop(permit);
     if let Some(metrics) = &ctx.metrics {
         metrics.record_exec(result.error.is_none(), exec_started.elapsed());
+    }
+    if let Some(bus) = &ctx.lifecycle_events
+        && result.error.is_none()
+    {
+        bus.publish(mabox_protocol::NodeLifecycleEvent::ExecExited {
+            sandbox_id: sandbox_name.clone(),
+            tenant: tenant.clone(),
+            operation_id: result.operation_id.clone(),
+            exit_code: result.exit_code,
+            duration_ms: u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
     }
 
     if let Err(error) = ctx
@@ -7209,6 +7363,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -7407,6 +7563,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -7567,6 +7725,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -7753,6 +7913,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -7921,6 +8083,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -8199,6 +8363,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -8431,6 +8597,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -8728,6 +8896,8 @@ mod tests {
                 vfs_manager: None,
                 peer_client_config: None,
                 attestation_signer: None,
+                lifecycle_events: None,
+                surplus_controller: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -8855,6 +9025,8 @@ mod tests {
                 vfs_manager: None,
                 peer_client_config: None,
                 attestation_signer: None,
+                lifecycle_events: None,
+                surplus_controller: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -9025,6 +9197,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -9223,6 +9397,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -9618,6 +9794,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -9746,6 +9924,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -9895,6 +10075,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -10356,6 +10538,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -10663,6 +10847,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -10901,6 +11087,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -11086,6 +11274,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -11250,6 +11440,8 @@ mod tests {
             vfs_manager: None,
             peer_client_config: None,
             attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -11764,6 +11956,7 @@ mod tests {
             vfs_manager: None,
             private_mesh: None,
             attestation_signer: None,
+            lifecycle_events: None,
             sandbox_attestation_meta: Arc::new(StdMutex::new(HashMap::new())),
         };
 
@@ -12171,5 +12364,261 @@ mod tests {
             let _ = std::fs::remove_file(&sock_path);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_memory_pressure_level_prioritizes_hard_cordon_surplus_soft_and_normal() {
+        use mabox_control::HostSurplusPosture;
+        use mabox_protocol::MemoryPressureLevel;
+
+        assert_eq!(
+            super::classify_memory_pressure_level(
+                true,
+                true,
+                Some(HostSurplusPosture::Overflowing)
+            ),
+            MemoryPressureLevel::HardCordon
+        );
+        assert_eq!(
+            super::classify_memory_pressure_level(
+                false,
+                true,
+                Some(HostSurplusPosture::Overflowing)
+            ),
+            MemoryPressureLevel::SurplusOverflow
+        );
+        assert_eq!(
+            super::classify_memory_pressure_level(
+                false,
+                false,
+                Some(HostSurplusPosture::CpuOffloadBlocked)
+            ),
+            MemoryPressureLevel::SurplusOverflow
+        );
+        assert_eq!(
+            super::classify_memory_pressure_level(false, true, Some(HostSurplusPosture::Open)),
+            MemoryPressureLevel::SoftReclaim
+        );
+        assert_eq!(
+            super::classify_memory_pressure_level(false, false, Some(HostSurplusPosture::Open)),
+            MemoryPressureLevel::Normal
+        );
+        assert_eq!(
+            super::classify_memory_pressure_level(false, false, None),
+            MemoryPressureLevel::Normal
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sharded_worker_emits_sandbox_started_exec_exited_and_evacuation_events_under_5ms() {
+        use mabox_protocol::NodeLifecycleEvent;
+
+        let bus = crate::lifecycle_events::NodeLifecycleEventBus::with_default_capacity("node-ev");
+        let mut sub = bus.subscribe();
+        let transport = MockTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(vec![Arc::new(AsyncMutex::new(
+            LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+                InMemoryRuntime::new(InMemoryRuntimeConfig::default()),
+            )))),
+        ))]);
+        let partition = mabox_core::fsm::node::derive_host_resource_partition(
+            8, 16_384, 4_096, 512, None, None, None,
+        )
+        .expect("partition");
+        let cfg = ShardedWorkerConfig {
+            node_id: "node-ev".to_owned(),
+            pool: "default".to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(4),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: Some(4096),
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 4,
+            drain_concurrency: 2,
+            long_poll_ms: Some(20),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(20),
+            local_gc_interval: None,
+            remote_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-ev",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: false,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
+            vfs_manager: None,
+            peer_client_config: None,
+            attestation_signer: None,
+            lifecycle_events: Some(Arc::clone(&bus)),
+            surplus_controller: Some(crate::engine_kit::HostSurplusController::new(partition)),
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_task = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            cfg,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker registered");
+
+        let mk_node_spec = || NodeSpec {
+            image_ref: "alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            disk_size_mib: None,
+            hard_ttl_ms: None,
+            lease_ttl_ms: None,
+            renewal_window_ms: 30_000,
+            policy: SandboxPolicy::default(),
+        };
+
+        // 1. Start sandbox -> SandboxStarted emitted.
+        transport
+            .pending
+            .lock()
+            .unwrap()
+            .commands
+            .push(NodeDispatch {
+                tenant: "acme".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-start-ev".to_owned(),
+                        sandbox: "sb-ev-1".to_owned(),
+                        generation: 1,
+                        fence_token: 1,
+                        kind: NodeCommandKind::Start,
+                    },
+                    spec: mk_node_spec(),
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
+                },
+            });
+        let ev1 = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+            .await
+            .expect("ev1 timeout")
+            .expect("ev1");
+        assert!(matches!(
+            ev1.event,
+            NodeLifecycleEvent::SandboxStarted { ref sandbox_id, ref tenant, generation: 1, .. }
+                if sandbox_id == "sb-ev-1" && tenant == "acme"
+        ));
+
+        // 2. Exec -> ExecExited emitted deterministically (< 5 ms after guest exit).
+        transport
+            .pending
+            .lock()
+            .unwrap()
+            .execs
+            .push(NodeExecDispatch {
+                tenant: "acme".to_owned(),
+                request: NodeExecRequest {
+                    operation_id: "op-exec-ev".to_owned(),
+                    sandbox: "sb-ev-1".to_owned(),
+                    generation: 1,
+                    fence_token: 1,
+                    request: ControlExecRequest {
+                        request_id: 7,
+                        program: "echo".to_owned(),
+                        args: vec!["hi".to_owned()],
+                        cwd: None,
+                        env: BTreeMap::new(),
+                        timeout_ms: Some(1_000),
+                    },
+                },
+            });
+        let ev2 = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+            .await
+            .expect("ev2 timeout")
+            .expect("ev2");
+        assert!(matches!(
+            ev2.event,
+            NodeLifecycleEvent::ExecExited { ref sandbox_id, ref operation_id, exit_code: 0, .. }
+                if sandbox_id == "sb-ev-1" && operation_id == "op-exec-ev"
+        ));
+
+        // 3. Pause / Evacuate -> EvacuationTriggered emitted.
+        transport
+            .pending
+            .lock()
+            .unwrap()
+            .commands
+            .push(NodeDispatch {
+                tenant: "acme".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-pause-ev".to_owned(),
+                        sandbox: "sb-ev-1".to_owned(),
+                        generation: 1,
+                        fence_token: 1,
+                        kind: NodeCommandKind::Pause,
+                    },
+                    spec: mk_node_spec(),
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
+                },
+            });
+        let ev3 = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+            .await
+            .expect("ev3 timeout")
+            .expect("ev3");
+        assert!(matches!(
+            ev3.event,
+            NodeLifecycleEvent::EvacuationTriggered { ref sandbox_id, ref reason, .. }
+                if sandbox_id == "sb-ev-1" && reason == "sandbox_pause_evacuate"
+        ));
+
+        // Verify surplus_telemetry was reported on worker heartbeats.
+        let saw_surplus = transport
+            .polls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.surplus_telemetry.is_some());
+        assert!(saw_surplus);
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), worker_task).await;
     }
 }

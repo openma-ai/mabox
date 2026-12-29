@@ -2,6 +2,7 @@
 
 pub mod acp;
 pub mod attestation;
+pub mod events;
 pub mod exchange;
 pub mod mesh;
 pub mod parking;
@@ -13,6 +14,10 @@ pub use attestation::{
     AttestationPublicKey, AttestationVerificationError, ExecutionAttestationPayload,
     SignedExecutionAttestation, canonical_json_value_bytes, decode_base64_standard,
     encode_base64_standard, normalize_egress_hosts, sanitize_egress_hostname,
+};
+pub use events::{
+    MAX_LIFECYCLE_EVENT_LINE_BYTES, MemoryPressureLevel, NodeLifecycleEvent,
+    NodeLifecycleEventEnvelope, decode_lifecycle_event_ndjson, encode_lifecycle_event_ndjson,
 };
 
 pub use exchange::{

@@ -1546,6 +1546,7 @@ mod tests {
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
+            surplus_telemetry: None,
             attestation_public_key: None,
             unexpected_restart_count: 2,
             last_unexpected_restart_unix_ms: Some(2_500),

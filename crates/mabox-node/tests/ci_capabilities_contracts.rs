@@ -230,6 +230,7 @@ impl ControlTransport for EmbeddedControlTransport {
                 cuda_checkpoint_available: request.cuda_checkpoint_available,
                 trusted_tenant_scope: request.trusted_tenant_scope,
                 host_zram: request.host_zram,
+                surplus_telemetry: request.surplus_telemetry,
                 attestation_public_key: request.attestation_public_key,
                 in_flight_operation_ids: request.in_flight_operation_ids,
             })
@@ -434,6 +435,8 @@ async fn short_hard_ttl_e2e_reaps_running_sandbox_on_worker_with_zero_leaks() {
         vfs_manager: None,
         peer_client_config: None,
         attestation_signer: None,
+        lifecycle_events: None,
+        surplus_controller: None,
     };
     let (ready_tx, ready_rx) = oneshot::channel();
     let worker_task = tokio::spawn(run_sharded_worker(

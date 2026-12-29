@@ -66,6 +66,7 @@ pub mod exchange_vfs;
 mod gvisor;
 pub mod isolate;
 pub mod lazy_erofs;
+pub mod lifecycle_events;
 mod linux_ns;
 pub mod live_migration;
 mod local;
@@ -1636,6 +1637,10 @@ pub struct FirecrackerRuntimeConfig {
     /// Optional `cgroup v2` root directory override (`None` uses `/sys/fs/cgroup`
     /// on Linux; injectable for cross-platform unit tests).
     pub cgroup_v2_root: Option<PathBuf>,
+    /// Optional single-host `R + S` resource partition isolating elastic CPU
+    /// sandboxes strictly onto disjoint surplus `cpuset.cpus`, unpinned RAM,
+    /// and lower `cpu.weight`/`io.weight` (Issue #235, `INV-S43`).
+    pub surplus_partition: Option<mabox_core::fsm::node::HostResourcePartition>,
     /// Optional post-build working-set access capture configuration for Golden
     /// Snapshot publication (`build_template` / `bake_golden_snapshot`).
     /// When `None`, no post-build probe restore is run (zero overhead).
@@ -1970,6 +1975,7 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("zram_overcommit_enabled", &self.zram_overcommit_enabled)
             .field("zram_pool_disksize_bytes", &self.zram_pool_disksize_bytes)
             .field("cgroup_v2_root", &self.cgroup_v2_root)
+            .field("surplus_partition", &self.surplus_partition)
             .field(
                 "golden_working_set_capture",
                 &self.golden_working_set_capture,
@@ -2041,6 +2047,7 @@ impl FirecrackerRuntimeConfig {
             zram_overcommit_enabled: None,
             zram_pool_disksize_bytes: None,
             cgroup_v2_root: None,
+            surplus_partition: None,
             golden_working_set_capture: None,
             pre_restored_pool_max_slots: 0,
             pre_restored_pool_max_ram_bytes:
@@ -6347,6 +6354,9 @@ impl FirecrackerRuntime {
                 ),
                 cpu_weight,
                 cpu_max,
+                cpuset_cpus: None,
+                cpuset_mems: None,
+                io_weight: None,
             }
         } else {
             crate::engine_kit::FirecrackerCgroupV2Limits {
@@ -6355,8 +6365,22 @@ impl FirecrackerRuntime {
                 memory_swap_max_bytes: None,
                 cpu_weight,
                 cpu_max,
+                cpuset_cpus: None,
+                cpuset_mems: None,
+                io_weight: None,
             }
         };
+        if let Some(partition) = &self.config.surplus_partition {
+            return crate::engine_kit::attach_pid_to_surplus_cgroup_v2(
+                &cgroup_root,
+                id.as_str(),
+                pid,
+                partition,
+                u64::from(guest_memory_mib),
+                &limits,
+            )
+            .ok();
+        }
         crate::engine_kit::attach_pid_to_sandbox_cgroup_v2(&cgroup_root, id.as_str(), pid, &limits)
             .ok()
     }

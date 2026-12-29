@@ -1,0 +1,301 @@
+// First-Principles ILVM v1.0 specification: Single-Host Controlled R + S
+// CPU/RAM Oversubscription, Hard Non-Oversubscribable Fences, Automatic
+// Overflow, and Preemptive Shedding (Issue #235, INV-S43 / INV-L30).
+//
+// Models a hybrid GPU + CPU host partitioned into:
+//   - Hard non-oversubscribable Reserved fences for primary latency-critical
+//     workloads (`R`) and `BulkMemory` IO threads: GPU HBM, Tier-1 Pinned
+//     DMA/RDMA RAM (`#231`), and dedicated `cpuset.cpus` with max `cpu.weight`
+//     / `io.weight`.
+//   - Elastic Surplus pool harvesting disjoint surplus `cpuset.cpus` and
+//     unpinned host RAM for preemptible `L3 Firecracker` / `L2` sandboxes (`S`),
+//     with fail-closed kernel cgroup fence attachment (`@apply_surplus_fence`).
+//   - Automatic overflow to CPU-only pool and preemptive `Evacuate` (`#232`)
+//     shedding (`@evacuate_surplus`) whenever local surplus CPU/RAM crosses the
+//     high watermark or a heavy host CPU-offload workload (`T`) becomes active.
+//
+// Safety invariants (INV-S43):
+//   1. INV_HARD_FENCES_INTACT: Surplus workloads NEVER touch GPU HBM,
+//      Tier-1 Pinned DMA/RDMA RAM, or reserved dispatch/IO `cpuset.cpus`
+//      (`ever_fence_breached == false`), and every acknowledged surplus
+//      admission witnesses an applied cgroup fence (`admit_acked => admit_applied`).
+//   2. INV_NO_ADMISSION_UNDER_OVERFLOW_OR_OFFLOAD: New surplus admissions are
+//      strictly rejected (overflowed to CPU-only pool) whenever the host is
+//      under high surplus watermark pressure, active host CPU-offload, or
+//      active shedding (`ever_admitted_while_blocked == false`).
+//   3. INV_SHEDDING_CONSERVATION: Active surplus, preemptible surplus, and
+//      in-flight evacuation slots stay strictly conserved within host bounds,
+//      and every acknowledged evacuation witnesses an applied driver commit.
+//   4. INV_NO_ILLEGAL_TRANSITION: Every flow enforces strict preconditions
+//      and post-effect soundness (`ever_illegal_transition == false`).
+//
+// Liveness invariants (INV-L30):
+//   1. LIVE_SHEDDING_CONVERGES: Every in-flight preemptive evacuation settles
+//      cleanly out of `Shedding` with zero wedged slots.
+//   2. LIVE_PRESSURE_SHEDS_PREEMPTIBLE: Under sustained high watermark or
+//      host CPU-offload pressure, preemptible surplus sandboxes deterministically
+//      evacuate off the GPU host (`preemptible_surplus == 0`).
+
+module host_surplus_oversubscription version 1
+
+type SurplusPhase = enum { Open, Overflowing, Shedding }
+
+state HostSurplusOversubscription {
+  phase: SurplusPhase = Open,
+
+  // Hard non-oversubscribable reserved fences (always held intact for R / BulkMemory).
+  reserved_gpu_hbm_locked: bool = true,
+  reserved_pinned_ram_locked: bool = true,
+  reserved_cpus_disjoint: bool = true,
+  surplus_gpu_hbm_used: u64 = 0,
+  surplus_pinned_ram_used: u64 = 0,
+
+  // Surplus harvesting capacity & bounded evacuation state (max 2 surplus sandboxes).
+  active_surplus: u64 = 0,
+  preemptible_surplus: u64 = 0,
+  evacuating_surplus: u64 = 0,
+  admitted_total: u64 = 0,
+
+  // Host pressure & CPU-offload posture signals.
+  watermark_high: bool = false,
+  cpu_offload_active: bool = false,
+
+  // Monotonic fencing epoch advancing on every committed evacuation.
+  monotonic fence_epoch: u64 = 1,
+  evac_epoch: u64 = 0,
+
+  // Post-effect acknowledgment soundness witnesses.
+  admit_applied: bool = false,
+  admit_acked: bool = false,
+  evac_applied: bool = false,
+  evac_acked: bool = false,
+
+  // Safety violation latches (must remain false in every reachable state).
+  ever_fence_breached: bool = false,
+  ever_admitted_while_blocked: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  // Attaches a new surplus `S` sandbox strictly to disjoint surplus `cpuset.cpus`,
+  // bounded unpinned RAM, and lower `cpu.weight`/`io.weight` (fail-closed).
+  mutating driver_attach_surplus_fence() -> ()
+    apply {
+      if phase == Open && watermark_high == false && cpu_offload_active == false && active_surplus < 2 && admitted_total < 2 && reserved_gpu_hbm_locked == true && reserved_pinned_ram_locked == true && reserved_cpus_disjoint == true && surplus_gpu_hbm_used == 0 && surplus_pinned_ram_used == 0 {
+        active_surplus = active_surplus + 1;
+        preemptible_surplus = preemptible_surplus + 1;
+        admitted_total = admitted_total + 1;
+        admit_applied = true;
+      }
+    };
+
+  // Invokes `#232` Evacuate on one preemptible surplus `S` sandbox on the GPU host.
+  mutating driver_evacuate_surplus(expected_epoch: u64) -> ()
+    apply {
+      if phase == Shedding && evacuating_surplus == 1 && active_surplus > 0 && preemptible_surplus > 0 && expected_epoch == fence_epoch && fence_epoch < 3 {
+        active_surplus = active_surplus - 1;
+        preemptible_surplus = preemptible_surplus - 1;
+        evacuating_surplus = 0;
+        fence_epoch = fence_epoch + 1;
+        evac_applied = true;
+        if cpu_offload_active == true || watermark_high == true {
+          phase = Overflowing;
+        } else {
+          phase = Open;
+        }
+      }
+    };
+}
+
+invariant INV_HARD_FENCES_INTACT "Surplus workloads never breach GPU HBM, Tier-1 Pinned RAM, or reserved dispatch cpuset fences" {
+  ever_fence_breached == false &&
+  reserved_gpu_hbm_locked == true &&
+  reserved_pinned_ram_locked == true &&
+  reserved_cpus_disjoint == true &&
+  surplus_gpu_hbm_used == 0 &&
+  surplus_pinned_ram_used == 0 &&
+  (admit_acked == true => admit_applied == true)
+}
+
+invariant INV_NO_ADMISSION_UNDER_OVERFLOW_OR_OFFLOAD "New surplus admissions never occur while overflowing, shedding, or under host CPU offload" {
+  ever_admitted_while_blocked == false &&
+  ((watermark_high == true || cpu_offload_active == true) => phase != Open) &&
+  ((watermark_high == false && cpu_offload_active == false && evacuating_surplus == 0) => phase == Open)
+}
+
+invariant INV_SHEDDING_CONSERVATION "Surplus capacity and in-flight evacuations are conserved and acks witness real driver commits" {
+  active_surplus <= 2 &&
+  preemptible_surplus <= active_surplus &&
+  evacuating_surplus <= preemptible_surplus &&
+  evacuating_surplus <= 1 &&
+  (phase == Shedding => evacuating_surplus == 1) &&
+  (phase != Shedding => evacuating_surplus == 0) &&
+  (evac_acked == true => evac_applied == true) &&
+  fence_epoch >= 1 &&
+  fence_epoch <= 3
+}
+
+invariant INV_NO_ILLEGAL_TRANSITION "All oversubscription and shedding flows enforce strict preconditions and post-effect soundness" {
+  ever_illegal_transition == false
+}
+
+eventually strong_fair LIVE_SHEDDING_CONVERGES "Every in-flight preemptive evacuation converges cleanly out of Shedding" {
+  phase == Shedding ~> phase != Shedding
+}
+
+eventually strong_fair LIVE_PRESSURE_SHEDS_PREEMPTIBLE "Under sustained high watermark or host CPU offload, preemptible surplus sandboxes evacuate off the GPU host" {
+  ((watermark_high == true || cpu_offload_active == true) && preemptible_surplus > 0) ~>
+    (preemptible_surplus == 0 || (watermark_high == false && cpu_offload_active == false))
+}
+
+// --- Surplus sandbox admission & natural exit ---
+
+flow admit_surplus_sandbox()
+  requires phase == Open && watermark_high == false && cpu_offload_active == false && active_surplus < 2 && admitted_total < 2
+{
+  if reserved_gpu_hbm_locked != true || reserved_pinned_ram_locked != true || reserved_cpus_disjoint != true || surplus_gpu_hbm_used != 0 || surplus_pinned_ram_used != 0 {
+    ever_fence_breached = true;
+    return Err("hard_fence_breached");
+  }
+  if phase != Open || watermark_high == true || cpu_offload_active == true || active_surplus >= 2 {
+    ever_admitted_while_blocked = true;
+    return Err("overflow_to_cpu_pool");
+  }
+  admit_applied = false;
+  admit_acked = false;
+
+  @apply_surplus_fence
+  perform driver_attach_surplus_fence() on {
+    Rejected | Ambiguous => {
+      // Fail closed on cgroup/cpuset attachment failure; caller spills to CPU-only pool.
+      return Err("fence_attach_failed");
+    }
+  };
+
+  if admit_applied != true {
+    ever_fence_breached = true;
+    return Err("fence_not_applied");
+  }
+  admit_acked = true;
+  return Ok();
+}
+
+flow release_surplus_sandbox()
+  requires active_surplus > 0 && evacuating_surplus == 0
+{
+  if active_surplus == 0 || evacuating_surplus != 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_release");
+  }
+  active_surplus = active_surplus - 1;
+  if preemptible_surplus > active_surplus {
+    preemptible_surplus = active_surplus;
+  }
+  return Ok();
+}
+
+// --- Host surplus watermark & CPU-offload workload posture transitions ---
+
+flow signal_watermark_high()
+  requires watermark_high == false
+{
+  if watermark_high != false {
+    ever_illegal_transition = true;
+    return Err("illegal_watermark_high");
+  }
+  watermark_high = true;
+  if phase == Open {
+    phase = Overflowing;
+  }
+  return Ok();
+}
+
+flow signal_watermark_clear()
+  requires watermark_high == true
+{
+  if watermark_high != true {
+    ever_illegal_transition = true;
+    return Err("illegal_watermark_clear");
+  }
+  watermark_high = false;
+  if phase == Overflowing && cpu_offload_active == false {
+    phase = Open;
+  }
+  return Ok();
+}
+
+flow signal_cpu_offload_start()
+  requires cpu_offload_active == false
+{
+  if cpu_offload_active != false {
+    ever_illegal_transition = true;
+    return Err("illegal_offload_start");
+  }
+  cpu_offload_active = true;
+  if phase == Open {
+    phase = Overflowing;
+  }
+  return Ok();
+}
+
+flow signal_cpu_offload_stop()
+  requires cpu_offload_active == true
+{
+  if cpu_offload_active != true {
+    ever_illegal_transition = true;
+    return Err("illegal_offload_stop");
+  }
+  cpu_offload_active = false;
+  if phase == Overflowing && watermark_high == false {
+    phase = Open;
+  }
+  return Ok();
+}
+
+// --- Preemptive shedding (`Evacuate` #232) ---
+
+flow begin_preemptive_shed()
+  requires phase == Overflowing && (watermark_high == true || cpu_offload_active == true) && preemptible_surplus > 0 && evacuating_surplus == 0
+{
+  if phase != Overflowing || (watermark_high == false && cpu_offload_active == false) || preemptible_surplus == 0 || evacuating_surplus != 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_begin_shed");
+  }
+  phase = Shedding;
+  evacuating_surplus = 1;
+  evac_epoch = fence_epoch;
+  evac_applied = false;
+  evac_acked = false;
+  return Ok();
+}
+
+flow complete_preemptive_shed()
+  requires phase == Shedding && evacuating_surplus == 1
+{
+  if phase != Shedding || evacuating_surplus != 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_complete_shed");
+  }
+  @evacuate_surplus
+  perform driver_evacuate_surplus(evac_epoch) on {
+    Rejected | Ambiguous => {
+      // Transient evacuation failure rolls back the in-flight slot cleanly
+      // without dropping active surplus accounting (next cycle retries).
+      if phase == Shedding {
+        evacuating_surplus = 0;
+        if cpu_offload_active == true || watermark_high == true {
+          phase = Overflowing;
+        } else {
+          phase = Open;
+        }
+      }
+      return Err("evacuate_retry");
+    }
+  };
+  if phase == Shedding || evacuating_surplus != 0 || evac_applied != true {
+    ever_illegal_transition = true;
+    return Err("evacuate_not_applied");
+  }
+  evac_acked = true;
+  return Ok();
+}

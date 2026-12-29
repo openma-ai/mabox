@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use mabox_core::fsm::node::{
@@ -881,6 +882,12 @@ pub struct FirecrackerCgroupV2Limits {
     /// Optional Linux `cgroup v2` `cpu.max` (`"<quota_usec> <period_usec>"`)
     /// capping peak burst utilization at `cpu_burst_vcpus`.
     pub cpu_max: Option<String>,
+    /// Optional Linux `cgroup v2` `cpuset.cpus` list isolating reserved vs surplus cores.
+    pub cpuset_cpus: Option<String>,
+    /// Optional Linux `cgroup v2` `cpuset.mems` NUMA memory node list.
+    pub cpuset_mems: Option<String>,
+    /// Optional Linux `cgroup v2` `io.weight` (`1..=10000`, written as `"default <W>"`).
+    pub io_weight: Option<u32>,
 }
 
 /// Sanitizes an arbitrary sandbox ID into a safe single-component cgroup leaf
@@ -903,7 +910,8 @@ pub fn sanitize_cgroup_leaf_name(sandbox_id: &str) -> String {
 
 /// Places a Firecracker VMM process `pid` into a dedicated per-sandbox
 /// `cgroup v2` directory `<cgroup_root>/mabox.slice/sb-<sanitized_id>` and
-/// applies `memory.max`, `memory.high`, and `memory.swap.max`.
+/// applies `memory.max`, `memory.high`, `memory.swap.max`, `cpu.weight`,
+/// `cpu.max`, `cpuset.cpus`, `cpuset.mems`, and `io.weight`.
 ///
 /// # Errors
 ///
@@ -916,20 +924,29 @@ pub fn attach_pid_to_sandbox_cgroup_v2(
     pid: u32,
     limits: &FirecrackerCgroupV2Limits,
 ) -> io::Result<PathBuf> {
-    let slice_dir = cgroup_root.join("mabox.slice");
+    attach_pid_to_slice_cgroup_v2(cgroup_root, "mabox.slice", sandbox_id, pid, limits)
+}
+
+fn enable_cgroup_v2_controllers(dir: &Path) {
+    let subtree = dir.join("cgroup.subtree_control");
+    if subtree.exists() {
+        for controller in ["+memory", "+cpu", "+cpuset", "+io"] {
+            let _ = fs::write(&subtree, controller);
+        }
+    }
+}
+
+fn attach_pid_to_slice_cgroup_v2(
+    cgroup_root: &Path,
+    slice_name: &str,
+    sandbox_id: &str,
+    pid: u32,
+    limits: &FirecrackerCgroupV2Limits,
+) -> io::Result<PathBuf> {
+    let slice_dir = cgroup_root.join(slice_name);
     fs::create_dir_all(&slice_dir)?;
-    // Enable the memory and cpu controllers along the parent slice (best-effort;
-    // already enabled on standard systemd hosts or absent in temp-dir test fixtures).
-    let root_subtree = cgroup_root.join("cgroup.subtree_control");
-    if root_subtree.exists() {
-        let _ = fs::write(&root_subtree, "+memory");
-        let _ = fs::write(&root_subtree, "+cpu");
-    }
-    let slice_subtree = slice_dir.join("cgroup.subtree_control");
-    if slice_subtree.exists() {
-        let _ = fs::write(&slice_subtree, "+memory");
-        let _ = fs::write(&slice_subtree, "+cpu");
-    }
+    enable_cgroup_v2_controllers(cgroup_root);
+    enable_cgroup_v2_controllers(&slice_dir);
 
     let leaf_dir = slice_dir.join(sanitize_cgroup_leaf_name(sandbox_id));
     fs::create_dir_all(&leaf_dir)?;
@@ -947,13 +964,213 @@ pub fn attach_pid_to_sandbox_cgroup_v2(
         let _ = fs::write(leaf_dir.join("memory.swap.max"), swap_max.to_string());
     }
     if let Some(weight) = limits.cpu_weight {
-        let _ = fs::write(leaf_dir.join("cpu.weight"), weight.to_string());
+        let _ = fs::write(
+            leaf_dir.join("cpu.weight"),
+            weight.clamp(1, 10_000).to_string(),
+        );
     }
     if let Some(cpu_max) = &limits.cpu_max {
         let _ = fs::write(leaf_dir.join("cpu.max"), cpu_max);
     }
+    if let Some(cpuset) = &limits.cpuset_cpus {
+        let _ = fs::write(leaf_dir.join("cpuset.cpus"), cpuset);
+    }
+    if let Some(mems) = &limits.cpuset_mems {
+        let _ = fs::write(leaf_dir.join("cpuset.mems"), mems);
+    }
+    if let Some(io_weight) = limits.io_weight {
+        let _ = fs::write(
+            leaf_dir.join("io.weight"),
+            format!("default {}", io_weight.clamp(1, 10_000)),
+        );
+    }
     fs::write(leaf_dir.join("cgroup.procs"), pid.to_string())?;
     Ok(leaf_dir)
+}
+
+/// Applies the dedicated high-priority `cgroup v2` slice
+/// (`<cgroup_root>/mabox-reserved.slice`) for primary GPU workloads (`R`) and
+/// `BulkMemory` IO threads (`cpuset.cpus = partition.reserved_cpuset`,
+/// `cpu.weight = 10000`, `io.weight = default 10000`, Issue #235, `INV-S43`).
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if `partition.reserved_cpuset` is empty or creating
+/// the cgroup directory / attaching `pids` fails.
+pub fn apply_reserved_slice_cgroup_v2(
+    cgroup_root: &Path,
+    partition: &mabox_core::fsm::node::HostResourcePartition,
+    pids: &[u32],
+) -> io::Result<PathBuf> {
+    if partition.reserved_cpuset.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reserved_cpuset must not be empty",
+        ));
+    }
+    let slice_dir = cgroup_root.join("mabox-reserved.slice");
+    fs::create_dir_all(&slice_dir)?;
+    enable_cgroup_v2_controllers(cgroup_root);
+    let _ = fs::write(slice_dir.join("cpuset.cpus"), &partition.reserved_cpuset);
+    let _ = fs::write(
+        slice_dir.join("cpu.weight"),
+        partition.reserved_cpu_weight.clamp(1, 10_000).to_string(),
+    );
+    let _ = fs::write(
+        slice_dir.join("io.weight"),
+        format!("default {}", partition.reserved_io_weight.clamp(1, 10_000)),
+    );
+    for &pid in pids {
+        fs::write(slice_dir.join("cgroup.procs"), pid.to_string())?;
+    }
+    Ok(slice_dir)
+}
+
+/// Fail-closed placement of an elastic surplus CPU sandbox (`S`) into
+/// `<cgroup_root>/mabox-surplus.slice/sb-<sanitized_id>` strictly on disjoint
+/// `partition.surplus_cpuset`, capped `cpu.weight` / `io.weight`, and bounded
+/// unpinned surplus RAM (`Issue #235`, `INV-S43`).
+///
+/// # Errors
+///
+/// Fails closed with [`io::ErrorKind::PermissionDenied`] if
+/// [`mabox_core::fsm::node::validate_hard_isolation_fences`] fails, or returns
+/// an [`io::Error`] if writing the cgroup directory / `cgroup.procs` fails.
+pub fn attach_pid_to_surplus_cgroup_v2(
+    cgroup_root: &Path,
+    sandbox_id: &str,
+    pid: u32,
+    partition: &mabox_core::fsm::node::HostResourcePartition,
+    requested_memory_mib: u64,
+    limits: &FirecrackerCgroupV2Limits,
+) -> io::Result<PathBuf> {
+    mabox_core::fsm::node::validate_hard_isolation_fences(partition, 0, requested_memory_mib)
+        .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))?;
+
+    let surplus_cap_bytes = partition.surplus_memory_mib.saturating_mul(1024 * 1024);
+    let effective_mem_max = if limits.memory_max_bytes > 0 {
+        limits.memory_max_bytes.min(surplus_cap_bytes)
+    } else {
+        requested_memory_mib
+            .saturating_mul(1024 * 1024)
+            .min(surplus_cap_bytes)
+    };
+    let effective_limits = FirecrackerCgroupV2Limits {
+        memory_max_bytes: effective_mem_max,
+        memory_high_bytes: limits.memory_high_bytes.map(|h| h.min(effective_mem_max)),
+        memory_swap_max_bytes: limits.memory_swap_max_bytes,
+        cpu_weight: Some(
+            limits
+                .cpu_weight
+                .unwrap_or(partition.surplus_cpu_weight)
+                .min(partition.surplus_cpu_weight),
+        ),
+        cpu_max: limits.cpu_max.clone(),
+        cpuset_cpus: Some(partition.surplus_cpuset.clone()),
+        cpuset_mems: limits.cpuset_mems.clone(),
+        io_weight: Some(
+            limits
+                .io_weight
+                .unwrap_or(partition.surplus_io_weight)
+                .min(partition.surplus_io_weight),
+        ),
+    };
+    let leaf = attach_pid_to_slice_cgroup_v2(
+        cgroup_root,
+        "mabox-surplus.slice",
+        sandbox_id,
+        pid,
+        &effective_limits,
+    )?;
+    // Defense-in-depth on Linux when cpuset delegation is unavailable: enforce
+    // hard CPU affinity strictly inside disjoint surplus logical CPUs.
+    let _ = crate::cpu_pinning::apply_process_cpu_affinity(pid, &partition.surplus_cpus);
+    Ok(leaf)
+}
+
+/// Live host-side controller coordinating a GPU/hybrid node's [`HostResourcePartition`]
+/// and optional heavy host-CPU-offload signal (`MABOX_CPU_OFFLOAD_ACTIVE_FILE`) to emit
+/// hysteresis-guarded [`mabox_core::fsm::node::HostSurplusTelemetry`] on worker heartbeats
+/// (Issue #235, `INV-S43`).
+#[derive(Debug)]
+pub struct HostSurplusController {
+    partition: mabox_core::fsm::node::HostResourcePartition,
+    cpu_offload_active: AtomicBool,
+    offload_signal_file: Option<PathBuf>,
+}
+
+impl HostSurplusController {
+    /// Creates a new controller wrapping a validated [`HostResourcePartition`].
+    #[must_use]
+    pub fn new(partition: mabox_core::fsm::node::HostResourcePartition) -> Arc<Self> {
+        Arc::new(Self {
+            partition,
+            cpu_offload_active: AtomicBool::new(false),
+            offload_signal_file: None,
+        })
+    }
+
+    /// Creates a controller that also monitors a local host file signaling active
+    /// CPU-offload workloads (`"1" | "true" | "active" | "on"`).
+    #[must_use]
+    pub fn with_offload_signal_file(
+        partition: mabox_core::fsm::node::HostResourcePartition,
+        signal_file: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            partition,
+            cpu_offload_active: AtomicBool::new(false),
+            offload_signal_file: Some(signal_file),
+        })
+    }
+
+    /// Returns the underlying validated [`HostResourcePartition`].
+    #[must_use]
+    pub const fn partition(&self) -> &mabox_core::fsm::node::HostResourcePartition {
+        &self.partition
+    }
+
+    /// Explicitly marks whether a heavy host CPU-offload workload is active.
+    pub fn set_cpu_offload_active(&self, active: bool) {
+        self.cpu_offload_active.store(active, Ordering::Release);
+    }
+
+    /// Returns `true` when either the in-process flag or optional signal file
+    /// indicates an active heavy host CPU-offload workload.
+    #[must_use]
+    pub fn is_cpu_offload_active(&self) -> bool {
+        if self.cpu_offload_active.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(path) = &self.offload_signal_file else {
+            return false;
+        };
+        fs::read_to_string(path).is_ok_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "active" | "yes" | "on"
+            )
+        })
+    }
+
+    /// Evaluates the next hysteresis-guarded [`HostSurplusTelemetry`] snapshot.
+    #[must_use]
+    pub fn evaluate_telemetry(
+        &self,
+        prev_posture: mabox_core::fsm::node::HostSurplusPosture,
+        host_cpu_used_pct: u8,
+        host_mem_used_pct: u8,
+    ) -> mabox_core::fsm::node::HostSurplusTelemetry {
+        let next = mabox_core::fsm::node::evaluate_surplus_watermark_posture(
+            prev_posture,
+            self.is_cpu_offload_active(),
+            host_cpu_used_pct,
+            host_mem_used_pct,
+            self.partition.high_watermark_pct,
+            self.partition.hysteresis_pct,
+        );
+        self.partition.to_telemetry(next)
+    }
 }
 
 /// Reads cumulative active CPU time (`usage_usec`) from a per-sandbox Linux
@@ -1253,6 +1470,9 @@ mod tests {
                 memory_swap_max_bytes: Some(256 * 1024 * 1024),
                 cpu_weight: Some(100),
                 cpu_max: Some("400000 100000".to_owned()),
+                cpuset_cpus: Some("2-7".to_owned()),
+                cpuset_mems: Some("0".to_owned()),
+                io_weight: Some(50),
             },
         )
         .expect("attach pid to sandbox cgroup");
@@ -1261,6 +1481,12 @@ mod tests {
         assert_eq!(
             fs::read_to_string(leaf.join("cpu.max")).unwrap(),
             "400000 100000"
+        );
+        assert_eq!(fs::read_to_string(leaf.join("cpuset.cpus")).unwrap(), "2-7");
+        assert_eq!(fs::read_to_string(leaf.join("cpuset.mems")).unwrap(), "0");
+        assert_eq!(
+            fs::read_to_string(leaf.join("io.weight")).unwrap(),
+            "default 50"
         );
         fs::write(
             leaf.join("cpu.stat"),
@@ -1286,6 +1512,151 @@ mod tests {
             fs::read_to_string(leaf.join("memory.reclaim")).unwrap(),
             (64_u64 * 1024 * 1024).to_string()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reserved_and_surplus_cgroup_v2_fences_enforce_disjoint_cpus_weights_and_ram_caps() {
+        let dir = unique_temp_dir("rs-fence");
+        let cg_root = dir.join("cgroup-root");
+        fs::create_dir_all(&cg_root).unwrap();
+        fs::write(cg_root.join("cgroup.subtree_control"), "").unwrap();
+
+        let partition = mabox_core::fsm::node::derive_host_resource_partition(
+            8, 16_384, 4_096, 512, None, None, None,
+        )
+        .expect("8-vCPU partition");
+        assert_eq!(partition.reserved_cpuset, "0-1");
+        assert_eq!(partition.surplus_cpuset, "2-7");
+        assert_eq!(partition.surplus_memory_mib, 11_776);
+
+        let reserved_dir =
+            apply_reserved_slice_cgroup_v2(&cg_root, &partition, &[101, 102]).expect("reserved");
+        assert_eq!(
+            fs::read_to_string(reserved_dir.join("cpuset.cpus")).unwrap(),
+            "0-1"
+        );
+        assert_eq!(
+            fs::read_to_string(reserved_dir.join("cpu.weight")).unwrap(),
+            "10000"
+        );
+        assert_eq!(
+            fs::read_to_string(reserved_dir.join("io.weight")).unwrap(),
+            "default 10000"
+        );
+        assert_eq!(
+            fs::read_to_string(reserved_dir.join("cgroup.procs")).unwrap(),
+            "102"
+        );
+
+        // Empty reserved cpuset fails closed.
+        let mut bad_part = partition.clone();
+        bad_part.reserved_cpuset.clear();
+        assert_eq!(
+            apply_reserved_slice_cgroup_v2(&cg_root, &bad_part, &[])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Surplus attachment caps cpu.weight, io.weight, memory.max, and uses disjoint cpuset.cpus.
+        let surplus_leaf = attach_pid_to_surplus_cgroup_v2(
+            &cg_root,
+            "sb-surplus-1",
+            std::process::id(),
+            &partition,
+            2_048,
+            &FirecrackerCgroupV2Limits {
+                memory_max_bytes: 0,
+                memory_high_bytes: Some(40_000 * 1024 * 1024),
+                memory_swap_max_bytes: None,
+                cpu_weight: Some(9_999), // must be clamped down to surplus_cpu_weight (100)
+                cpu_max: None,
+                cpuset_cpus: Some("0-7".to_owned()), // must be overridden to disjoint "2-7"
+                cpuset_mems: None,
+                io_weight: Some(9_999), // must be clamped down to surplus_io_weight (50)
+            },
+        )
+        .expect("attach surplus");
+        assert!(surplus_leaf.starts_with(cg_root.join("mabox-surplus.slice")));
+        assert_eq!(
+            fs::read_to_string(surplus_leaf.join("cpuset.cpus")).unwrap(),
+            "2-7"
+        );
+        assert_eq!(
+            fs::read_to_string(surplus_leaf.join("cpu.weight")).unwrap(),
+            "100"
+        );
+        assert_eq!(
+            fs::read_to_string(surplus_leaf.join("io.weight")).unwrap(),
+            "default 50"
+        );
+        let expected_mem_bytes = (2_048_u64 * 1024 * 1024).to_string();
+        assert_eq!(
+            fs::read_to_string(surplus_leaf.join("memory.max")).unwrap(),
+            expected_mem_bytes
+        );
+        assert_eq!(
+            fs::read_to_string(surplus_leaf.join("memory.high")).unwrap(),
+            expected_mem_bytes
+        );
+
+        // Request exceeding surplus_memory_mib (would breach pinned DMA RAM fence) fails closed.
+        let err = attach_pid_to_surplus_cgroup_v2(
+            &cg_root,
+            "sb-breach",
+            std::process::id(),
+            &partition,
+            partition.surplus_memory_mib + 1,
+            &FirecrackerCgroupV2Limits::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // HostSurplusController watermark hysteresis + CPU-offload file signal.
+        let sig_file = dir.join("cpu_offload_active");
+        let ctrl = HostSurplusController::with_offload_signal_file(partition, sig_file.clone());
+        assert!(!ctrl.is_cpu_offload_active());
+        let t_open =
+            ctrl.evaluate_telemetry(mabox_core::fsm::node::HostSurplusPosture::Open, 40, 50);
+        assert_eq!(
+            t_open.posture,
+            mabox_core::fsm::node::HostSurplusPosture::Open
+        );
+        assert_eq!(t_open.reserved_cpus, 2);
+        assert_eq!(t_open.surplus_cpus, 6);
+        let t_over =
+            ctrl.evaluate_telemetry(mabox_core::fsm::node::HostSurplusPosture::Open, 80, 50);
+        assert_eq!(
+            t_over.posture,
+            mabox_core::fsm::node::HostSurplusPosture::Overflowing
+        );
+        let t_hold = ctrl.evaluate_telemetry(t_over.posture, 76, 50);
+        assert_eq!(
+            t_hold.posture,
+            mabox_core::fsm::node::HostSurplusPosture::Overflowing
+        );
+        let t_reopen = ctrl.evaluate_telemetry(t_hold.posture, 75, 50);
+        assert_eq!(
+            t_reopen.posture,
+            mabox_core::fsm::node::HostSurplusPosture::Open
+        );
+
+        fs::write(&sig_file, "1\n").unwrap();
+        assert!(ctrl.is_cpu_offload_active());
+        let t_offload = ctrl.evaluate_telemetry(t_reopen.posture, 10, 10);
+        assert_eq!(
+            t_offload.posture,
+            mabox_core::fsm::node::HostSurplusPosture::CpuOffloadBlocked
+        );
+        fs::write(&sig_file, "0\n").unwrap();
+        assert!(!ctrl.is_cpu_offload_active());
+        ctrl.set_cpu_offload_active(true);
+        assert!(ctrl.is_cpu_offload_active());
+        ctrl.set_cpu_offload_active(false);
+        assert!(!ctrl.is_cpu_offload_active());
 
         let _ = fs::remove_dir_all(&dir);
     }

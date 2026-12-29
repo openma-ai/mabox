@@ -876,10 +876,17 @@ fn build_control_backend_runtime(
             if config.overcommit.max_allocated_memory_mib == 0 && initial_memory_mib > 0 {
                 config.overcommit.max_allocated_memory_mib = initial_memory_mib;
             }
+            let capacity_gpus = mabox_node::engine_kit::parse_capacity_gpus(
+                env::var("MABOX_CAPACITY_GPUS").ok().as_deref(),
+            );
+            let physical_memory_mib = explicit_capacity_memory_mib
+                .or_else(|| host_mem.as_ref().map(|mem| mem.total_mib))
+                .unwrap_or(initial_memory_mib)
+                .max(1);
             if let Some(ctrl) = mabox_node::engine_kit::resolve_host_surplus_controller_from_env(
                 usize::try_from(physical_cpu).unwrap_or(1),
-                initial_memory_mib.max(1),
-                0,
+                physical_memory_mib,
+                capacity_gpus,
                 overcommit.host_memory_reserve_mib,
             ) {
                 config.surplus_partition = Some(ctrl.partition().clone());

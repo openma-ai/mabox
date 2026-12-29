@@ -927,9 +927,24 @@ pub fn attach_pid_to_sandbox_cgroup_v2(
     attach_pid_to_slice_cgroup_v2(cgroup_root, "mabox.slice", sandbox_id, pid, limits)
 }
 
+fn collect_cgroup_v2_subtree_control_chain(dir: &Path) -> Vec<PathBuf> {
+    let mut chain = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(path) = cur {
+        let subtree = path.join("cgroup.subtree_control");
+        if subtree.exists() {
+            chain.push(subtree);
+            cur = path.parent();
+        } else {
+            break;
+        }
+    }
+    chain.reverse();
+    chain
+}
+
 fn enable_cgroup_v2_controllers(dir: &Path) {
-    let subtree = dir.join("cgroup.subtree_control");
-    if subtree.exists() {
+    for subtree in collect_cgroup_v2_subtree_control_chain(dir) {
         for controller in ["+memory", "+cpu", "+cpuset", "+io"] {
             let _ = fs::write(&subtree, controller);
         }
@@ -1179,6 +1194,54 @@ pub fn parse_non_empty_env_path(value: Option<std::ffi::OsString>) -> Option<Pat
     value.filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// Parses an optional `MABOX_CAPACITY_GPUS` environment value into a GPU count (`0` when unset/invalid).
+#[must_use]
+pub fn parse_capacity_gpus(raw: Option<&str>) -> u32 {
+    raw.and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// Resolves an optional [`HostSurplusController`] from explicit physical-core
+/// [`crate::cpu_pinning::HostCpuTopology`] and deployment override values so
+/// reserved (`R`) and surplus (`S`) cpusets never share SMT hyper-thread siblings
+/// on the same physical CPU core (`Issue #235`, `INV-S43`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_host_surplus_controller_for_topology(
+    topology: &crate::cpu_pinning::HostCpuTopology,
+    total_memory_mib: u64,
+    capacity_gpus: u32,
+    host_kernel_reserve_mib: u64,
+    reserved_override: Option<usize>,
+    pinned_dma_ram_override: Option<u64>,
+    high_watermark_override: Option<u8>,
+    offload_signal_file: Option<PathBuf>,
+) -> Option<Arc<HostSurplusController>> {
+    if capacity_gpus == 0 && reserved_override.is_none() {
+        return None;
+    }
+    let core_groups: Vec<Vec<usize>> = topology
+        .cores()
+        .iter()
+        .map(|core| core.logical_cpus.clone())
+        .collect();
+    let pinned_dma_ram_mib = pinned_dma_ram_override.unwrap_or(total_memory_mib / 5);
+    let partition = mabox_core::fsm::node::derive_host_resource_partition_for_topology(
+        &core_groups,
+        total_memory_mib,
+        pinned_dma_ram_mib,
+        host_kernel_reserve_mib,
+        reserved_override,
+        high_watermark_override,
+        None,
+    )
+    .ok()?;
+    Some(match offload_signal_file {
+        Some(path) => HostSurplusController::with_offload_signal_file(partition, path),
+        None => HostSurplusController::new(partition),
+    })
+}
+
 /// Resolves an optional [`HostSurplusController`] from explicit topology &
 /// deployment override values (`Issue #235`, `AGENTS.md` §2 zero-config default).
 #[must_use]
@@ -1213,6 +1276,45 @@ pub fn resolve_host_surplus_controller_from_values(
     })
 }
 
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+fn resolve_host_surplus_controller_with_topology(
+    topology: &crate::cpu_pinning::HostCpuTopology,
+    total_cpus: usize,
+    total_memory_mib: u64,
+    capacity_gpus: u32,
+    host_kernel_reserve_mib: u64,
+    reserved_override: Option<usize>,
+    pinned_dma_ram_override: Option<u64>,
+    high_watermark_override: Option<u8>,
+    offload_signal_file: Option<PathBuf>,
+) -> Option<Arc<HostSurplusController>> {
+    let detected_cpus: usize = topology.cores().iter().map(|c| c.logical_cpus.len()).sum();
+    if detected_cpus == total_cpus {
+        resolve_host_surplus_controller_for_topology(
+            topology,
+            total_memory_mib,
+            capacity_gpus,
+            host_kernel_reserve_mib,
+            reserved_override,
+            pinned_dma_ram_override,
+            high_watermark_override,
+            offload_signal_file,
+        )
+    } else {
+        resolve_host_surplus_controller_from_values(
+            total_cpus,
+            total_memory_mib,
+            capacity_gpus,
+            host_kernel_reserve_mib,
+            reserved_override,
+            pinned_dma_ram_override,
+            high_watermark_override,
+            offload_signal_file,
+        )
+    }
+}
+
 /// Resolves an optional [`HostSurplusController`] from host hardware topology
 /// and optional `MABOX_*` deployment overrides (`MABOX_RESERVED_DISPATCH_CPUS`,
 /// `MABOX_PINNED_DMA_RAM_MIB`, `MABOX_SURPLUS_HIGH_WATERMARK_PCT`,
@@ -1235,7 +1337,9 @@ pub fn resolve_host_surplus_controller_from_env(
         .and_then(|v| v.trim().parse::<u8>().ok());
     let offload_signal =
         parse_non_empty_env_path(std::env::var_os("MABOX_CPU_OFFLOAD_ACTIVE_FILE"));
-    resolve_host_surplus_controller_from_values(
+    let topology = crate::cpu_pinning::HostCpuTopology::detect_host();
+    resolve_host_surplus_controller_with_topology(
+        &topology,
         total_cpus,
         total_memory_mib,
         capacity_gpus,
@@ -1818,6 +1922,80 @@ mod tests {
         assert_eq!(ov_ctrl.partition().reserved_pinned_ram_mib, 2_048);
         assert_eq!(ov_ctrl.partition().high_watermark_pct, 75);
         assert!(ov_ctrl.is_cpu_offload_active());
+
+        // GPU count parser, ancestor cgroup subtree chain, and SMT-aware topology resolver.
+        assert_eq!(parse_capacity_gpus(None), 0);
+        assert_eq!(parse_capacity_gpus(Some("bad")), 0);
+        assert_eq!(parse_capacity_gpus(Some(" 8 ")), 8);
+
+        let nested_parent = dir.join("cg_parent");
+        let nested_child = nested_parent.join("cg_child");
+        fs::create_dir_all(&nested_child).unwrap();
+        let parent_sub = nested_parent.join("cgroup.subtree_control");
+        let child_sub = nested_child.join("cgroup.subtree_control");
+        fs::write(&parent_sub, "").unwrap();
+        fs::write(&child_sub, "").unwrap();
+        assert_eq!(
+            collect_cgroup_v2_subtree_control_chain(&nested_child),
+            vec![parent_sub.clone(), child_sub.clone()]
+        );
+        enable_cgroup_v2_controllers(&nested_child);
+        assert_eq!(fs::read_to_string(&parent_sub).unwrap(), "+io");
+        assert_eq!(fs::read_to_string(&child_sub).unwrap(), "+io");
+
+        let smt_topo = crate::cpu_pinning::HostCpuTopology::from_entries(&[
+            (0, 0, 0),
+            (4, 0, 0),
+            (1, 0, 1),
+            (5, 0, 1),
+            (2, 0, 2),
+            (6, 0, 2),
+            (3, 0, 3),
+            (7, 0, 3),
+        ]);
+        assert!(
+            resolve_host_surplus_controller_for_topology(
+                &smt_topo, 30_000, 0, 512, None, None, None, None,
+            )
+            .is_none()
+        );
+        let smt_ctrl = resolve_host_surplus_controller_with_topology(
+            &smt_topo,
+            8,
+            30_000,
+            1,
+            512,
+            None,
+            None,
+            None,
+            Some(dir.join("cpu_offload_active")),
+        )
+        .expect("smt topology controller");
+        assert_eq!(smt_ctrl.partition().reserved_cpuset, "0,4");
+        assert_eq!(smt_ctrl.partition().surplus_cpuset, "1-3,5-7");
+        assert_eq!(smt_ctrl.partition().reserved_pinned_ram_mib, 6_000);
+        assert!(smt_ctrl.is_cpu_offload_active());
+        let smt_no_file = resolve_host_surplus_controller_for_topology(
+            &smt_topo,
+            30_000,
+            0,
+            512,
+            Some(2),
+            Some(4_096),
+            Some(75),
+            None,
+        )
+        .expect("smt topology controller with explicit reserved override and no GPUs");
+        assert_eq!(smt_no_file.partition().reserved_cpuset, "0,4");
+        assert_eq!(smt_no_file.partition().surplus_cpuset, "1-3,5-7");
+        assert_eq!(smt_no_file.partition().reserved_pinned_ram_mib, 4_096);
+        assert_eq!(smt_no_file.partition().high_watermark_pct, 75);
+        assert!(!smt_no_file.is_cpu_offload_active());
+        let mismatch_ctrl = resolve_host_surplus_controller_with_topology(
+            &smt_topo, 192, 1_048_576, 8, 512, None, None, None, None,
+        )
+        .expect("fallback flat controller when total_cpus != topology");
+        assert_eq!(mismatch_ctrl.partition().reserved_cpuset, "0-23");
 
         let _ = fs::remove_dir_all(&dir);
     }

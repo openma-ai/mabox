@@ -267,6 +267,23 @@ fn extract_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn publish_staged_dir(stage: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+    match fs::rename(stage, target_dir) {
+        Ok(()) => Ok(target_dir.to_path_buf()),
+        Err(_) if target_dir.is_dir() => {
+            let _ = fs::remove_dir_all(stage);
+            Ok(target_dir.to_path_buf())
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(stage);
+            Err(format!(
+                "failed to publish extracted package cache {}: {err}",
+                target_dir.display()
+            ))
+        }
+    }
+}
+
 fn ensure_tar_extracted_cached(
     tar_path: &Path,
     scope_dir: &Path,
@@ -283,20 +300,7 @@ fn ensure_tar_extracted_cached(
         let _ = fs::remove_dir_all(&stage);
         return Err(err);
     }
-    match fs::rename(&stage, &target_dir) {
-        Ok(()) => Ok(target_dir),
-        Err(_) if target_dir.is_dir() => {
-            let _ = fs::remove_dir_all(&stage);
-            Ok(target_dir)
-        }
-        Err(err) => {
-            let _ = fs::remove_dir_all(&stage);
-            Err(format!(
-                "failed to publish extracted package cache {}: {err}",
-                target_dir.display()
-            ))
-        }
-    }
+    publish_staged_dir(&stage, &target_dir)
 }
 
 /// Materializes and cryptographically verifies the shared read-only host
@@ -535,6 +539,23 @@ pub fn materialize_package_cache_ext4(
     ))
 }
 
+fn publish_staged_file(stage_file: &Path, target_file: &Path) -> Result<PathBuf, String> {
+    match fs::rename(stage_file, target_file) {
+        Ok(()) => Ok(target_file.to_path_buf()),
+        Err(_) if target_file.is_file() => {
+            let _ = fs::remove_file(stage_file);
+            Ok(target_file.to_path_buf())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(stage_file);
+            Err(format!(
+                "failed to publish package cache ext4 {}: {err}",
+                target_file.display()
+            ))
+        }
+    }
+}
+
 fn ensure_ext4_packed_cached(
     lower_dir: &Path,
     scope_dir: &Path,
@@ -565,20 +586,7 @@ fn ensure_ext4_packed_cached(
             lower_dir.display()
         ));
     }
-    match fs::rename(&stage_ext4, &target_ext4) {
-        Ok(()) => Ok(target_ext4),
-        Err(_) if target_ext4.is_file() => {
-            let _ = fs::remove_file(&stage_ext4);
-            Ok(target_ext4)
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&stage_ext4);
-            Err(format!(
-                "failed to publish package cache ext4 {}: {err}",
-                target_ext4.display()
-            ))
-        }
-    }
+    publish_staged_file(&stage_ext4, &target_ext4)
 }
 
 #[cfg(test)]
@@ -917,6 +925,21 @@ mod tests {
         }
         assert!(extract_tar_safely(&abs_sym_tar, &root.join("out-abs")).is_err());
 
+        let rel_escape_sym_tar = root.join("rel-escape-sym.tar");
+        {
+            let mut builder =
+                tar::Builder::new(File::create(&rel_escape_sym_tar).expect("rel sym"));
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            builder
+                .append_link(&mut hdr, "sub/escape", "../../etc/passwd")
+                .expect("append rel escape sym");
+            builder.finish().expect("finish rel escape sym");
+        }
+        assert!(extract_tar_safely(&rel_escape_sym_tar, &root.join("out-rel-sym")).is_err());
+
         let fifo_tar = root.join("fifo.tar");
         {
             let mut builder = tar::Builder::new(File::create(&fifo_tar).expect("fifo tar"));
@@ -981,11 +1004,48 @@ mod tests {
                 .is_err()
         );
 
+        // Failure on layer 1 rolls back and removes layer 0's overlay directory cleanly.
+        let rollback_bundle = root.join("rollback-bundle");
+        let rollback_layers = vec![
+            ResolvedPackageCacheLayer {
+                cache_ref: "ok-dir@1.0".to_owned(),
+                ecosystem: PackageCacheEcosystem::Uv,
+                scope: PackageCacheScope::PublicImmutable,
+                artifact_ref: nested_a.display().to_string(),
+                sha256: Some(sha_n2.clone()),
+                mount_path: "/.mabox/pkg-cache/uv".to_owned(),
+                env_defaults: BTreeMap::new(),
+            },
+            missing_layer,
+        ];
+        assert!(
+            prepare_sandbox_package_cache_overlays(
+                &storage,
+                &rollback_bundle,
+                &rollback_layers,
+                Some("t1"),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            !rollback_bundle.join("pkg-cache").exists(),
+            "midway layer failure must roll back earlier overlays"
+        );
+
         // Tar with directory + setuid file + safe relative symlink extracts cleanly, strips setuid,
         // and caches on 2nd call.
         let good_tar = root.join("good-link.tar");
         {
             let mut builder = tar::Builder::new(File::create(&good_tar).expect("create good tar"));
+            let mut dot_hdr = tar::Header::new_gnu();
+            dot_hdr.set_entry_type(tar::EntryType::Directory);
+            dot_hdr.set_size(0);
+            dot_hdr.set_mode(0o755);
+            dot_hdr.set_cksum();
+            builder
+                .append_data(&mut dot_hdr, ".", &[][..])
+                .expect("cur dir");
             let mut dir_hdr = tar::Header::new_gnu();
             dir_hdr.set_entry_type(tar::EntryType::Directory);
             dir_hdr.set_size(0);
@@ -1001,6 +1061,13 @@ mod tests {
             builder
                 .append_data(&mut file_hdr, "sub/a.whl", &b"ok"[..])
                 .expect("file");
+            let mut wo_hdr = tar::Header::new_gnu();
+            wo_hdr.set_size(2);
+            wo_hdr.set_mode(0o0200);
+            wo_hdr.set_cksum();
+            builder
+                .append_data(&mut wo_hdr, "sub/b.whl", &b"ro"[..])
+                .expect("write-only file");
             let mut link_hdr = tar::Header::new_gnu();
             link_hdr.set_entry_type(tar::EntryType::Symlink);
             link_hdr.set_size(0);
@@ -1037,20 +1104,68 @@ mod tests {
                 .permissions()
                 .mode();
             assert_eq!(
-                mode & 0o7000,
-                0,
-                "setuid/setgid/sticky bits must be stripped"
+                mode & 0o7777,
+                0o0755,
+                "setuid/setgid/sticky bits must be stripped while preserving normal rwx bits"
             );
-            assert_ne!(mode & 0o0400, 0, "owner read bit must stay set");
+            let mode_b = fs::metadata(dir1.join("sub/b.whl"))
+                .expect("meta b")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode_b & 0o7777,
+                0o0600,
+                "owner read bit must be ORed in without clearing existing mode bits"
+            );
         }
 
-        // Mock mke2fs exercises local-tar, cas-tar, and local-dir -> cached ext4 packing + 2nd hit.
+        // Concurrent publish race and hard-error paths for staged dir & file helpers.
+        let race_dir_stage = root.join("race-dir-stage");
+        let race_dir_target = root.join("race-dir-target");
+        fs::create_dir_all(&race_dir_stage).expect("mkdir race stage");
+        fs::create_dir_all(&race_dir_target).expect("mkdir race target");
+        fs::write(race_dir_target.join("winner.txt"), b"win").expect("write winner");
+        assert_eq!(
+            publish_staged_dir(&race_dir_stage, &race_dir_target)
+                .expect("dir race winner accepted"),
+            race_dir_target
+        );
+        assert!(!race_dir_stage.exists());
+        assert!(
+            publish_staged_dir(
+                &root.join("missing-stage-dir"),
+                &root.join("missing-target-dir")
+            )
+            .is_err()
+        );
+
+        let race_file_target = root.join("race-file-target.ext4");
+        fs::write(&race_file_target, b"winner").expect("write race file");
+        assert_eq!(
+            publish_staged_file(&root.join("missing-stage.ext4"), &race_file_target)
+                .expect("file race winner accepted"),
+            race_file_target
+        );
+        assert!(
+            publish_staged_file(
+                &root.join("missing-stage-2.ext4"),
+                &root.join("missing-target-2.ext4"),
+            )
+            .is_err()
+        );
+
+        // Mock mke2fs exercises local-tar, cas-tar, and local-dir -> cached ext4 packing + 2nd hit,
+        // verifying explicit mke2fs_bin, label, min_size_mib/headroom_mib sizing, and corrupt cache repack.
         #[cfg(unix)]
         {
             let mock_mke2fs = root.join("mock-mke2fs.sh");
+            let mke2fs_log = root.join("mock-mke2fs.log");
             crate::test_script_util::write_executable_test_script(
                 &mock_mke2fs,
-                "#!/bin/sh\nfor last; do :; done\nprintf '\\123\\357' | dd of=\"$last\" bs=1 seek=1080 conv=notrunc 2>/dev/null\n",
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor last; do :; done\nprintf '\\123\\357' | dd of=\"$last\" bs=1 seek=1080 conv=notrunc 2>/dev/null\n",
+                    mke2fs_log.display()
+                ),
             );
             let (packed_tar_ext4, p_sha1) = materialize_package_cache_ext4(
                 &storage,
@@ -1061,6 +1176,17 @@ mod tests {
             .expect("pack local tar to ext4");
             assert!(is_ext4_image_file(&packed_tar_ext4));
             assert_eq!(p_sha1, good_sha.as_str());
+            assert_eq!(
+                fs::metadata(&packed_tar_ext4).expect("packed meta").len(),
+                u64::from(MIN_DISK_SIZE_MIB) * 1024 * 1024,
+                "packed package cache ext4 must respect MIN_DISK_SIZE_MIB + 16 MiB headroom"
+            );
+            let log_after_1 = fs::read_to_string(&mke2fs_log).expect("read mke2fs log 1");
+            assert_eq!(log_after_1.lines().count(), 1);
+            assert!(
+                log_after_1.contains("-L mabox-pkgcache"),
+                "expected -L mabox-pkgcache in {log_after_1}"
+            );
             let (packed_tar_ext4_cached, _) = materialize_package_cache_ext4(
                 &storage,
                 &good_layer,
@@ -1069,6 +1195,34 @@ mod tests {
             )
             .expect("cached ext4 hit");
             assert_eq!(packed_tar_ext4, packed_tar_ext4_cached);
+            assert_eq!(
+                fs::read_to_string(&mke2fs_log)
+                    .expect("read mke2fs log 2")
+                    .lines()
+                    .count(),
+                1,
+                "cached ext4 hit must skip mke2fs"
+            );
+
+            // Corrupt cached ext4 file must be detected and repacked (kills `&& -> ||`).
+            fs::write(&packed_tar_ext4, b"corrupt-ext4").expect("corrupt cached ext4");
+            let (repacked_ext4, _) = materialize_package_cache_ext4(
+                &storage,
+                &good_layer,
+                Some("t1"),
+                Some(&mock_mke2fs),
+            )
+            .expect("repack corrupt ext4");
+            assert_eq!(repacked_ext4, packed_tar_ext4);
+            assert!(is_ext4_image_file(&repacked_ext4));
+            assert_eq!(
+                fs::read_to_string(&mke2fs_log)
+                    .expect("read mke2fs log 3")
+                    .lines()
+                    .count(),
+                2,
+                "corrupt cached ext4 must invoke mke2fs to repack"
+            );
 
             let cas_tar_blob = storage
                 .put_bytes(&fs::read(&good_tar).expect("read good tar"))

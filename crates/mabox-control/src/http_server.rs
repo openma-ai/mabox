@@ -38066,4 +38066,79 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn resolve_policy_package_caches_enforces_limit_and_exact_preresolved_match() {
+        let cfg = super::ServerConfig::from_mode(false, None);
+        let sha = "a".repeat(64);
+        let mut all_refs = Vec::new();
+        for idx in 0..crate::MAX_PACKAGE_CACHES_PER_SANDBOX {
+            let mut artifacts_by_arch = std::collections::BTreeMap::new();
+            artifacts_by_arch.insert("any".to_owned(), format!("cas://{sha}"));
+            let m = crate::PackageCacheManifest {
+                id: format!("cache-{idx}"),
+                version: "1.0.0".to_owned(),
+                ecosystem: crate::PackageCacheEcosystem::Custom,
+                scope: crate::PackageCacheScope::PublicImmutable,
+                description: String::new(),
+                artifacts_by_arch,
+                sha256: Some(sha.clone()),
+                mount_path: Some(format!("/.mabox/pkg-cache/c{idx}")),
+                env_defaults: std::collections::BTreeMap::new(),
+            };
+            all_refs.push(m.canonical_ref());
+            cfg.package_caches.upsert(m).expect("upsert manifest");
+        }
+
+        // Exact MAX_PACKAGE_CACHES_PER_SANDBOX (8) layers must succeed.
+        let mut exact_pol = crate::SandboxPolicy {
+            package_caches: all_refs.clone(),
+            ..crate::SandboxPolicy::default()
+        };
+        cfg.resolve_policy_package_caches(&mut exact_pol, Some("t1"))
+            .expect("exact max package caches succeeds");
+        assert_eq!(
+            exact_pol.resolved_package_caches.len(),
+            crate::MAX_PACKAGE_CACHES_PER_SANDBOX
+        );
+
+        // Exceeding MAX_PACKAGE_CACHES_PER_SANDBOX by 1 or 2 must fail closed.
+        for extra in [1usize, 2usize] {
+            let mut over_refs = all_refs.clone();
+            for j in 0..extra {
+                over_refs.push(format!("extra-{j}@1.0.0"));
+            }
+            let mut over_pol = crate::SandboxPolicy {
+                package_caches: over_refs,
+                ..crate::SandboxPolicy::default()
+            };
+            assert!(
+                cfg.resolve_policy_package_caches(&mut over_pol, Some("t1"))
+                    .is_err(),
+                "expected error for {} package caches",
+                crate::MAX_PACKAGE_CACHES_PER_SANDBOX + extra
+            );
+        }
+
+        // Pre-resolved entries must match by exact `cache_ref` (order preserved, no wrong match).
+        let empty_cfg = super::ServerConfig::from_mode(false, None);
+        let layer_0 = exact_pol.resolved_package_caches[0].clone();
+        let layer_1 = exact_pol.resolved_package_caches[1].clone();
+        let mut preresolved_pol = crate::SandboxPolicy {
+            package_caches: vec![layer_1.cache_ref.clone(), layer_0.cache_ref.clone()],
+            resolved_package_caches: vec![layer_0.clone(), layer_1.clone()],
+            ..crate::SandboxPolicy::default()
+        };
+        empty_cfg
+            .resolve_policy_package_caches(&mut preresolved_pol, Some("t1"))
+            .expect("preresolved match succeeds");
+        assert_eq!(
+            preresolved_pol.resolved_package_caches[0].cache_ref,
+            layer_1.cache_ref
+        );
+        assert_eq!(
+            preresolved_pol.resolved_package_caches[1].cache_ref,
+            layer_0.cache_ref
+        );
+    }
 }

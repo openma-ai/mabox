@@ -80,6 +80,7 @@ use crate::engine_kit::{
 };
 pub(crate) use crate::engine_kit::{is_dynamically_linked_linux_elf, unmount_overlay_if_mounted};
 use crate::gvisor::{resolve_confined_rootfs_path, stream_child_output};
+use crate::package_cache::cleanup_sandbox_package_cache_overlays as cleanup_pkg_caches;
 use crate::template_builder::{self, TemplateBuildOutcome};
 use crate::{
     ActiveExecProcess, CheckpointRef, ExecRequest, ExecSignal, GuestArchiveStats, GuestDirEntry,
@@ -4812,60 +4813,59 @@ impl CrunRuntime {
             let live_linux_tproxy = self.config.network_backend == CrunNetworkBackend::LinuxSystem;
             let needs_l7_proxy = Self::policy_uses_builtin_proxy(policy);
 
-            let (mut p_handle, mut p_env, proxy_port, transparent_ports) = if needs_l7_proxy
-                && live_linux_tproxy
-            {
-                let tp = match crate::egress_proxy::ensure_live_tproxy_ports() {
-                    Ok(tp) => tp,
-                    Err(err) => {
-                        if let Some(vfs_mgr) = &self.config.vfs_manager {
-                            vfs_mgr.teardown_sandbox(&id_str, None);
+            let (mut p_handle, mut p_env, proxy_port, transparent_ports) =
+                if needs_l7_proxy && live_linux_tproxy {
+                    let tp = match crate::egress_proxy::ensure_live_tproxy_ports() {
+                        Ok(tp) => tp,
+                        Err(err) => {
+                            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                                vfs_mgr.teardown_sandbox(&id_str, None);
+                            }
+                            cleanup_pkg_caches(&bundle_dir);
+                            if overlay_mounted {
+                                unmount_overlay_if_mounted(&rootfs_dir);
+                            }
+                            if let Some(d) = erofs_lease_digest.take() {
+                                self.erofs_mounts.release(&d);
+                            }
+                            let _ = fs::remove_dir_all(&bundle_dir);
+                            return Err(CrunRuntimeError::Config(err));
                         }
-                        crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_dir);
-                        if overlay_mounted {
-                            unmount_overlay_if_mounted(&rootfs_dir);
+                    };
+                    (None, BTreeMap::new(), None, Some(tp))
+                } else {
+                    let proxy_res = self.start_egress_proxy_if_needed(
+                        id,
+                        policy,
+                        &rootfs_dir,
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        Some((false, IpAddr::V4(Ipv4Addr::LOCALHOST))),
+                    );
+                    let StartedCrunProxy {
+                        handle,
+                        env,
+                        port,
+                        transparent_ports,
+                    } = match proxy_res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                                vfs_mgr.teardown_sandbox(&id_str, None);
+                            }
+                            cleanup_pkg_caches(&bundle_dir);
+                            if overlay_mounted {
+                                unmount_overlay_if_mounted(&rootfs_dir);
+                            }
+                            if let Some(d) = erofs_lease_digest.take() {
+                                self.erofs_mounts.release(&d);
+                            }
+                            let _ = fs::remove_dir_all(&bundle_dir);
+                            return Err(err);
                         }
-                        if let Some(d) = erofs_lease_digest.take() {
-                            self.erofs_mounts.release(&d);
-                        }
-                        let _ = fs::remove_dir_all(&bundle_dir);
-                        return Err(CrunRuntimeError::Config(err));
-                    }
+                    };
+                    (handle, env, port, transparent_ports)
                 };
-                (None, BTreeMap::new(), None, Some(tp))
-            } else {
-                let proxy_res = self.start_egress_proxy_if_needed(
-                    id,
-                    policy,
-                    &rootfs_dir,
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    Some((false, IpAddr::V4(Ipv4Addr::LOCALHOST))),
-                );
-                let StartedCrunProxy {
-                    handle,
-                    env,
-                    port,
-                    transparent_ports,
-                } = match proxy_res {
-                    Ok(v) => v,
-                    Err(err) => {
-                        if let Some(vfs_mgr) = &self.config.vfs_manager {
-                            vfs_mgr.teardown_sandbox(&id_str, None);
-                        }
-                        crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_dir);
-                        if overlay_mounted {
-                            unmount_overlay_if_mounted(&rootfs_dir);
-                        }
-                        if let Some(d) = erofs_lease_digest.take() {
-                            self.erofs_mounts.release(&d);
-                        }
-                        let _ = fs::remove_dir_all(&bundle_dir);
-                        return Err(err);
-                    }
-                };
-                (handle, env, port, transparent_ports)
-            };
 
             let resolved_dns_servers = resolve_host_container_dns_servers();
             let private_dns_ipv4s = extract_private_ipv4_dns_servers(&resolved_dns_servers);

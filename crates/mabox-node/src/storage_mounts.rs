@@ -1135,6 +1135,71 @@ fn unique_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Returns `true` when `policy` has any mount, harness, or package cache layer
+/// eligible for `virtio-pmem` DAX auto-promotion.
+#[must_use]
+pub(crate) fn policy_may_use_pmem(policy: &SandboxPolicy) -> bool {
+    policy.resolved_harness.is_some()
+        || !policy.resolved_package_caches.is_empty()
+        || policy.mounts.iter().any(|m| {
+            matches!(
+                m.kind,
+                MountKind::Shadow
+                    | MountKind::ObjectStore
+                    | MountKind::OciImage
+                    | MountKind::VirtualFs
+            )
+        })
+}
+
+/// Returns `true` when `policy` requires the guest VFS / `virtio-fs` bridge.
+#[must_use]
+pub(crate) fn policy_has_vfs_mounts(policy: &SandboxPolicy) -> bool {
+    policy.mounts.iter().any(|m| {
+        matches!(
+            m.kind,
+            MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs
+        )
+    }) || policy
+        .resolved_harness
+        .as_ref()
+        .is_some_and(|h| h.artifact_ref.starts_with("oci://"))
+        || policy
+            .resolved_package_caches
+            .iter()
+            .any(|c| c.artifact_ref.starts_with("oci://"))
+}
+
+/// Counts Route A read-only/ephemeral `virtio-pmem` devices attached ahead of
+/// `vfs_slab` so guest `/dev/pmemN` indices stay deterministic across restore.
+#[must_use]
+pub(crate) fn count_prior_pmem_devices(policy: &SandboxPolicy) -> usize {
+    let shadow_pmem = policy
+        .mounts
+        .iter()
+        .filter(|m| {
+            m.kind == MountKind::Shadow
+                && (m.read_only
+                    || matches!(
+                        m.write_mode,
+                        MountWriteMode::ReadOnly | MountWriteMode::Ephemeral
+                    ))
+        })
+        .count();
+    let harness_pmem = usize::from(
+        policy
+            .resolved_harness
+            .as_ref()
+            .is_some_and(|h| !h.artifact_ref.starts_with("oci://")),
+    );
+    let pkg_cache_pmem = policy
+        .resolved_package_caches
+        .iter()
+        .filter(|c| !c.artifact_ref.starts_with("oci://"))
+        .count();
+    shadow_pmem + harness_pmem + pkg_cache_pmem
+}
+
 /// Prepares all native Firecracker mounts and built-in `VaultRef` secret
 /// drives under `<sandbox_dir>/mounts/`, using host environment secret resolver
 /// configuration.
@@ -1594,10 +1659,8 @@ pub fn prepare_firecracker_mounts_with_resolver(
                     read_only: true,
                 });
             } else {
-                if !needs_mounts_dir {
-                    fs::create_dir_all(&mounts_dir).map_err(|err| err.to_string())?;
-                    needs_mounts_dir = true;
-                }
+                fs::create_dir_all(&mounts_dir).map_err(|err| err.to_string())?;
+                needs_mounts_dir = true;
                 let (ext4_src, verified_sha) =
                     crate::package_cache::materialize_package_cache_ext4(
                         storage,
@@ -3146,6 +3209,7 @@ done
         )
         .expect("prepare oci package cache");
         assert_eq!(oci_out.vfs_mounts.len(), 1);
+        assert_eq!(oci_out.vfs_mounts[0].mount_id, 1);
         assert_eq!(oci_out.vfs_mounts[0].mount_name, "pkg_cache_0");
         assert!(oci_out.vfs_mounts[0].read_only);
 
@@ -3166,6 +3230,116 @@ done
             err.contains("cross-tenant") || err.contains("unauthorized"),
             "{err}"
         );
+
+        // 5. Pure Firecracker pmem/VFS device-index helpers handle package caches, harnesses, and mounts.
+        let empty = SandboxPolicy::default();
+        assert!(!policy_may_use_pmem(&empty));
+        assert!(!policy_has_vfs_mounts(&empty));
+        assert_eq!(count_prior_pmem_devices(&empty), 0);
+
+        let mut pkg_cas_pol = SandboxPolicy::default();
+        pkg_cas_pol.resolved_package_caches.push(pub_uv);
+        assert!(policy_may_use_pmem(&pkg_cas_pol));
+        assert!(!policy_has_vfs_mounts(&pkg_cas_pol));
+        assert_eq!(count_prior_pmem_devices(&pkg_cas_pol), 1);
+
+        assert!(policy_may_use_pmem(&oci_pol));
+        assert!(policy_has_vfs_mounts(&oci_pol));
+        assert_eq!(count_prior_pmem_devices(&oci_pol), 0);
+
+        let mut combined = pkg_cas_pol.clone();
+        combined
+            .resolved_package_caches
+            .push(oci_pol.resolved_package_caches[0].clone());
+        combined.resolved_harness = Some(mabox_control::ResolvedHarnessSpec {
+            harness_ref: "h@1.0".to_owned(),
+            artifact_ref: format_cas_ref(&blob.digest),
+            mount_path: "/.mabox/harness".to_owned(),
+            bin_rel_path: "bin".to_owned(),
+            override_paths: Vec::new(),
+            env_defaults: BTreeMap::new(),
+            acp_command: Vec::new(),
+        });
+        combined.mounts.push(mabox_control::MountSpec {
+            kind: MountKind::Shadow,
+            source: "/tmp/s".to_owned(),
+            mount_path: "/mnt/s".to_owned(),
+            read_only: true,
+            write_mode: MountWriteMode::ReadOnly,
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(policy_may_use_pmem(&combined));
+        assert!(policy_has_vfs_mounts(&combined));
+        assert_eq!(count_prior_pmem_devices(&combined), 3);
+
+        // Shadow writable-only does not count toward prior pmem; ObjectStore counts as VFS & pmem.
+        let mut vfs_only = SandboxPolicy::default();
+        vfs_only.mounts.push(mabox_control::MountSpec {
+            kind: MountKind::ObjectStore,
+            source: "s3://b".to_owned(),
+            mount_path: "/mnt/obj".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(policy_may_use_pmem(&vfs_only));
+        assert!(policy_has_vfs_mounts(&vfs_only));
+        assert_eq!(count_prior_pmem_devices(&vfs_only), 0);
+
+        let mut shadow_rw = SandboxPolicy::default();
+        shadow_rw.mounts.push(mabox_control::MountSpec {
+            kind: MountKind::Shadow,
+            source: "/tmp/rw".to_owned(),
+            mount_path: "/mnt/rw".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(policy_may_use_pmem(&shadow_rw));
+        assert!(!policy_has_vfs_mounts(&shadow_rw));
+        assert_eq!(count_prior_pmem_devices(&shadow_rw), 0);
+
+        let mut mem_only = SandboxPolicy::default();
+        mem_only.mounts.push(mabox_control::MountSpec {
+            kind: MountKind::Memory,
+            source: String::new(),
+            mount_path: "/mnt/mem".to_owned(),
+            read_only: true,
+            write_mode: MountWriteMode::ReadOnly,
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(!policy_may_use_pmem(&mem_only));
+        assert!(!policy_has_vfs_mounts(&mem_only));
+        assert_eq!(count_prior_pmem_devices(&mem_only), 0);
+
+        let harness_oci = SandboxPolicy {
+            resolved_harness: Some(mabox_control::ResolvedHarnessSpec {
+                harness_ref: "h-oci@1.0".to_owned(),
+                artifact_ref: "oci://ghcr.io/org/h:v1".to_owned(),
+                mount_path: "/.mabox/harness".to_owned(),
+                bin_rel_path: "bin".to_owned(),
+                override_paths: Vec::new(),
+                env_defaults: BTreeMap::new(),
+                acp_command: Vec::new(),
+            }),
+            ..SandboxPolicy::default()
+        };
+        assert!(policy_may_use_pmem(&harness_oci));
+        assert!(policy_has_vfs_mounts(&harness_oci));
+        assert_eq!(count_prior_pmem_devices(&harness_oci), 0);
+
+        let mut shadow_ephemeral = SandboxPolicy::default();
+        shadow_ephemeral.mounts.push(mabox_control::MountSpec {
+            kind: MountKind::Shadow,
+            source: "/tmp/e".to_owned(),
+            mount_path: "/mnt/e".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::Ephemeral,
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(policy_may_use_pmem(&shadow_ephemeral));
+        assert!(!policy_has_vfs_mounts(&shadow_ephemeral));
+        assert_eq!(count_prior_pmem_devices(&shadow_ephemeral), 1);
 
         let _ = fs::remove_dir_all(&base);
     }

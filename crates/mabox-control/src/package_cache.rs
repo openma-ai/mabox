@@ -58,11 +58,6 @@ pub fn validate_package_cache_version(version: &str) -> Result<(), ControlError>
 /// Returns [`ControlError::InvalidSpec`] when malformed.
 pub fn validate_package_cache_ref(raw: &str) -> Result<(), ControlError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 129 {
-        return Err(ControlError::InvalidSpec(
-            "package cache reference must be 1..=129 characters".into(),
-        ));
-    }
     if let Some((id, version)) = trimmed.split_once('@') {
         validate_package_cache_id(id)?;
         validate_package_cache_version(version)?;
@@ -95,7 +90,7 @@ fn extract_cas_sha256(artifact: &str) -> Result<Option<String>, ControlError> {
 
 fn validate_cache_artifact_ref(artifact: &str) -> Result<Option<String>, ControlError> {
     let trimmed = artifact.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 {
+    if trimmed.len() > 512 {
         return Err(ControlError::InvalidSpec(
             "package cache artifact ref must be 1..=512 characters".into(),
         ));
@@ -972,6 +967,19 @@ mod tests {
         assert_eq!(
             target_pol.template_env.get("KEEP_ME").map(String::as_str),
             Some("1")
+        );
+
+        // Exact artifact ref length boundary (512 allowed, 513 and 514 rejected) and empty ref.
+        assert!(validate_cache_artifact_ref(&format!("/{}", "a".repeat(511))).is_ok());
+        assert!(validate_cache_artifact_ref(&format!("/{}", "a".repeat(512))).is_err());
+        assert!(validate_cache_artifact_ref(&format!("/{}", "a".repeat(513))).is_err());
+        assert!(validate_cache_artifact_ref("").is_err());
+        assert!(validate_package_cache_ref("").is_err());
+        assert!(
+            validate_package_cache_ref(&format!("{}@{}", "a".repeat(64), "1".repeat(64))).is_ok()
+        );
+        assert!(
+            validate_package_cache_ref(&format!("{}@{}", "a".repeat(65), "1".repeat(64))).is_err()
         );
     }
 

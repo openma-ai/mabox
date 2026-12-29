@@ -1160,7 +1160,7 @@ fn connect_firecracker_vsock_port(
     use std::os::unix::net::UnixStream;
 
     let mut last_err = String::from("vsock connect not attempted");
-    while Instant::now() < deadline {
+    while deadline.checked_duration_since(Instant::now()).is_some() {
         if stop.load(Ordering::Acquire) {
             return Err("stopped before vsock VFS connect".to_owned());
         }
@@ -2108,7 +2108,7 @@ mod tests {
             let accept_with_deadline =
                 |listener: &UnixListener| -> Option<std::os::unix::net::UnixStream> {
                     let deadline = Instant::now() + Duration::from_secs(3);
-                    while Instant::now() < deadline {
+                    while deadline.checked_duration_since(Instant::now()).is_some() {
                         match listener.accept() {
                             Ok((stream, _)) => {
                                 let _ = stream.set_nonblocking(false);

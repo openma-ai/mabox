@@ -188,6 +188,98 @@ fn validate_tar_rel_path(rel: &Path) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
+fn validate_relative_symlink_within_root(
+    entry_clean: &Path,
+    link_name: &Path,
+) -> Result<(), String> {
+    if link_name.as_os_str().is_empty() {
+        return Err(format!(
+            "package cache tar symlink {} has empty target",
+            entry_clean.display()
+        ));
+    }
+    let mut depth: usize = entry_clean
+        .parent()
+        .map_or(0, |parent| parent.components().count());
+    for comp in link_name.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                depth = depth.saturating_add(1);
+            }
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(format!(
+                        "package cache tar symlink {} -> {} escapes layer boundary",
+                        entry_clean.display(),
+                        link_name.display()
+                    ));
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "package cache tar symlink {} -> {} escapes layer boundary",
+                    entry_clean.display(),
+                    link_name.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_symlink_ancestors(dest_dir: &Path, clean_rel: &Path) -> Result<(), String> {
+    let mut cur = dest_dir.to_path_buf();
+    for comp in clean_rel.parent().into_iter().flat_map(Path::components) {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "package cache tar entry {} traverses symlink ancestor {}",
+                clean_rel.display(),
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_tar_hard_link(
+    dest_dir: &Path,
+    clean: &Path,
+    target: &Path,
+    link_name: &Path,
+) -> Result<(), String> {
+    let clean_link = validate_tar_rel_path(link_name)?;
+    let link_src = dest_dir.join(&clean_link);
+    let src_meta = fs::symlink_metadata(&link_src).map_err(|err| {
+        format!(
+            "package cache tar hard link {} -> {} target missing: {err}",
+            clean.display(),
+            clean_link.display()
+        )
+    })?;
+    if !src_meta.file_type().is_file() {
+        return Err(format!(
+            "package cache tar hard link {} -> {} target must be a regular file",
+            clean.display(),
+            clean_link.display()
+        ));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    fs::hard_link(&link_src, target).map_err(|err| {
+        format!(
+            "failed to create hard link {} -> {}: {err}",
+            clean.display(),
+            clean_link.display()
+        )
+    })
+}
+
 fn extract_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let file = File::open(tar_path).map_err(|err| {
         format!(
@@ -202,6 +294,7 @@ fn extract_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
             tar_path.display()
         )
     })?;
+    let mut deferred_symlinks: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     for entry in entries {
         let mut entry = entry.map_err(|err| {
             format!(
@@ -234,28 +327,21 @@ fn extract_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
                 let safe_mode = (mode & 0o0777) | 0o0400;
                 let _ = fs::set_permissions(&target, fs::Permissions::from_mode(safe_mode));
             }
+        } else if entry_type.is_hard_link() {
+            let link_name = entry
+                .link_name()
+                .map_err(|err| format!("invalid hard link in package cache tar: {err}"))?
+                .ok_or_else(|| "package cache tar hard link missing target".to_owned())?
+                .into_owned();
+            extract_tar_hard_link(dest_dir, &clean, &target, &link_name)?;
         } else if entry_type.is_symlink() {
             let link_name = entry
                 .link_name()
                 .map_err(|err| format!("invalid symlink in package cache tar: {err}"))?
                 .ok_or_else(|| "package cache tar symlink missing target".to_owned())?
                 .into_owned();
-            if link_name.is_absolute()
-                || link_name
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-            {
-                return Err(format!(
-                    "package cache tar symlink {} -> {} escapes layer boundary",
-                    clean.display(),
-                    link_name.display()
-                ));
-            }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-            }
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&link_name, &target).map_err(|err| err.to_string())?;
+            validate_relative_symlink_within_root(&clean, &link_name)?;
+            deferred_symlinks.push((clean, target, link_name));
         } else {
             return Err(format!(
                 "package cache tar entry {} has forbidden entry type {:?}",
@@ -263,6 +349,16 @@ fn extract_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
                 entry_type
             ));
         }
+    }
+    for (clean, target, link_name) in deferred_symlinks {
+        ensure_no_symlink_ancestors(dest_dir, &clean)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&link_name, &target).map_err(|err| err.to_string())?;
+        #[cfg(not(unix))]
+        let _ = (&target, &link_name);
     }
     Ok(())
 }
@@ -1271,6 +1367,210 @@ mod tests {
             .expect("pack dir to ext4");
             assert!(is_ext4_image_file(&dir_ext4));
             assert_eq!(dir_sha, sha_n2);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tar_hardlinks_and_in_root_relative_symlinks_succeed_while_escapes_fail_closed() {
+        let root = temp_dir("uv-links");
+
+        // Direct lexical boundary tests for validate_relative_symlink_within_root.
+        assert!(validate_relative_symlink_within_root(Path::new("a"), Path::new("")).is_err());
+        assert!(
+            validate_relative_symlink_within_root(Path::new("top"), Path::new("sibling")).is_ok()
+        );
+        assert!(
+            validate_relative_symlink_within_root(Path::new("top"), Path::new("../outside"))
+                .is_err()
+        );
+        assert!(
+            validate_relative_symlink_within_root(
+                Path::new("wheels-v8/pypi/rich/13.9.4-py3-none-any"),
+                Path::new("../../../archive-v0/66cq9k9k46aq5387cq9e87jz"),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_relative_symlink_within_root(
+                Path::new("wheels-v8/pypi/rich/13.9.4-py3-none-any"),
+                Path::new("../../../../etc/passwd"),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_relative_symlink_within_root(Path::new("a/b"), Path::new("./c/../../d"))
+                .is_ok()
+        );
+        assert!(
+            validate_relative_symlink_within_root(Path::new("a/b"), Path::new("./c/../../../d"))
+                .is_err()
+        );
+        assert!(
+            validate_relative_symlink_within_root(Path::new("a/b"), Path::new("/etc/passwd"))
+                .is_err()
+        );
+
+        // Real uv-style archive:
+        // 1. Symlink appears BEFORE target dir/file (`wheels-v8/pypi/rich/13.9.4 -> ../../../archive-v0/pkg`)
+        // 2. Content-addressed file (`files-v0/18/blob`)
+        // 3. Hardlink (`archive-v0/pkg/core.py -> ./files-v0/18/blob`)
+        let uv_tar = root.join("uv-layout.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&uv_tar).expect("create uv tar"));
+            let mut sym_hdr = tar::Header::new_gnu();
+            sym_hdr.set_entry_type(tar::EntryType::Symlink);
+            sym_hdr.set_size(0);
+            sym_hdr.set_mode(0o777);
+            builder
+                .append_link(
+                    &mut sym_hdr,
+                    "./wheels-v8/pypi/rich/13.9.4-py3-none-any",
+                    "../../../archive-v0/pkg1",
+                )
+                .expect("append uv symlink");
+
+            let payload = b"def rich_ok(): return True\n";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o644);
+            file_hdr.set_cksum();
+            builder
+                .append_data(&mut file_hdr, "./files-v0/18/blob1", &payload[..])
+                .expect("append files-v0 blob");
+
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Link);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o644);
+            builder
+                .append_link(
+                    &mut link_hdr,
+                    "./archive-v0/pkg1/core.py",
+                    "./files-v0/18/blob1",
+                )
+                .expect("append uv hardlink");
+
+            builder.finish().expect("finish uv tar");
+        }
+        let uv_dest = root.join("uv-out");
+        fs::create_dir_all(&uv_dest).expect("mkdir uv-out");
+        extract_tar_safely(&uv_tar, &uv_dest).expect("uv-style tar must extract cleanly");
+        assert_eq!(
+            fs::read(uv_dest.join("archive-v0/pkg1/core.py")).expect("read hardlinked file"),
+            b"def rich_ok(): return True\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_ino = fs::metadata(uv_dest.join("files-v0/18/blob1"))
+                .expect("blob meta")
+                .ino();
+            let dst_ino = fs::metadata(uv_dest.join("archive-v0/pkg1/core.py"))
+                .expect("hardlink meta")
+                .ino();
+            assert_eq!(
+                src_ino, dst_ino,
+                "hard link must share inode with files-v0 blob"
+            );
+            assert_eq!(
+                fs::read(uv_dest.join("wheels-v8/pypi/rich/13.9.4-py3-none-any/core.py"))
+                    .expect("read through in-root relative symlink"),
+                b"def rich_ok(): return True\n"
+            );
+        }
+
+        // Hardlink failure modes: escaping path, missing target, and directory target all fail closed.
+        let bad_hl_escape = root.join("bad-hl-escape.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&bad_hl_escape).expect("create"));
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Link);
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            builder
+                .append_link(&mut hdr, "a.py", "../outside")
+                .expect("append escaping hardlink");
+            builder.finish().expect("finish");
+        }
+        let out_hl1 = root.join("out-hl1");
+        fs::create_dir_all(&out_hl1).expect("mkdir");
+        assert!(extract_tar_safely(&bad_hl_escape, &out_hl1).is_err());
+
+        let bad_hl_missing = root.join("bad-hl-missing.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&bad_hl_missing).expect("create"));
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Link);
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            builder
+                .append_link(&mut hdr, "a.py", "missing.py")
+                .expect("append missing hardlink");
+            builder.finish().expect("finish");
+        }
+        let out_hl2 = root.join("out-hl2");
+        fs::create_dir_all(&out_hl2).expect("mkdir");
+        let err = extract_tar_safely(&bad_hl_missing, &out_hl2)
+            .expect_err("hardlink to missing target must fail");
+        assert!(err.contains("target missing"), "{err}");
+
+        let bad_hl_dir = root.join("bad-hl-dir.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&bad_hl_dir).expect("create"));
+            let mut dhdr = tar::Header::new_gnu();
+            dhdr.set_entry_type(tar::EntryType::Directory);
+            dhdr.set_size(0);
+            dhdr.set_mode(0o755);
+            dhdr.set_cksum();
+            builder
+                .append_data(&mut dhdr, "adir", &[][..])
+                .expect("append dir");
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Link);
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            builder
+                .append_link(&mut hdr, "link-to-dir", "adir")
+                .expect("append dir hardlink");
+            builder.finish().expect("finish");
+        }
+        let out_hl3 = root.join("out-hl3");
+        fs::create_dir_all(&out_hl3).expect("mkdir");
+        let err =
+            extract_tar_safely(&bad_hl_dir, &out_hl3).expect_err("hardlink to directory must fail");
+        assert!(err.contains("regular file"), "{err}");
+
+        // Symlink-on-symlink escape chain (`sub/up -> ..` then `sub/up/escape -> ../outside`)
+        // must fail closed via ensure_no_symlink_ancestors.
+        #[cfg(unix)]
+        {
+            let chain_tar = root.join("symlink-chain.tar");
+            {
+                let mut builder = tar::Builder::new(File::create(&chain_tar).expect("create"));
+                let mut h1 = tar::Header::new_gnu();
+                h1.set_entry_type(tar::EntryType::Symlink);
+                h1.set_size(0);
+                h1.set_mode(0o777);
+                builder
+                    .append_link(&mut h1, "sub/up", "..")
+                    .expect("append sub/up");
+                let mut h2 = tar::Header::new_gnu();
+                h2.set_entry_type(tar::EntryType::Symlink);
+                h2.set_size(0);
+                h2.set_mode(0o777);
+                builder
+                    .append_link(&mut h2, "sub/up/escape", "../outside")
+                    .expect("append chained symlink");
+                builder.finish().expect("finish");
+            }
+            let out_chain = root.join("out-chain");
+            fs::create_dir_all(&out_chain).expect("mkdir");
+            let err = extract_tar_safely(&chain_tar, &out_chain)
+                .expect_err("symlink ancestor traversal must fail closed");
+            assert!(err.contains("traverses symlink ancestor"), "{err}");
         }
 
         let _ = fs::remove_dir_all(&root);

@@ -461,7 +461,25 @@ mod tests {
         .expect("commit step 2");
         assert_eq!(
             load_latest_committed_manifest(&manifest_dir).unwrap(),
-            Some(step2)
+            Some(step2.clone())
+        );
+        // Valid-JSON files with wrong suffix (.tmp) OR wrong prefix (other_) must be ignored.
+        let mut step99_fake = step2;
+        step99_fake.step = 99;
+        let fake_bytes =
+            mabox_protocol::encode_gang_manifest_json(&step99_fake).expect("encode fake step 99");
+        fs::write(
+            manifest_dir.join("step_99.manifest.json.tmp.123"),
+            &fake_bytes,
+        )
+        .expect("write valid tmp");
+        fs::write(manifest_dir.join("other_99.manifest.json"), &fake_bytes)
+            .expect("write valid wrong prefix");
+        assert_eq!(
+            load_latest_committed_manifest(&manifest_dir)
+                .unwrap()
+                .map(|m| m.step),
+            Some(2)
         );
         // Non-existent manifest dir returns Ok(None).
         assert_eq!(

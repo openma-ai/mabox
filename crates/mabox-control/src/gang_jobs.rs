@@ -157,7 +157,9 @@ impl GangJobStore {
                 entry.gpus = entry.gpus.saturating_sub(spec.gpu_count);
                 entry.cpu_millicores = entry.cpu_millicores.saturating_sub(cpu_mc);
                 entry.memory_mib = entry.memory_mib.saturating_sub(spec.memory_mib);
-                if entry.gpus == 0 && entry.cpu_millicores == 0 && entry.memory_mib == 0 {
+                // Every validated job reserves `memory_mib > 0`, so `memory_mib == 0`
+                // uniquely identifies a node with zero remaining active holds.
+                if entry.memory_mib == 0 {
                     self.node_holds.remove(node_id);
                 }
             }
@@ -1374,16 +1376,28 @@ mod tests {
 
         // 2. Start train-4n -> simulate single-rank SIGKILL -> coupled teardown kills 3 siblings & releases GPUs!
         let (running, envs) = hub
-            .mark_running("acme", "train-4n", Some("10.10.0.1".to_owned()), 1_200)
+            .mark_running("acme", "train-4n", Some("  10.10.0.99  ".to_owned()), 1_200)
             .expect("start train-4n");
         assert_eq!(running.phase, "running");
         assert_eq!(envs.len(), 4);
+        assert_eq!(
+            envs[&0].get("MASTER_ADDR").map(String::as_str),
+            Some("10.10.0.99")
+        );
+        assert_eq!(running.members[0].bind_addr.as_deref(), Some("10.10.0.99"));
+        assert_eq!(running.members[1].bind_addr.as_deref(), Some("10.10.0.2"));
         let failure = hub
             .report_rank_failure("acme", "train-4n", 2, "SIGKILL", 1_300)
             .expect("coupled SIGKILL failure");
         assert_eq!(failure.teardown_sandbox_ids.len(), 3);
         assert!(failure.requeued_for_retry);
         assert_eq!(failure.job.phase, "queued");
+        assert_eq!(failure.job.finished_unix_ms, None);
+        assert_eq!(failure.job.members[2].state, GangMemberStateWire::Failed);
+        assert_eq!(
+            failure.job.members[0].state,
+            GangMemberStateWire::Terminated
+        );
         assert_eq!(hub.held_gpus_on_node("a-n0"), 0);
         assert_eq!(hub.held_gpus_on_node("a-n3"), 0);
 
@@ -1435,6 +1449,21 @@ mod tests {
             suspended.committed_manifest.as_ref().map(|m| m.step),
             Some(1)
         );
+        assert_eq!(
+            suspended
+                .committed_manifest
+                .as_ref()
+                .map(|m| m.storage_tier.as_str()),
+            Some("tier2_write_back_nvme")
+        );
+        assert_eq!(
+            storage_tier_to_str(CheckpointStorageTier::Tier2WriteBackNvme),
+            "tier2_write_back_nvme"
+        );
+        assert_eq!(
+            storage_tier_to_str(CheckpointStorageTier::Tier3Oss),
+            "tier3_oss"
+        );
         assert_eq!(hub.held_gpus_on_node("a-n0"), 0);
 
         // 4. Cross-node Hydrate onto healthy Domain B (since a-n1 is preempting!), advance epoch -> Succeeded!
@@ -1444,14 +1473,22 @@ mod tests {
         assert_eq!(hyd.plan.topology_domain.as_deref(), Some("ib-dom-b"));
         assert_eq!(hub.held_gpus_on_node("b-n0"), 8);
         let (resumed, resumed_envs) = hub
-            .complete_hydrate("acme", "train-4n", 1, None, 1_900)
+            .complete_hydrate(
+                "acme",
+                "train-4n",
+                1,
+                Some("  10.20.0.99  ".to_owned()),
+                1_900,
+            )
             .expect("complete hydrate");
         assert_eq!(resumed.phase, "running");
         assert_eq!(resumed.epoch, 2);
         assert_eq!(
             resumed_envs[&0].get("MASTER_ADDR").map(String::as_str),
-            Some("10.20.0.1")
+            Some("10.20.0.99")
         );
+        assert_eq!(resumed.members[0].bind_addr.as_deref(), Some("10.20.0.99"));
+        assert_eq!(resumed.members[1].bind_addr.as_deref(), Some("10.20.0.2"));
         assert_eq!(resumed.committed_manifest.as_ref().map(|m| m.step), Some(1));
 
         // Simulate mid-checkpoint abort during step 2 -> step 1 remains intact!
@@ -1550,16 +1587,16 @@ mod tests {
         assert_eq!(spot_plans[0].job_id, "low-2n");
         assert_eq!(spot_plans[1].job_id, "pinned-2n");
 
-        // Evacuate low-2n, begin hydrate, then abort_hydrate -> GPUs released back to 4 (pinned-2n only).
+        // Evacuate preemptible low-2n via HigherPriorityService, begin hydrate, then abort_hydrate -> GPUs released back to 4 (pinned-2n only).
         hub.begin_evacuation(
             "acme",
             "low-2n",
-            GangEvacuationTrigger::SpotPreemption,
+            GangEvacuationTrigger::HigherPriorityService,
             vec![0, 1],
-            "spot".to_owned(),
+            "service_burst".to_owned(),
             2_470,
         )
-        .expect("evac low");
+        .expect("evac preemptible low via HigherPriorityService");
         for rank in 0..2u32 {
             hub.record_checkpoint_shard(
                 "acme",
@@ -1584,6 +1621,52 @@ mod tests {
             .expect("abort hyd low");
         assert_eq!(ab_hyd.phase, "suspended");
         assert_eq!(hub.held_gpus_on_node("b-n0"), 4);
+
+        // Non-preemptible pinned-2n STILL evacuates on hardware SpotPreemption (cannot opt out of Spot termination).
+        let spot_pinned = hub
+            .begin_evacuation(
+                "acme",
+                "pinned-2n",
+                GangEvacuationTrigger::SpotPreemption,
+                vec![0, 1],
+                "hw_spot".to_owned(),
+                2_502,
+            )
+            .expect("non-preemptible job still evacuates on SpotPreemption");
+        assert_eq!(spot_pinned.phase, "evacuating");
+
+        // Zero-retry job transitions to terminal Failed with finished_unix_ms set on rank failure.
+        let mut no_retry = mk_job_spec("no-retry-2n", 2, 4);
+        no_retry.max_retries = 0;
+        hub.submit_job(no_retry, 2_503).expect("submit no-retry");
+        // Verify project_candidates rejects both (!schedulable && Active) and (schedulable && Draining).
+        let mut unsched_active = two_b_nodes.to_vec();
+        unsched_active[0].schedulable = false;
+        assert!(
+            hub.schedule_atomic_gang("acme", "no-retry-2n", &unsched_active, 2_504)
+                .is_err()
+        );
+        let mut sched_draining = two_b_nodes.to_vec();
+        sched_draining[0].lifecycle_state = NodeLifecycleState::Draining;
+        assert!(
+            hub.schedule_atomic_gang("acme", "no-retry-2n", &sched_draining, 2_505)
+                .is_err()
+        );
+        hub.schedule_atomic_gang("acme", "no-retry-2n", two_b_nodes, 2_506)
+            .expect("sched no-retry");
+        hub.mark_running("acme", "no-retry-2n", None, 2_507)
+            .expect("start no-retry");
+        let term_fail = hub
+            .report_rank_failure("acme", "no-retry-2n", 0, "OOM", 2_508)
+            .expect("terminal rank failure");
+        assert!(!term_fail.requeued_for_retry);
+        assert_eq!(term_fail.job.phase, "failed");
+        assert_eq!(term_fail.job.finished_unix_ms, Some(2_508));
+        assert_eq!(term_fail.job.members[0].state, GangMemberStateWire::Failed);
+        assert_eq!(
+            term_fail.job.members[1].state,
+            GangMemberStateWire::Terminated
+        );
 
         let leader_member = &hub.get_job("acme", "pinned-2n").unwrap().members[0];
         let replica = GangJobHub::build_service_replica_for_rank(

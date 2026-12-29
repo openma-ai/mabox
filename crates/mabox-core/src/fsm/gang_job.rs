@@ -480,9 +480,7 @@ pub fn plan_atomic_gang_placement(
     let mut best_domain: Option<(String, Vec<&GangPlacementNode>, u64)> = None;
     let mut best_domain_nodes = 0usize;
     for (domain, mut members) in by_domain {
-        if members.len() > best_domain_nodes {
-            best_domain_nodes = members.len();
-        }
+        best_domain_nodes = best_domain_nodes.max(members.len());
         if members.len() < required {
             continue;
         }
@@ -495,11 +493,11 @@ pub fn plan_atomic_gang_placement(
         });
         members.truncate(required);
         let gpu_sum: u64 = members.iter().map(|n| u64::from(n.available_gpus)).sum();
+        // `by_domain` is a `BTreeMap`, so domains arrive in ascending lexicographical
+        // order; strict `>` keeps the lexicographically smallest domain on a tie.
         let better = match &best_domain {
             None => true,
-            Some((prev_dom, _, prev_sum)) => {
-                gpu_sum > *prev_sum || (gpu_sum == *prev_sum && domain < *prev_dom)
-            }
+            Some((_, _, prev_sum)) => gpu_sum > *prev_sum,
         };
         if better {
             best_domain = Some((domain, members, gpu_sum));
@@ -1554,7 +1552,8 @@ mod tests {
         .expect("exact resource boundary accepted");
         assert_eq!(b1.ranks[0].node_id, "n-exact");
 
-        // BestEffortSameDomain still prefers a single domain when one satisfies world_size.
+        // BestEffortSameDomain still prefers a single domain when one satisfies world_size,
+        // and falls back across domains at exact `eligible.len() == required` boundary.
         let best_in_dom = plan_atomic_gang_placement(
             &GangPlacementSpec {
                 topology_policy: GangTopologyPolicy::BestEffortSameDomain,
@@ -1564,6 +1563,80 @@ mod tests {
         )
         .expect("best effort prefers same domain");
         assert_eq!(best_in_dom.topology_domain.as_deref(), Some("rdma-leaf-1"));
+
+        let tied_domains = vec![
+            mk_node(
+                "ta-0",
+                Some("rdma-a"),
+                Some("az-a"),
+                8,
+                65_536,
+                NodeGangEligibility::Ready { has_rdma: true },
+            ),
+            mk_node(
+                "ta-1",
+                Some("rdma-a"),
+                Some("az-a"),
+                8,
+                65_536,
+                NodeGangEligibility::Ready { has_rdma: true },
+            ),
+            mk_node(
+                "tb-0",
+                Some("rdma-b"),
+                Some("az-b"),
+                8,
+                65_536,
+                NodeGangEligibility::Ready { has_rdma: true },
+            ),
+            mk_node(
+                "tb-1",
+                Some("rdma-b"),
+                Some("az-b"),
+                8,
+                65_536,
+                NodeGangEligibility::Ready { has_rdma: true },
+            ),
+        ];
+        let lex_tie_plan = plan_atomic_gang_placement(
+            &GangPlacementSpec {
+                world_size: 2,
+                ..spec.clone()
+            },
+            &tied_domains,
+        )
+        .expect("tied domains pick lexicographically first");
+        assert_eq!(lex_tie_plan.topology_domain.as_deref(), Some("rdma-a"));
+
+        let exact_cross_dom = vec![
+            mk_node(
+                "x-0",
+                Some("rdma-x"),
+                Some("az-x"),
+                8,
+                65_536,
+                NodeGangEligibility::Ready { has_rdma: true },
+            ),
+            mk_node(
+                "y-0",
+                Some("rdma-y"),
+                Some("az-y"),
+                8,
+                65_536,
+                NodeGangEligibility::Ready { has_rdma: true },
+            ),
+        ];
+        let fallback_exact = plan_atomic_gang_placement(
+            &GangPlacementSpec {
+                world_size: 2,
+                topology_policy: GangTopologyPolicy::BestEffortSameDomain,
+                ..spec.clone()
+            },
+            &exact_cross_dom,
+        )
+        .expect("exact cross-domain fallback accepted");
+        assert_eq!(fallback_exact.topology_domain, None);
+        assert_eq!(fallback_exact.ranks.len(), 2);
 
         // Invalid spec guards.
         assert_eq!(
@@ -2146,6 +2219,47 @@ mod tests {
                 }
             ]
         );
+
+        // Individual StageRankShard validation failures (bad digest, zero size, blank uri).
+        let mut bad_digest_shard = mk_shard(1, 'b');
+        bad_digest_shard.digest_sha256 = "not-hex".to_owned();
+        assert!(matches!(
+            GangBatchJobFsm::step(
+                &s4,
+                &GangBatchJobEvent::StageRankShard {
+                    shard: bad_digest_shard
+                }
+            ),
+            Err(GangBatchJobError::ManifestRejected(
+                ManifestBarrierError::InvalidShard { rank: 1, .. }
+            ))
+        ));
+        let mut zero_size_shard = mk_shard(1, 'b');
+        zero_size_shard.size_bytes = 0;
+        assert!(matches!(
+            GangBatchJobFsm::step(
+                &s4,
+                &GangBatchJobEvent::StageRankShard {
+                    shard: zero_size_shard
+                }
+            ),
+            Err(GangBatchJobError::ManifestRejected(
+                ManifestBarrierError::InvalidShard { rank: 1, .. }
+            ))
+        ));
+        let mut blank_uri_shard = mk_shard(1, 'b');
+        blank_uri_shard.uri = "   ".to_owned();
+        assert!(matches!(
+            GangBatchJobFsm::step(
+                &s4,
+                &GangBatchJobEvent::StageRankShard {
+                    shard: blank_uri_shard
+                }
+            ),
+            Err(GangBatchJobError::ManifestRejected(
+                ManifestBarrierError::InvalidShard { rank: 1, .. }
+            ))
+        ));
 
         // Complete both shards and commit step_1.manifest.json (stale epoch rejected first).
         let s5 = GangBatchJobFsm::step(

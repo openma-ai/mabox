@@ -12474,7 +12474,7 @@ impl ControlServer {
             return None;
         }
         let (job_id, action) = rest.split_once('/')?;
-        if job_id.is_empty() || action.contains('/') {
+        if job_id.is_empty() {
             return None;
         }
         let now = unix_now_ms();
@@ -17167,8 +17167,14 @@ async fn dispatch_repository_async(
                 let pool = normalize_pool_id(&req.pool).to_owned();
                 let node_id = req.node_id.clone();
                 let poll_now_ms = req.now_unix_ms;
+                let is_preempting = req.preempting;
                 match poll_node_with_orphan_reconcile_async(repo, config, runtime, req).await {
                     Ok(out) => {
+                        if is_preempting {
+                            let _ = runtime
+                                .gang_jobs
+                                .trigger_spot_preemption_for_node(&node_id, poll_now_ms);
+                        }
                         let cutoff = poll_now_ms.saturating_sub(EDGE_HEARTBEAT_TTL_MS);
                         let edge_tunnel_addrs =
                             match repo.list_healthy_edges(Some(&pool), cutoff).await {
@@ -17177,7 +17183,6 @@ async fn dispatch_repository_async(
                                     runtime.healthy_edge_tunnel_addrs(&pool, poll_now_ms)
                                 }
                             };
-                        let _ = &node_id;
                         HttpResponse::json(
                             200,
                             PollView {
@@ -18578,11 +18583,6 @@ async fn poll_repository_async(
         && metrics.capacity_memory_mib > 0
         && !is_preempting;
     let node = NodeId::new(req.node_id)?;
-    if is_preempting {
-        let _ = runtime
-            .gang_jobs
-            .trigger_spot_preemption_for_node(node.as_str(), req.now_unix_ms);
-    }
     let requester_az = metrics
         .availability_zone
         .clone()
@@ -36726,6 +36726,7 @@ mod tests {
             .dispatch_async("POST", "/v1/jobs", Some(admin_auth), &submit)
             .await;
         assert_eq!(created.status, 200);
+        assert_eq!(server.gang_jobs().list_jobs(None).len(), 1);
 
         // Schedule atomically onto ib-dom-a and start.
         let sched = server
@@ -36953,12 +36954,13 @@ mod tests {
                 .status,
             404
         );
-        assert_eq!(
-            server
-                .dispatch_async("POST", "/v1/jobs//schedule", Some(admin_auth), b"")
-                .await
-                .status,
-            404
+        let empty_job_resp = server
+            .dispatch_async("POST", "/v1/jobs//schedule", Some(admin_auth), b"")
+            .await;
+        assert_eq!(empty_job_resp.status, 404);
+        assert!(
+            !String::from_utf8_lossy(&empty_job_resp.body).contains("batch job "),
+            "empty job_id must fall through to route-not-found, not job lookup"
         );
         assert_eq!(
             server

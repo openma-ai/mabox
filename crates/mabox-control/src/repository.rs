@@ -832,6 +832,20 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         request: &'a crate::DetachVolumeRequest,
     ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>>;
 
+    /// Fences the previous owner host of a co-located `SharedPosix` workspace,
+    /// advancing `epoch` and rebinding `owner_node` (`INV-S45`, `INV-L33`).
+    fn fence_volume<'a>(
+        &'a self,
+        request: &'a crate::FenceVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>>;
+
+    /// Creates a live `#88` `CoW` branch from an existing co-located `SharedPosix`
+    /// workspace without interrupting active writers (`INV-S45`).
+    fn fork_volume<'a>(
+        &'a self,
+        request: &'a crate::ForkVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>>;
+
     /// Detaches all volumes held by `sandbox_id` on terminal transition.
     fn detach_sandbox_volumes<'a>(
         &'a self,
@@ -1910,6 +1924,20 @@ impl ControlRepository for NormalizedPostgresStore {
         request: &'a crate::DetachVolumeRequest,
     ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
         Box::pin(self.detach_volume_async(request))
+    }
+
+    fn fence_volume<'a>(
+        &'a self,
+        request: &'a crate::FenceVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        Box::pin(self.fence_volume_async(request))
+    }
+
+    fn fork_volume<'a>(
+        &'a self,
+        request: &'a crate::ForkVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        Box::pin(self.fork_volume_async(request))
     }
 
     fn detach_sandbox_volumes<'a>(
@@ -3578,6 +3606,28 @@ impl ControlRepository for LsmStore {
         }))
     }
 
+    fn fence_volume<'a>(
+        &'a self,
+        request: &'a crate::FenceVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.fence_volume(&request)
+        }))
+    }
+
+    fn fork_volume<'a>(
+        &'a self,
+        request: &'a crate::ForkVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_volume(&request)
+        }))
+    }
+
     fn detach_sandbox_volumes<'a>(
         &'a self,
         tenant: &'a str,
@@ -4769,6 +4819,28 @@ impl ControlRepository for SqliteStore {
         }))
     }
 
+    fn fence_volume<'a>(
+        &'a self,
+        request: &'a crate::FenceVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.fence_volume(&request)
+        }))
+    }
+
+    fn fork_volume<'a>(
+        &'a self,
+        request: &'a crate::ForkVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_volume(&request)
+        }))
+    }
+
     fn detach_sandbox_volumes<'a>(
         &'a self,
         tenant: &'a str,
@@ -5245,6 +5317,14 @@ enum ActorRequest {
     ),
     DetachVolume(
         Box<crate::DetachVolumeRequest>,
+        oneshot::Sender<Result<crate::VolumeRecord, ControlError>>,
+    ),
+    FenceVolume(
+        Box<crate::FenceVolumeRequest>,
+        oneshot::Sender<Result<crate::VolumeRecord, ControlError>>,
+    ),
+    ForkVolume(
+        Box<crate::ForkVolumeRequest>,
         oneshot::Sender<Result<crate::VolumeRecord, ControlError>>,
     ),
     DetachSandboxVolumes {
@@ -5787,6 +5867,12 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::DetachVolume(request, reply) => {
             let _ = reply.send(plane.detach_volume(&request));
+        }
+        ActorRequest::FenceVolume(request, reply) => {
+            let _ = reply.send(plane.fence_volume(&request));
+        }
+        ActorRequest::ForkVolume(request, reply) => {
+            let _ = reply.send(plane.fork_volume(&request));
         }
         ActorRequest::DetachSandboxVolumes {
             tenant,
@@ -6894,6 +6980,22 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
         let request = Box::new(request.clone());
         Box::pin(self.call_ctrl(move |reply| ActorRequest::DetachVolume(request, reply)))
+    }
+
+    fn fence_volume<'a>(
+        &'a self,
+        request: &'a crate::FenceVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let request = Box::new(request.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::FenceVolume(request, reply)))
+    }
+
+    fn fork_volume<'a>(
+        &'a self,
+        request: &'a crate::ForkVolumeRequest,
+    ) -> RepoFuture<'a, Result<crate::VolumeRecord, ControlError>> {
+        let request = Box::new(request.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ForkVolume(request, reply)))
     }
 
     fn detach_sandbox_volumes<'a>(

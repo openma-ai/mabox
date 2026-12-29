@@ -32,6 +32,7 @@ pub mod postgres_ha;
 pub mod rollout;
 pub mod sandbox;
 pub mod service;
+pub mod shared_posix;
 pub mod shim;
 pub mod template_build;
 pub mod trace;

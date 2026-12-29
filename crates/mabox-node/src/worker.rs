@@ -157,6 +157,7 @@ pub struct WorkerPollResponse {
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
     pub volume_deletes: Vec<mabox_control::NodeVolumeDeleteDispatch>,
+    pub volume_forks: Vec<mabox_control::NodeVolumeForkDispatch>,
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
@@ -2195,6 +2196,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             match poll_outcome {
                 Ok(mut resp) => {
                     let _ = dispatch_orphan_reaps(&shared, std::mem::take(&mut resp.orphan_reaps));
+                    dispatch_volume_forks(&shared, std::mem::take(&mut resp.volume_forks));
                     if let Some(metrics) = &shared.metrics {
                         metrics.inc_poll();
                     }
@@ -2256,6 +2258,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             match poll_outcome {
                 Ok(mut resp) => {
                     let _ = dispatch_orphan_reaps(&shared, std::mem::take(&mut resp.orphan_reaps));
+                    dispatch_volume_forks(&shared, std::mem::take(&mut resp.volume_forks));
                     if let Some(metrics) = &shared.metrics {
                         metrics.inc_poll();
                     }
@@ -2901,6 +2904,61 @@ fn dispatch_orphan_reaps<T: ControlTransport>(
         });
     }
     dispatched_new
+}
+
+fn dispatch_volume_forks<T: ControlTransport>(
+    shared: &WorkerShared<T>,
+    volume_forks: Vec<mabox_control::NodeVolumeForkDispatch>,
+) {
+    for vol_fork in volume_forks {
+        let runtime_slot = Arc::clone(&shared.shards[0]);
+        let node_id = shared.node_id.clone();
+        tokio::spawn(async move {
+            let tenant = vol_fork.tenant;
+            let source_volume_id = vol_fork.source_volume_id;
+            let target_volume_id = vol_fork.target_volume_id;
+            let size_mib = vol_fork.size_mib;
+            let res = tokio::task::spawn_blocking(move || {
+                let guard = runtime_slot.blocking_lock();
+                guard.agent.runtime().fork_volume(
+                    &tenant,
+                    &source_volume_id,
+                    &target_volume_id,
+                    size_mib,
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(Some(report))) => {
+                    tracing::info!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        source = %report.source_volume_id,
+                        target = %report.target_volume_id,
+                        backend = ?report.backend_kind,
+                        "processed live shared_posix volume fork dispatch"
+                    );
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        error = %error,
+                        "host shared_posix volume fork dispatch failed"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        error = %error,
+                        "host shared_posix volume fork task panicked"
+                    );
+                }
+            }
+        });
+    }
 }
 
 struct InFlightSandboxGuard {
@@ -13042,5 +13100,133 @@ mod tests {
             hints.peers_for_blob(&digest),
             vec!["http://10.0.0.9:9090".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn worker_dispatches_shared_posix_volume_fork_end_to_end() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-worker-vol-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rootfs = dir.join("rootfs");
+        std::fs::create_dir_all(&rootfs).expect("mkdir rootfs");
+        let sp_mgr = Arc::new(
+            crate::shared_posix::SharedPosixVolumeManager::new(
+                dir.join("shared-posix"),
+                "node-fork",
+            )
+            .with_kernel_mounts_enabled(false),
+        );
+        let src = sp_mgr
+            .acquire_mount("acme", "ws-w-src", "sb-w-1", 64, 1, None, None)
+            .expect("seed src");
+        std::fs::write(src.host_path.join("hello.txt"), b"FORKED_BY_WORKER").expect("seed file");
+
+        let crun = crate::CrunRuntime::new(
+            crate::CrunRuntimeConfig::new(dir.join("work"), &rootfs).with_overlayfs(false),
+        )
+        .expect("crun")
+        .with_shared_posix_volumes(Arc::clone(&sp_mgr));
+        let shards: Arc<Vec<NodeShard>> = Arc::new(vec![Arc::new(AsyncMutex::new(
+            LoopbackNode::new(NodeAgent::new(ManagedRuntime::Crun(Box::new(crun)))),
+        ))]);
+        let transport = MockTransport::default();
+        let cfg = ShardedWorkerConfig {
+            node_id: "node-fork".to_owned(),
+            pool: "default".to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(4),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: Some(4096),
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 2,
+            drain_concurrency: 2,
+            long_poll_ms: Some(15),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(20),
+            local_gc_interval: None,
+            remote_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-fork",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: false,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
+            vfs_manager: None,
+            peer_client_config: None,
+            attestation_signer: None,
+            lifecycle_events: None,
+            surplus_controller: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_task = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            cfg,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker registered");
+
+        transport.pending.lock().unwrap().volume_forks.push(
+            mabox_control::NodeVolumeForkDispatch {
+                tenant: "acme".to_owned(),
+                source_volume_id: "ws-w-src".to_owned(),
+                target_volume_id: "ws-w-dst".to_owned(),
+                size_mib: 64,
+            },
+        );
+
+        let expected_file = sp_mgr.volume_dir("acme", "ws-w-dst").join("mnt/hello.txt");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !expected_file.is_file() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            std::fs::read(&expected_file).expect("forked file"),
+            b"FORKED_BY_WORKER"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), worker_task).await;
+        sp_mgr.release_sandbox("sb-w-1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

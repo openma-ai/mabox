@@ -8,7 +8,9 @@ use std::io;
 pub mod posix_errno {
     pub const ENOENT: i32 = 2;
     pub const EIO: i32 = 5;
+    pub const ENXIO: i32 = 6;
     pub const EBADF: i32 = 9;
+    pub const EAGAIN: i32 = 11;
     pub const EACCES: i32 = 13;
     pub const EBUSY: i32 = 16;
     pub const EEXIST: i32 = 17;
@@ -20,6 +22,7 @@ pub mod posix_errno {
     pub const ENAMETOOLONG: i32 = 36;
     pub const ENOSYS: i32 = 38;
     pub const ENOTEMPTY: i32 = 39;
+    pub const EPROTO: i32 = 71;
     pub const EOPNOTSUPP: i32 = 95;
     pub const EDQUOT: i32 = 122;
 }

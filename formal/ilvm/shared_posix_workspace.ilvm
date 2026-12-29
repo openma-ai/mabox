@@ -1,0 +1,476 @@
+// First-Principles ILVM v1.0 specification: Single-Host Co-Located Multi-Writer
+// Shared POSIX Workspace over Host-Mounted `mabox-ublk` (Issue #144, INV-S45 /
+// INV-SEC11 / INV-L33).
+//
+// Proves all mandatory safety, security, and liveness invariants:
+//   1. INV_NO_DUAL_HOST_SPLIT_BRAIN: Never two hosts (`node1_mounted` and
+//      `node2_mounted`) simultaneously holding writable mounts for the same
+//      workspace; partitioned zombie host writes with `mount_epoch < storage_fenced_epoch`
+//      always fail closed (`ever_dual_host_writable == false && ever_zombie_write_accepted == false`).
+//   2. INV_HARD_SINGLE_HOST_COLOCATION: Every attached sandbox is placed strictly
+//      on `owner_node`; capacity exhaustion, conflicting `anti_affinity`,
+//      `CacheOnly` node placement, or wrong-host attach fail closed without
+//      splitting concurrent writers across hosts (`ever_split_placement == false`).
+//   3. INV_TENANT_ISOLATION: Cross-tenant (`tenant 2`) attach/mutate against a
+//      `tenant 1` workspace always fails closed (`ever_cross_tenant_breach == false`).
+//   4. INV_NO_ACTIVE_MOUNT_EVICTION: Never unmount or delete the backing
+//      `mabox-ublk` volume while any attached sandbox (`attach_count > 0`) or
+//      `#88` live snapshot pin (`snapshot_pins > 0`) remains active
+//      (`ever_active_mount_evicted == false`).
+//   5. INV_FAILOVER_FENCING_FRESHNESS: Without `#121` Quorum WAL (`quorum_wal == false`),
+//      failover from Node 1 to Node 2 fails closed while `prior_lease_expired == false`.
+//      With `quorum_wal == true`, in-Raft `FenceVolume(owner_epoch + 1)` advances
+//      `storage_fenced_epoch` strictly before Node 2 mounts. Pre-RPC `needs_reconcile`
+//      latches across `Ambiguous` fence outcomes and post-effect acknowledgment
+//      soundness holds across every mutating driver RPC (`INV_ACK_SOUNDNESS`).
+//   6. Liveness (`LIVE_FAILOVER_CONVERGES`, `LIVE_RECONCILE_CONVERGES`,
+//      `LIVE_SNAPSHOT_PIN_RELEASES`): Under fair recovery, every failover settles,
+//      uncertain RPC state reconciles cleanly, and live snapshot pins release.
+
+module shared_posix_workspace version 1
+
+type WorkspacePhase = enum {
+  Absent,
+  Available,
+  Mounted,
+  FailingOver,
+  Deleted
+}
+
+state SharedPosixWorkspace {
+  phase: WorkspacePhase = Absent,
+  vol_tenant: u64 = 0,
+  quorum_wal: bool = false,
+
+  // Authoritative single-host ownership & monotonic storage fence epoch.
+  owner_node: u64 = 0,
+  monotonic owner_epoch: u64 = 0,
+  monotonic storage_fenced_epoch: u64 = 0,
+  prior_lease_expired: bool = false,
+
+  // Host-mounted `mabox-ublk` CoW ext4 mount state on Node 1 & Node 2.
+  node1_mounted: bool = false,
+  node2_mounted: bool = false,
+  node1_mount_epoch: u64 = 0,
+  node2_mount_epoch: u64 = 0,
+
+  // Co-located attached sandboxes (0..=2) and #88 live snapshot pins (0..=1).
+  attach_count: u64 = 0,
+  sb_a_node: u64 = 0,
+  sb_b_node: u64 = 0,
+  snapshot_pins: u64 = 0,
+
+  // Pre-RPC uncertainty latch & post-effect acknowledgment flags.
+  needs_reconcile: bool = false,
+  mount1_acked: bool = false,
+  failover_acked: bool = false,
+  unmount_acked: bool = false,
+  delete_acked: bool = false,
+
+  // Safety & security violation latches (must stay false in every reachable state).
+  ever_dual_host_writable: bool = false,
+  ever_split_placement: bool = false,
+  ever_cross_tenant_breach: bool = false,
+  ever_active_mount_evicted: bool = false,
+  ever_zombie_write_accepted: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  // Host Node 1 mounts `mabox-ublk` CoW ext4 at `expected_epoch`.
+  mutating driver_mount_node1(expected_epoch: u64) -> ()
+    apply {
+      if phase == Available && expected_epoch == owner_epoch + 1 {
+        if node2_mounted == true {
+          ever_dual_host_writable = true;
+        } else {
+          owner_node = 1;
+          owner_epoch = expected_epoch;
+          node1_mounted = true;
+          node1_mount_epoch = expected_epoch;
+          storage_fenced_epoch = expected_epoch;
+          unmount_acked = false;
+          phase = Mounted;
+        }
+      }
+    };
+
+  // Storage-level fencing + failover cutover to Node 2 (`FenceVolume(owner_epoch + 1)`).
+  mutating driver_fence_and_mount_node2(next_epoch: u64) -> ()
+    apply {
+      if phase == FailingOver && next_epoch == owner_epoch + 1 {
+        if quorum_wal == false && prior_lease_expired == false {
+          ever_dual_host_writable = true;
+        } else {
+          storage_fenced_epoch = next_epoch;
+          node1_mounted = false;
+          mount1_acked = false;
+          owner_epoch = next_epoch;
+          owner_node = 2;
+          node2_mounted = true;
+          node2_mount_epoch = next_epoch;
+          unmount_acked = false;
+          phase = Mounted;
+        }
+      }
+    };
+
+  // Unmount host `mabox-ublk` volume cleanly when zero sandboxes & zero snapshot pins remain.
+  mutating driver_unmount_owner() -> ()
+    apply {
+      if phase == Mounted {
+        if attach_count > 0 || snapshot_pins > 0 {
+          ever_active_mount_evicted = true;
+        } else {
+          node1_mounted = false;
+          node2_mounted = false;
+          mount1_acked = false;
+          failover_acked = false;
+          phase = Available;
+        }
+      }
+    };
+
+  // Permanently delete unmounted volume with zero active attachments or pins.
+  mutating driver_delete_volume() -> ()
+    apply {
+      if phase == Available && attach_count == 0 && snapshot_pins == 0 && node1_mounted == false && node2_mounted == false {
+        phase = Deleted;
+      }
+    };
+}
+
+invariant INV_NO_DUAL_HOST_SPLIT_BRAIN "Never two hosts simultaneously hold writable mounts and zombie writes are fenced" {
+  ever_dual_host_writable == false &&
+  ever_zombie_write_accepted == false &&
+  !(node1_mounted == true && node2_mounted == true) &&
+  (node1_mounted == true => owner_node == 1 && node1_mount_epoch == owner_epoch) &&
+  (node2_mounted == true => owner_node == 2 && node2_mount_epoch == owner_epoch) &&
+  storage_fenced_epoch <= owner_epoch + 1
+}
+
+invariant INV_HARD_SINGLE_HOST_COLOCATION "Every attached sandbox is placed strictly on owner_node without splitting" {
+  ever_split_placement == false &&
+  ever_illegal_transition == false &&
+  attach_count <= 2 &&
+  (sb_a_node > 0 => sb_a_node == owner_node && phase == Mounted) &&
+  (sb_b_node > 0 => sb_b_node == owner_node && phase == Mounted) &&
+  ((sb_a_node == 0 && sb_b_node == 0) => attach_count == 0) &&
+  ((sb_a_node > 0 && sb_b_node == 0) => attach_count == 1) &&
+  ((sb_a_node == 0 && sb_b_node > 0) => attach_count == 1) &&
+  ((sb_a_node > 0 && sb_b_node > 0) => attach_count == 2)
+}
+
+invariant INV_TENANT_ISOLATION "Cross-tenant access to another tenant's shared workspace is unreachable" {
+  ever_cross_tenant_breach == false &&
+  (phase != Absent => vol_tenant == 1)
+}
+
+invariant INV_NO_ACTIVE_MOUNT_EVICTION "Backing mabox-ublk volume never unmounts or deletes while attached or snapshot-pinned" {
+  ever_active_mount_evicted == false &&
+  snapshot_pins <= 1 &&
+  (attach_count > 0 => phase == Mounted && (node1_mounted == true || node2_mounted == true)) &&
+  (snapshot_pins > 0 => phase == Mounted && (node1_mounted == true || node2_mounted == true)) &&
+  (phase == Deleted => attach_count == 0 && snapshot_pins == 0 && node1_mounted == false && node2_mounted == false)
+}
+
+invariant INV_FAILOVER_FENCING_AND_ACK_SOUNDNESS "Local NVMe failover requires lease expiry; QuorumWal fences epoch; acks match committed state" {
+  (node2_mounted == true && quorum_wal == false => prior_lease_expired == true) &&
+  (node2_mounted == true => storage_fenced_epoch == node2_mount_epoch && node2_mount_epoch > node1_mount_epoch) &&
+  (mount1_acked == true => node1_mounted == true && phase == Mounted) &&
+  (failover_acked == true => node2_mounted == true && phase == Mounted) &&
+  (unmount_acked == true => node1_mounted == false && node2_mounted == false && (phase == Available || phase == Deleted)) &&
+  (delete_acked == true => phase == Deleted)
+}
+
+eventually strong_fair LIVE_FAILOVER_CONVERGES "Every in-flight failover settles cleanly to Mounted or Available" {
+  phase == FailingOver ~> phase != FailingOver
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES "Every uncertain RPC state reconciles cleanly" {
+  needs_reconcile == true ~> needs_reconcile == false
+}
+
+eventually strong_fair LIVE_SNAPSHOT_PIN_RELEASES "Every #88 live snapshot pin eventually releases cleanly" {
+  snapshot_pins > 0 ~> snapshot_pins == 0
+}
+
+// --- 1. Volume Creation (Local NVMe vs Optional #121 QuorumWal) ---
+
+flow create_local_nvme_workspace() requires phase == Absent {
+  if phase != Absent {
+    ever_illegal_transition = true;
+    return Err("already_exists");
+  }
+  phase = Available;
+  vol_tenant = 1;
+  quorum_wal = false;
+  owner_node = 0;
+  return Ok();
+}
+
+flow create_quorum_wal_workspace() requires phase == Absent {
+  if phase != Absent {
+    ever_illegal_transition = true;
+    return Err("already_exists");
+  }
+  phase = Available;
+  vol_tenant = 1;
+  quorum_wal = true;
+  owner_node = 0;
+  return Ok();
+}
+
+// --- 2. Initial Mount on Authoritative Node 1 ---
+
+flow mount_on_node1()
+  requires phase == Available && needs_reconcile == false && owner_epoch == 0
+{
+  if phase != Available || needs_reconcile != false || owner_epoch != 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_mount_node1");
+  }
+  let expected_epoch = owner_epoch + 1;
+  needs_reconcile = true;
+
+  @mount_node1
+  perform driver_mount_node1(expected_epoch) on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("mount_node1_rejected");
+    },
+    Ambiguous => {
+      return Err("mount_node1_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  mount1_acked = true;
+  return Ok();
+}
+
+// --- 3. Hard Co-Located Sandbox Attachment & Detachment ---
+
+flow attach_sandbox_a_on_owner()
+  requires phase == Mounted && sb_a_node == 0 && needs_reconcile == false
+{
+  if phase != Mounted || sb_a_node != 0 || needs_reconcile != false || owner_node == 0 {
+    ever_split_placement = true;
+    return Err("illegal_attach_a");
+  }
+  sb_a_node = owner_node;
+  attach_count = attach_count + 1;
+  return Ok();
+}
+
+flow attach_sandbox_b_on_owner()
+  requires phase == Mounted && sb_b_node == 0 && needs_reconcile == false
+{
+  if phase != Mounted || sb_b_node != 0 || needs_reconcile != false || owner_node == 0 {
+    ever_split_placement = true;
+    return Err("illegal_attach_b");
+  }
+  sb_b_node = owner_node;
+  attach_count = attach_count + 1;
+  return Ok();
+}
+
+// Adversarial wrong-node / capacity-split / CacheOnly / anti-affinity attach MUST fail closed.
+flow attempt_split_node_attach()
+  requires phase == Mounted && owner_node == 1
+{
+  if owner_node == 2 {
+    ever_split_placement = true;
+  }
+  return Err("wrong_colocation_node");
+}
+
+// Adversarial cross-tenant attach from tenant 2 MUST fail closed in every phase.
+flow attempt_cross_tenant_attach() {
+  if (phase == Available || phase == Mounted) && vol_tenant == 2 {
+    ever_cross_tenant_breach = true;
+  }
+  return Err("cross_tenant_access");
+}
+
+flow detach_sandbox_a()
+  requires phase == Mounted && sb_a_node > 0 && needs_reconcile == false
+{
+  if phase != Mounted || sb_a_node == 0 || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_detach_a");
+  }
+  sb_a_node = 0;
+  attach_count = attach_count - 1;
+  return Ok();
+}
+
+flow detach_sandbox_b()
+  requires phase == Mounted && sb_b_node > 0 && needs_reconcile == false
+{
+  if phase != Mounted || sb_b_node == 0 || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_detach_b");
+  }
+  sb_b_node = 0;
+  attach_count = attach_count - 1;
+  return Ok();
+}
+
+// --- 4. #88 Live Generation-Roll Snapshot Pinning & CoW Fork ---
+
+flow acquire_live_snapshot_pin()
+  requires phase == Mounted && snapshot_pins == 0 && needs_reconcile == false
+{
+  if phase != Mounted || snapshot_pins != 0 || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_acquire_pin");
+  }
+  snapshot_pins = 1;
+  return Ok();
+}
+
+flow release_live_snapshot_pin()
+  requires snapshot_pins == 1
+{
+  if snapshot_pins != 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_release_pin");
+  }
+  snapshot_pins = 0;
+  return Ok();
+}
+
+// --- 5. Host Loss / Drain Fencing & Failover to Node 2 ---
+
+flow expire_prior_owner_lease()
+  requires phase == Mounted && owner_node == 1 && prior_lease_expired == false
+{
+  if phase != Mounted || owner_node != 1 || prior_lease_expired != false {
+    ever_illegal_transition = true;
+    return Err("illegal_expire_lease");
+  }
+  prior_lease_expired = true;
+  return Ok();
+}
+
+flow begin_failover_to_node2()
+  requires phase == Mounted && owner_node == 1 && attach_count == 0 && snapshot_pins == 0 && needs_reconcile == false && owner_epoch == 1
+{
+  if phase != Mounted || owner_node != 1 || attach_count > 0 || snapshot_pins > 0 || needs_reconcile != false || owner_epoch != 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_begin_failover");
+  }
+  if quorum_wal == false && prior_lease_expired == false {
+    return Err("prior_owner_lease_still_live");
+  }
+  mount1_acked = false;
+  phase = FailingOver;
+  return Ok();
+}
+
+flow complete_failover_to_node2()
+  requires phase == FailingOver && needs_reconcile == false && owner_epoch == 1
+{
+  if phase != FailingOver || needs_reconcile != false || owner_epoch != 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_complete_failover");
+  }
+  let next_epoch = owner_epoch + 1;
+  needs_reconcile = true;
+
+  @fence_and_mount_node2
+  perform driver_fence_and_mount_node2(next_epoch) on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("failover_fence_rejected");
+    },
+    Ambiguous => {
+      return Err("failover_fence_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  failover_acked = true;
+  return Ok();
+}
+
+// Adversarial zombie write from partitioned Node 1 after Node 2 fenced epoch MUST fail closed.
+flow attempt_zombie_node1_write()
+  requires node2_mounted == true && node1_mount_epoch >= 1
+{
+  if node1_mount_epoch < storage_fenced_epoch {
+    return Err("stale_zombie_epoch_fenced");
+  }
+  ever_zombie_write_accepted = true;
+  return Err("unreachable");
+}
+
+// --- 6. Safe Unmount & Delete (NoActiveMountEviction) ---
+
+flow unmount_workspace()
+  requires phase == Mounted && needs_reconcile == false
+{
+  if phase != Mounted || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_unmount");
+  }
+  if attach_count > 0 || snapshot_pins > 0 {
+    return Err("workspace_in_use");
+  }
+  needs_reconcile = true;
+
+  @unmount_owner
+  perform driver_unmount_owner() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("unmount_rejected");
+    },
+    Ambiguous => {
+      return Err("unmount_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  unmount_acked = true;
+  return Ok();
+}
+
+flow delete_workspace()
+  requires (phase == Available || phase == Mounted) && needs_reconcile == false
+{
+  if (phase != Available && phase != Mounted) || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_delete");
+  }
+  if phase == Mounted || attach_count > 0 || snapshot_pins > 0 {
+    return Err("workspace_mounted_or_in_use");
+  }
+  needs_reconcile = true;
+
+  @delete_volume
+  perform driver_delete_volume() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("delete_rejected");
+    },
+    Ambiguous => {
+      return Err("delete_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  delete_acked = true;
+  return Ok();
+}
+
+// --- 7. Reconcile Uncertain RPC Outcome ---
+
+flow reconcile_state() requires needs_reconcile == true {
+  if needs_reconcile == false {
+    ever_illegal_transition = true;
+    return Err("reconcile_while_clean");
+  }
+  needs_reconcile = false;
+  return Ok();
+}

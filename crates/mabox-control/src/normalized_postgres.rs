@@ -3576,6 +3576,149 @@ impl NormalizedPostgresStore {
         Ok(record)
     }
 
+    /// Fences the previous owner host of a co-located `SharedPosix` workspace in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing volume, guard rejection, or DB error.
+    // Live PostgreSQL transactional SQL wrapper; pure fencing transitions are verified in `volumes::apply_fence_volume`.
+    #[cfg_attr(mutants, mutants::skip)]
+    pub async fn fence_volume_async(
+        &self,
+        request: &crate::FenceVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let Some(existing) = tx
+            .query_opt(
+                "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 AND volume_id = $2 FOR UPDATE",
+                &[&request.tenant, &request.volume_id],
+            )
+            .await
+            .map_err(backend_err)?
+        else {
+            tx.rollback().await.ok();
+            return Err(ControlError::VolumeNotFound {
+                tenant: request.tenant.clone(),
+                volume_id: request.volume_id.clone(),
+            });
+        };
+        let mut record: crate::VolumeRecord = existing
+            .try_get::<_, Json<crate::VolumeRecord>>(0)
+            .map_err(backend_err)?
+            .0;
+        crate::apply_fence_volume(&mut record, request)?;
+        let status = match record.status {
+            crate::VolumePhase::Available => "available",
+            crate::VolumePhase::Attached => "attached",
+            crate::VolumePhase::Deleted => "deleted",
+        };
+        let epoch_i64 = u64_to_i64(record.epoch, "volume.epoch")?;
+        let updated_i64 = u64_to_i64(record.updated_unix_ms, "volume.updated_unix_ms")?;
+        let payload = Json(&record);
+        let _ = tx
+            .execute(
+                "UPDATE mabox_volumes SET status = $3, epoch = $4, updated_unix_ms = $5, payload = $6 \
+                 WHERE tenant_id = $1 AND volume_id = $2",
+                &[
+                    &record.tenant,
+                    &record.volume_id,
+                    &status,
+                    &epoch_i64,
+                    &updated_i64,
+                    &payload,
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(record)
+    }
+
+    /// Creates a live `#88` `CoW` branch from an existing co-located `SharedPosix`
+    /// workspace in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source, conflict, or DB error.
+    // Live PostgreSQL transactional SQL wrapper; pure fork transitions are verified in `volumes::apply_fork_volume`.
+    #[cfg_attr(mutants, mutants::skip)]
+    pub async fn fork_volume_async(
+        &self,
+        request: &crate::ForkVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let Some(src_row) = tx
+            .query_opt(
+                "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 AND volume_id = $2 FOR SHARE",
+                &[&request.tenant, &request.source_volume_id],
+            )
+            .await
+            .map_err(backend_err)?
+        else {
+            tx.rollback().await.ok();
+            return Err(ControlError::VolumeNotFound {
+                tenant: request.tenant.clone(),
+                volume_id: request.source_volume_id.clone(),
+            });
+        };
+        let source: crate::VolumeRecord = src_row
+            .try_get::<_, Json<crate::VolumeRecord>>(0)
+            .map_err(backend_err)?
+            .0;
+        let existing_target = match tx
+            .query_opt(
+                "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 AND volume_id = $2 FOR UPDATE",
+                &[&request.tenant, &request.target_volume_id],
+            )
+            .await
+            .map_err(backend_err)?
+        {
+            Some(row) => Some(
+                row.try_get::<_, Json<crate::VolumeRecord>>(0)
+                    .map_err(backend_err)?
+                    .0,
+            ),
+            None => None,
+        };
+        let (record, created_new) =
+            crate::apply_fork_volume(&source, existing_target.as_ref(), request)?;
+        if created_new {
+            let driver = match record.driver {
+                crate::VolumeDriverKind::BlockUblk => "block_ublk",
+                crate::VolumeDriverKind::SharedPosix => "shared_posix",
+            };
+            let status = match record.status {
+                crate::VolumePhase::Available => "available",
+                crate::VolumePhase::Attached => "attached",
+                crate::VolumePhase::Deleted => "deleted",
+            };
+            let epoch_i64 = u64_to_i64(record.epoch, "volume.epoch")?;
+            let updated_i64 = u64_to_i64(record.updated_unix_ms, "volume.updated_unix_ms")?;
+            let payload = Json(&record);
+            let _ = tx
+                .execute(
+                    "INSERT INTO mabox_volumes \
+                     (tenant_id, volume_id, driver, status, epoch, updated_unix_ms, payload) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    &[
+                        &record.tenant,
+                        &record.volume_id,
+                        &driver,
+                        &status,
+                        &epoch_i64,
+                        &updated_i64,
+                        &payload,
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+        }
+        tx.commit().await.map_err(backend_err)?;
+        Ok(record)
+    }
+
     /// Detaches all volumes attached to `sandbox_id` on terminal transition in PostgreSQL.
     ///
     /// # Errors

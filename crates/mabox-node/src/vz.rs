@@ -1248,6 +1248,18 @@ impl VzExecHandle {
 }
 
 #[derive(Debug)]
+struct SharedPosixSandboxLease {
+    sandbox_id: String,
+    manager: Arc<crate::shared_posix::SharedPosixVolumeManager>,
+}
+
+impl Drop for SharedPosixSandboxLease {
+    fn drop(&mut self) {
+        self.manager.release_sandbox(&self.sandbox_id);
+    }
+}
+
+#[derive(Debug)]
 struct ManagedVzSandbox {
     child: Child,
     /// Parent write-end of the piped `stdin` passed to `mabox-vz-helper`.
@@ -1276,6 +1288,7 @@ struct ManagedVzSandbox {
     /// Authoritative pure Sans-I/O execution & egress-fencing phase
     /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
+    _shared_posix_lease: Option<SharedPosixSandboxLease>,
 }
 
 #[derive(Clone, Debug)]
@@ -1295,12 +1308,17 @@ pub struct AppleVzRuntime {
     evicted: HashMap<SandboxId, EvictedVzSandbox>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     secret_resolver: crate::secret_resolver::SecretResolver,
+    shared_posix_volumes: Arc<crate::shared_posix::SharedPosixVolumeManager>,
 }
 
 impl AppleVzRuntime {
     /// Creates a new Apple Virtualization.framework runtime.
     #[must_use]
     pub fn new(config: AppleVzRuntimeConfig) -> Self {
+        let shared_posix_volumes = crate::shared_posix::SharedPosixVolumeManager::shared_for_root(
+            config.work_dir.join("shared-posix"),
+            "vz-node",
+        );
         Self {
             config,
             resolved_helper_bin: None,
@@ -1308,7 +1326,40 @@ impl AppleVzRuntime {
             evicted: HashMap::new(),
             last_telemetry: HashMap::new(),
             secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
+            shared_posix_volumes,
         }
+    }
+
+    /// Removes a deleted co-located `SharedPosix` workspace on this host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::Policy`] if active sandboxes remain attached.
+    pub fn remove_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<bool, AppleVzRuntimeError> {
+        self.shared_posix_volumes
+            .delete_volume(tenant, volume_id)
+            .map_err(AppleVzRuntimeError::Policy)
+    }
+
+    /// Executes a live `CoW` fork of an active co-located `SharedPosix` workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::Policy`] on validation or fork failure.
+    pub fn fork_volume(
+        &self,
+        tenant: &str,
+        source_volume_id: &str,
+        target_volume_id: &str,
+        size_mib: u64,
+    ) -> Result<crate::shared_posix::SharedPosixForkReport, AppleVzRuntimeError> {
+        self.shared_posix_volumes
+            .fork_volume_live(tenant, source_volume_id, target_volume_id, size_mib)
+            .map_err(AppleVzRuntimeError::Policy)
     }
 
     /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
@@ -2472,7 +2523,10 @@ impl AppleVzRuntime {
         Ok((Some(handle), proxy_env, Some(ca_path)))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn prepare_host_shares(
+        &self,
+        sandbox_id: &str,
         sandbox_dir: &Path,
         policy: &SandboxPolicy,
     ) -> Result<PreparedVzMounts, AppleVzRuntimeError> {
@@ -2492,6 +2546,7 @@ impl AppleVzRuntime {
         let mut extra_disks = Vec::new();
         let mut block_mounts = Vec::new();
         let mut data_disk_path = None;
+        let mut shared_posix_lease = None;
 
         let shadow_count = policy
             .mounts
@@ -2551,10 +2606,47 @@ impl AppleVzRuntime {
                     block_mounts.push((block_idx, mount.mount_path.clone(), read_only));
                 }
                 MountKind::Volume => {
-                    return Err(AppleVzRuntimeError::Policy(format!(
-                        "persistent volume mount {} is currently supported on Linux Firecracker microVMs",
-                        mount.name
-                    )));
+                    let Some(cfg) = mount.volume.as_ref() else {
+                        return Err(AppleVzRuntimeError::Policy(format!(
+                            "volume mount {} is missing volume configuration",
+                            mount.name
+                        )));
+                    };
+                    if mabox_control::is_colocated_shared_posix_mount(cfg) {
+                        let tenant = policy
+                            .labels
+                            .get("mabox.tenant")
+                            .map_or("default", String::as_str);
+                        let subpath = cfg.shared_posix.as_ref().and_then(|c| c.subpath.as_deref());
+                        let acquired = self
+                            .shared_posix_volumes
+                            .acquire_mount(
+                                tenant,
+                                &cfg.volume_id,
+                                sandbox_id,
+                                cfg.size_mib,
+                                cfg.epoch,
+                                subpath,
+                                cfg.forked_from.as_deref(),
+                            )
+                            .map_err(AppleVzRuntimeError::Policy)?;
+                        let read_only =
+                            mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                        shares.push(VzShareConfig {
+                            tag: format!("mabox_m{idx}"),
+                            host_path: acquired.host_path.display().to_string(),
+                            read_only,
+                        });
+                        shared_posix_lease.get_or_insert_with(|| SharedPosixSandboxLease {
+                            sandbox_id: sandbox_id.to_owned(),
+                            manager: Arc::clone(&self.shared_posix_volumes),
+                        });
+                    } else {
+                        return Err(AppleVzRuntimeError::Policy(format!(
+                            "persistent volume mount {} is currently supported on Linux Firecracker microVMs",
+                            mount.name
+                        )));
+                    }
                 }
                 // Memory mounts are guest tmpfs; host-managed VFS mounts attach inside
                 // the Linux microVM over `GUEST_VFS_VSOCK_PORT` (`1028`, FUSE-over-vsock)
@@ -2572,6 +2664,7 @@ impl AppleVzRuntime {
             extra_disks,
             block_mounts,
             data_disk_path,
+            shared_posix_lease,
         })
     }
 
@@ -2764,9 +2857,10 @@ impl AppleVzRuntime {
                 extra_disks,
                 block_mounts,
                 data_disk_path: override_data_disk,
+                shared_posix_lease: None,
             }
         } else {
-            Self::prepare_host_shares(&sandbox_dir, policy)?
+            self.prepare_host_shares(id.as_str(), &sandbox_dir, policy)?
         };
 
         let attached_placeholder_vdb =
@@ -2968,6 +3062,7 @@ impl AppleVzRuntime {
             proxy_env,
             balloon_target_mib,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+            _shared_posix_lease: prepared.shared_posix_lease,
         })
     }
 
@@ -4043,6 +4138,7 @@ struct PreparedVzMounts {
     extra_disks: Vec<VzExtraDiskConfig>,
     block_mounts: Vec<(usize, String, bool)>,
     data_disk_path: Option<PathBuf>,
+    shared_posix_lease: Option<SharedPosixSandboxLease>,
 }
 
 fn ensure_sparse_file(path: &Path, size_bytes: u64) -> io::Result<()> {
@@ -4081,9 +4177,26 @@ fn build_guest_mount_script(
                     "mkdir -p {mp} && mount -t virtiofs {opts} {tag} {mp}"
                 ));
             }
+            MountKind::Volume => {
+                if mount
+                    .volume
+                    .as_ref()
+                    .is_some_and(mabox_control::is_colocated_shared_posix_mount)
+                {
+                    let mp = shell_single_quote(&mount.mount_path);
+                    let tag = format!("mabox_m{idx}");
+                    let opts = if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
+                        "-o ro"
+                    } else {
+                        ""
+                    };
+                    script_lines.push(format!(
+                        "mkdir -p {mp} && mount -t virtiofs {opts} {tag} {mp}"
+                    ));
+                }
+            }
             MountKind::Shadow
             | MountKind::Block
-            | MountKind::Volume
             | MountKind::ObjectStore
             | MountKind::OciImage
             | MountKind::VirtualFs => {}
@@ -5628,6 +5741,7 @@ testWatchdogMain()
                     proxy_env: BTreeMap::new(),
                     balloon_target_mib: target_mib,
                     lifecycle,
+                    _shared_posix_lease: None,
                 },
             )
         };
@@ -5705,6 +5819,125 @@ testWatchdogMain()
             let _ = sb.child.kill();
             let _ = sb.child.wait();
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn apple_vz_shared_posix_shares_guest_script_fork_and_remove_volume() {
+        let dir = std::env::temp_dir().join(format!("mabox-vz-sp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cfg =
+            AppleVzRuntimeConfig::new(dir.join("state"), dir.join("kernel"), dir.join("initrd"));
+        let mut rt = AppleVzRuntime::new(cfg);
+        let mgr = Arc::new(
+            crate::shared_posix::SharedPosixVolumeManager::new(dir.join("shared-posix"), "vz-test")
+                .with_kernel_mounts_enabled(false),
+        );
+        rt.shared_posix_volumes = Arc::clone(&mgr);
+        assert!(!rt.remove_volume("acme", "ws-vz-missing").expect("missing"));
+
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "rw".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/ws-rw".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "ws-vz-1".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "ro-mode".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/ws-ro".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadOnly,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "ws-vz-2".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "ro-flag".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/ws-ro-flag".to_owned(),
+            read_only: true,
+            write_mode: MountWriteMode::ReadWrite,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "ws-vz-3".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+
+        let sb_dir = dir.join("sb-vz-sp");
+        fs::create_dir_all(&sb_dir).expect("mkdir sb");
+        let prepared = rt
+            .prepare_host_shares("sb-vz-sp", &sb_dir, &pol)
+            .expect("prepare shares");
+        assert_eq!(prepared.shares.len(), 4); // stage share + 3 SharedPosix shares
+        assert!(
+            !prepared.shares[1].read_only,
+            "RW SharedPosix share must be writable"
+        );
+        assert!(
+            prepared.shares[2].read_only,
+            "MountWriteMode::ReadOnly SharedPosix share must be read-only"
+        );
+        assert!(
+            prepared.shares[3].read_only,
+            "read_only=true SharedPosix share must be read-only"
+        );
+        let script = build_guest_mount_script(&pol, &prepared.shadow_copies, false, &[], false)
+            .expect("mount script");
+        assert!(script.contains("mount -t virtiofs  mabox_m0 '/ws-rw'"));
+        assert!(script.contains("mount -t virtiofs -o ro mabox_m1 '/ws-ro'"));
+        assert!(script.contains("mount -t virtiofs -o ro mabox_m2 '/ws-ro-flag'"));
+
+        // Live fork while mounted succeeds; remove while mounted fails closed.
+        let report = rt
+            .fork_volume("acme", "ws-vz-1", "ws-vz-branch", 64)
+            .expect("fork");
+        assert_eq!(report.target_volume_id, "ws-vz-branch");
+        assert!(rt.remove_volume("acme", "ws-vz-1").is_err());
+
+        // Dropping `prepared` triggers RAII `SharedPosixSandboxLease::drop` automatically!
+        drop(prepared);
+        assert_eq!(mgr.attached_sandbox_count("acme", "ws-vz-1"), 0);
+        assert!(rt.remove_volume("acme", "ws-vz-1").expect("remove 1"));
+        assert!(rt.remove_volume("acme", "ws-vz-2").expect("remove 2"));
+        assert!(rt.remove_volume("acme", "ws-vz-3").expect("remove 3"));
+        assert!(
+            rt.remove_volume("acme", "ws-vz-branch")
+                .expect("remove branch")
+        );
+        assert!(
+            !rt.remove_volume("acme", "ws-vz-1")
+                .expect("already removed")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

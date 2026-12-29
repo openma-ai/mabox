@@ -1113,6 +1113,35 @@ mod tests {
                 actual: SharedPosixPhase::Available,
             })
         );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(&s, &SharedPosixEvent::ExpirePriorOwnerLease),
+            Err(SharedPosixError::InvalidPhase {
+                expected: "Mounted",
+                actual: SharedPosixPhase::Available,
+            })
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &s,
+                &SharedPosixEvent::MountOnNode {
+                    caller_tenant: "t1".to_owned(),
+                    node_id: "node-1".to_owned(),
+                    node_role: PlacementNodeRole::CacheOnly,
+                }
+            ),
+            Err(SharedPosixError::CacheOnlyNodeRejected)
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &s,
+                &SharedPosixEvent::MountOnNode {
+                    caller_tenant: "t2".to_owned(),
+                    node_id: "node-1".to_owned(),
+                    node_role: PlacementNodeRole::Compute,
+                }
+            ),
+            Err(SharedPosixError::CrossTenantAccess)
+        );
         let mounted = SharedPosixWorkspaceFsm::step(
             &s,
             &SharedPosixEvent::MountOnNode {
@@ -1130,6 +1159,248 @@ mod tests {
             }]
         );
         s = mounted.state;
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &s,
+                &SharedPosixEvent::MountOnNode {
+                    caller_tenant: "t1".to_owned(),
+                    node_id: "node-1".to_owned(),
+                    node_role: PlacementNodeRole::Compute,
+                }
+            ),
+            Err(SharedPosixError::InvalidPhase {
+                expected: "Available",
+                actual: SharedPosixPhase::Mounted,
+            })
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &s,
+                &SharedPosixEvent::DetachSandbox {
+                    caller_tenant: "t1".to_owned(),
+                    sandbox_id: "sb-never-attached".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::NotAttached)
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &s,
+                &SharedPosixEvent::ReleaseSnapshotPin {
+                    caller_tenant: "t1".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::NoSnapshotPin)
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(&s, &SharedPosixEvent::FailoverRpcAmbiguous),
+            Err(SharedPosixError::InvalidPhase {
+                expected: "FailingOver",
+                actual: SharedPosixPhase::Mounted,
+            })
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &s,
+                &SharedPosixEvent::Delete {
+                    caller_tenant: "t1".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::InvalidPhase {
+                expected: "Available",
+                actual: SharedPosixPhase::Mounted,
+            })
+        );
+        // Attached sandbox blocks failover and unmount; detaching succeeds once and then fails with NotAttached.
+        let attached = SharedPosixWorkspaceFsm::step(
+            &s,
+            &SharedPosixEvent::AttachSandbox {
+                caller_tenant: "t1".to_owned(),
+                sandbox_id: "sb-1".to_owned(),
+                candidate_node: "node-1".to_owned(),
+                candidate_role: PlacementNodeRole::Compute,
+                has_capacity: true,
+                conflicting_anti_affinity: false,
+            },
+        )
+        .expect("attach")
+        .state;
+        assert!(attached.attached_sandboxes.contains("sb-1"));
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &attached,
+                &SharedPosixEvent::Unmount {
+                    caller_tenant: "t1".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::WorkspaceInUse {
+                attach_count: 1,
+                snapshot_pins: 0,
+            })
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &attached,
+                &SharedPosixEvent::BeginFailover {
+                    caller_tenant: "t1".to_owned(),
+                    target_node: "node-2".to_owned(),
+                    target_role: PlacementNodeRole::Compute,
+                    force_fence: true,
+                }
+            ),
+            Err(SharedPosixError::WorkspaceInUse {
+                attach_count: 1,
+                snapshot_pins: 0,
+            })
+        );
+        let detached = SharedPosixWorkspaceFsm::step(
+            &attached,
+            &SharedPosixEvent::DetachSandbox {
+                caller_tenant: "t1".to_owned(),
+                sandbox_id: "sb-1".to_owned(),
+            },
+        )
+        .expect("detach")
+        .state;
+        assert!(detached.attached_sandboxes.is_empty());
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &detached,
+                &SharedPosixEvent::DetachSandbox {
+                    caller_tenant: "t1".to_owned(),
+                    sandbox_id: "sb-1".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::NotAttached)
+        );
+        let expired = SharedPosixWorkspaceFsm::step(&s, &SharedPosixEvent::ExpirePriorOwnerLease)
+            .expect("expire prior lease")
+            .state;
+        assert!(expired.prior_lease_expired);
+        // QuorumWal failover sets quorum_wal_fence: true and clears prior_lease_expired.
+        let mut q_state =
+            SharedPosixWorkspaceState::available("t1", SharedPosixDurability::QuorumWal);
+        q_state = SharedPosixWorkspaceFsm::step(
+            &q_state,
+            &SharedPosixEvent::MountOnNode {
+                caller_tenant: "t1".to_owned(),
+                node_id: "node-1".to_owned(),
+                node_role: PlacementNodeRole::Compute,
+            },
+        )
+        .expect("mount q")
+        .state;
+        q_state = SharedPosixWorkspaceFsm::step(&q_state, &SharedPosixEvent::ExpirePriorOwnerLease)
+            .expect("expire q")
+            .state;
+        q_state = SharedPosixWorkspaceFsm::step(
+            &q_state,
+            &SharedPosixEvent::BeginFailover {
+                caller_tenant: "t1".to_owned(),
+                target_node: "node-2".to_owned(),
+                target_role: PlacementNodeRole::Compute,
+                force_fence: false,
+            },
+        )
+        .expect("begin failover q")
+        .state;
+        let q_done = SharedPosixWorkspaceFsm::step(
+            &q_state,
+            &SharedPosixEvent::CompleteFailover {
+                target_node: "node-2".to_owned(),
+            },
+        )
+        .expect("complete failover q");
+        assert!(!q_done.state.prior_lease_expired);
+        assert_eq!(
+            q_done.effects,
+            vec![SharedPosixEffect::FenceAndRemountUblkExt4 {
+                old_owner: Some("node-1".to_owned()),
+                target_node: "node-2".to_owned(),
+                next_epoch: 2,
+                quorum_wal_fence: true,
+            }]
+        );
+        // Reconcile-pending blocks every mutating transition until resolved.
+        let mut rec_avail =
+            SharedPosixWorkspaceState::available("t1", SharedPosixDurability::LocalNvme);
+        rec_avail.needs_reconcile = true;
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &rec_avail,
+                &SharedPosixEvent::MountOnNode {
+                    caller_tenant: "t1".to_owned(),
+                    node_id: "node-1".to_owned(),
+                    node_role: PlacementNodeRole::Compute,
+                }
+            ),
+            Err(SharedPosixError::ReconcilePending)
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &rec_avail,
+                &SharedPosixEvent::Delete {
+                    caller_tenant: "t1".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::ReconcilePending)
+        );
+        let mut rec_mounted = s.clone();
+        rec_mounted.needs_reconcile = true;
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &rec_mounted,
+                &SharedPosixEvent::AttachSandbox {
+                    caller_tenant: "t1".to_owned(),
+                    sandbox_id: "sb-1".to_owned(),
+                    candidate_node: "node-1".to_owned(),
+                    candidate_role: PlacementNodeRole::Compute,
+                    has_capacity: true,
+                    conflicting_anti_affinity: false,
+                }
+            ),
+            Err(SharedPosixError::ReconcilePending)
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &rec_mounted,
+                &SharedPosixEvent::DetachSandbox {
+                    caller_tenant: "t1".to_owned(),
+                    sandbox_id: "sb-1".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::ReconcilePending)
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &rec_mounted,
+                &SharedPosixEvent::AcquireSnapshotPin {
+                    caller_tenant: "t1".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::ReconcilePending)
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &rec_mounted,
+                &SharedPosixEvent::BeginFailover {
+                    caller_tenant: "t1".to_owned(),
+                    target_node: "node-2".to_owned(),
+                    target_role: PlacementNodeRole::Compute,
+                    force_fence: true,
+                }
+            ),
+            Err(SharedPosixError::ReconcilePending)
+        );
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &rec_mounted,
+                &SharedPosixEvent::Unmount {
+                    caller_tenant: "t1".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::ReconcilePending)
+        );
         assert_eq!(
             SharedPosixWorkspaceFsm::step(
                 &s,
@@ -1300,6 +1571,36 @@ mod tests {
                 epoch: 2,
             }]
         );
+        let mut avail_with_sb = unmounted.state.clone();
+        avail_with_sb
+            .attached_sandboxes
+            .insert("sb-stray".to_owned());
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &avail_with_sb,
+                &SharedPosixEvent::Delete {
+                    caller_tenant: "t1".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::WorkspaceInUse {
+                attach_count: 1,
+                snapshot_pins: 0,
+            })
+        );
+        let mut avail_with_pin = unmounted.state.clone();
+        avail_with_pin.snapshot_pins = 1;
+        assert_eq!(
+            SharedPosixWorkspaceFsm::step(
+                &avail_with_pin,
+                &SharedPosixEvent::Delete {
+                    caller_tenant: "t1".to_owned(),
+                }
+            ),
+            Err(SharedPosixError::WorkspaceInUse {
+                attach_count: 0,
+                snapshot_pins: 1,
+            })
+        );
         let deleted = SharedPosixWorkspaceFsm::step(
             &unmounted.state,
             &SharedPosixEvent::Delete {
@@ -1326,22 +1627,41 @@ mod tests {
         bad_avail.mounted_node = Some("node-1".to_owned());
         assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_avail).is_err());
         bad_avail.mounted_node = None;
+        bad_avail.attached_sandboxes.insert("sb-bad".to_owned());
+        assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_avail).is_err());
+        bad_avail.attached_sandboxes.clear();
         bad_avail.snapshot_pins = 1;
         assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_avail).is_err());
 
-        let mut bad_mounted = s;
+        let mut bad_mounted = s.clone();
+        bad_mounted.owner_node = None;
+        assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_mounted).is_err());
+        bad_mounted.owner_node = Some("node-1".to_owned());
         bad_mounted.mounted_node = Some("node-2".to_owned());
         assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_mounted).is_err());
         bad_mounted.mounted_node = Some("node-1".to_owned());
+        bad_mounted.mounted_epoch = 2;
+        assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_mounted).is_err());
+        bad_mounted.owner_epoch = 0;
         bad_mounted.mounted_epoch = 0;
+        bad_mounted.storage_fenced_epoch = 0;
         assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_mounted).is_err());
 
-        let mut bad_failover = failing;
+        let mut bad_failover = failing.clone();
+        bad_failover.attached_sandboxes.insert("sb-bad".to_owned());
+        assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_failover).is_err());
+        bad_failover.attached_sandboxes.clear();
         bad_failover.snapshot_pins = 1;
         assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_failover).is_err());
 
         let mut bad_deleted = deleted.state;
         bad_deleted.mounted_node = Some("node-2".to_owned());
+        assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_deleted).is_err());
+        bad_deleted.mounted_node = None;
+        bad_deleted.attached_sandboxes.insert("sb-bad".to_owned());
+        assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_deleted).is_err());
+        bad_deleted.attached_sandboxes.clear();
+        bad_deleted.snapshot_pins = 1;
         assert!(SharedPosixWorkspaceFsm::check_invariants(&bad_deleted).is_err());
 
         // Exercise Display impl on all error variants.

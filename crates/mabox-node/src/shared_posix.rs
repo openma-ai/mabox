@@ -28,7 +28,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -46,9 +48,9 @@ use mabox_core::fsm::shared_posix::{
     SharedPosixDurability, SharedPosixEvent, SharedPosixPhase, SharedPosixWorkspaceFsm,
     SharedPosixWorkspaceState, validate_shared_posix_mount_epoch, validate_shared_posix_subpath,
 };
-use mabox_protocol::{
-    GUEST_VFS_VSOCK_PORT, VfsVsockFrame, read_vfs_vsock_frame_opt, write_vfs_vsock_frame,
-};
+use mabox_protocol::GUEST_VFS_VSOCK_PORT;
+#[cfg(unix)]
+use mabox_protocol::{VfsVsockFrame, read_vfs_vsock_frame_opt, write_vfs_vsock_frame};
 use mabox_storage::LiveCowSnapshotSource;
 #[cfg(target_os = "linux")]
 use mabox_ublk::PosixBaseReadCache;
@@ -563,7 +565,7 @@ impl SharedPosixVolumeManager {
                 (SharedPosixHostBackendKind::UblkExt4, Some(dev)) => {
                     // #88 live generation-roll CoW fork while active Swarm writers keep running!
                     #[cfg(target_os = "linux")]
-                    let _ = nix::unistd::sync();
+                    nix::unistd::sync();
                     let frozen = try_fsfreeze(&src_mnt, true);
                     let rolled_res = dev.roll_generation();
                     if frozen {
@@ -589,7 +591,7 @@ impl SharedPosixVolumeManager {
                 }
                 (SharedPosixHostBackendKind::LoopExt4, _) => {
                     #[cfg(target_os = "linux")]
-                    let _ = nix::unistd::sync();
+                    nix::unistd::sync();
                     let frozen = try_fsfreeze(&src_mnt, true);
                     let res = clone_or_copy_file(&src_base, &dst_base);
                     if frozen {
@@ -774,6 +776,7 @@ impl SharedPosixVolumeManager {
     #[cfg(target_os = "linux")]
     // Live `/dev/ublk-control` + `mount(2)` host mount path; verified end-to-end on real Linux hardware.
     #[cfg_attr(mutants, mutants::skip)]
+    #[allow(clippy::too_many_lines)]
     fn try_mount_linux_ublk_or_loop(
         &self,
         base_ext4_path: &Path,
@@ -794,7 +797,7 @@ impl SharedPosixVolumeManager {
             ) {
                 Ok(dev) => {
                     let dev = Arc::new(dev);
-                    let cow_dev: Arc<dyn CowBlockDevice> = Arc::clone(&dev);
+                    let cow_dev: Arc<dyn CowBlockDevice> = Arc::<LazyCowRootfsDevice>::clone(&dev);
                     match LinuxUblkCowBackend::start(cow_dev) {
                         Ok(mut backend) => {
                             let block_path = backend.block_path().to_path_buf();

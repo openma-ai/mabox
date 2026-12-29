@@ -647,7 +647,7 @@ pub fn apply_fork_volume(
     }
     if source.status == VolumePhase::Deleted {
         return Err(ControlError::VolumeConflict(
-            "cannot fork a deleted volume".to_owned(),
+            "volume has already been deleted".to_owned(),
         ));
     }
     if !is_colocated_shared_posix(source) {
@@ -750,6 +750,92 @@ mod tests {
             &volume_mount_config_from_record(&ext_vol, 1)
         ));
 
+        // Remote SharedPosix (`endpoint.is_some()`) MUST NOT pin `owner_node` on attach, detach, or sandbox detach.
+        let mut ext_att = ext_vol.clone();
+        let ext_attach_req = AttachVolumeRequest {
+            tenant: "acme".to_owned(),
+            volume_id: "ws-1".to_owned(),
+            sandbox_id: "sb-ext".to_owned(),
+            mount_path: "/mnt/ext".to_owned(),
+            read_only: false,
+            node_id: Some("node-ext".to_owned()),
+            now_unix_ms: 1_100,
+        };
+        assert!(apply_attach_volume(&mut ext_att, &ext_attach_req).expect("attach ext"));
+        assert!(ext_att.owner_node.is_none());
+        // Re-attaching same sandbox with node_id still leaves remote SharedPosix owner_node = None.
+        assert!(!apply_attach_volume(&mut ext_att, &ext_attach_req).expect("reattach ext"));
+        assert!(ext_att.owner_node.is_none());
+        apply_detach_volume(
+            &mut ext_att,
+            &DetachVolumeRequest {
+                tenant: "acme".to_owned(),
+                volume_id: "ws-1".to_owned(),
+                sandbox_id: "sb-ext".to_owned(),
+                node_id: Some("node-ext".to_owned()),
+                durable_lsn: None,
+                now_unix_ms: 1_150,
+            },
+        )
+        .expect("detach ext");
+        assert!(ext_att.owner_node.is_none());
+        assert!(apply_attach_volume(&mut ext_att, &ext_attach_req).expect("attach ext 2"));
+        assert!(apply_detach_sandbox_from_volume(
+            &mut ext_att,
+            "sb-ext",
+            Some("node-ext"),
+            1_160
+        ));
+        assert!(ext_att.owner_node.is_none());
+
+        // BlockUblk volume DOES update `owner_node` on attach, detach, and sandbox detach.
+        let (mut blk_vol, _) = apply_create_volume(
+            None,
+            &CreateVolumeRequest {
+                tenant: "acme".to_owned(),
+                volume_id: "blk-1".to_owned(),
+                driver: VolumeDriverKind::BlockUblk,
+                access_mode: None,
+                size_mib: Some(64),
+                shared_posix: None,
+                labels: BTreeMap::new(),
+                now_unix_ms: 1_000,
+            },
+        )
+        .expect("create blk");
+        let blk_att_req = AttachVolumeRequest {
+            tenant: "acme".to_owned(),
+            volume_id: "blk-1".to_owned(),
+            sandbox_id: "sb-blk".to_owned(),
+            mount_path: "/data".to_owned(),
+            read_only: false,
+            node_id: Some("node-blk-1".to_owned()),
+            now_unix_ms: 1_100,
+        };
+        assert!(apply_attach_volume(&mut blk_vol, &blk_att_req).expect("attach blk"));
+        assert_eq!(blk_vol.owner_node.as_deref(), Some("node-blk-1"));
+        apply_detach_volume(
+            &mut blk_vol,
+            &DetachVolumeRequest {
+                tenant: "acme".to_owned(),
+                volume_id: "blk-1".to_owned(),
+                sandbox_id: "sb-blk".to_owned(),
+                node_id: Some("node-blk-2".to_owned()),
+                durable_lsn: None,
+                now_unix_ms: 1_120,
+            },
+        )
+        .expect("detach blk");
+        assert_eq!(blk_vol.owner_node.as_deref(), Some("node-blk-2"));
+        assert!(apply_attach_volume(&mut blk_vol, &blk_att_req).expect("reattach blk"));
+        assert!(apply_detach_sandbox_from_volume(
+            &mut blk_vol,
+            "sb-blk",
+            Some("node-blk-3"),
+            1_130
+        ));
+        assert_eq!(blk_vol.owner_node.as_deref(), Some("node-blk-3"));
+
         // Attach on node-a pins owner_node; split-brain onto node-b fails closed.
         let att_a = AttachVolumeRequest {
             tenant: "acme".to_owned(),
@@ -770,7 +856,7 @@ mod tests {
         };
         assert!(apply_attach_volume(&mut vol, &att_split).is_err());
 
-        // Detach preserves owner_node for co-located SharedPosix.
+        // Detach preserves/updates owner_node for co-located SharedPosix (both explicit and sandbox detach).
         apply_detach_volume(
             &mut vol,
             &DetachVolumeRequest {
@@ -785,8 +871,17 @@ mod tests {
         .expect("detach");
         assert_eq!(vol.owner_node.as_deref(), Some("node-a"));
         assert_eq!(vol.durable_lsn, 42);
+        assert!(apply_attach_volume(&mut vol, &att_a).expect("reattach sb-1"));
+        assert!(apply_detach_sandbox_from_volume(
+            &mut vol,
+            "sb-1",
+            Some("node-a"),
+            1_210
+        ));
+        assert_eq!(vol.owner_node.as_deref(), Some("node-a"));
 
-        // Live fork hydrates `forked_from` on VolumeMountConfig and rejects cross-tenant/deleted/non-shared.
+        // Live fork hydrates `forked_from` on VolumeMountConfig and rejects cross-tenant/deleted/non-shared
+        // as well as mismatched existing target (wrong forked_from, wrong driver, or wrong owner_node).
         let fork_req = ForkVolumeRequest {
             tenant: "acme".to_owned(),
             source_volume_id: "ws-1".to_owned(),
@@ -802,6 +897,26 @@ mod tests {
             apply_fork_volume(&vol, Some(&branch), &fork_req).expect("idempotent fork");
         assert!(!replay_new);
         assert_eq!(replay.volume_id, "ws-branch");
+        let mut wrong_parent = branch.clone();
+        wrong_parent
+            .labels
+            .insert("mabox.forked_from".to_owned(), "other-src".to_owned());
+        assert!(matches!(
+            apply_fork_volume(&vol, Some(&wrong_parent), &fork_req),
+            Err(ControlError::VolumeConflict(_))
+        ));
+        let mut wrong_driver = branch.clone();
+        wrong_driver.driver = VolumeDriverKind::BlockUblk;
+        assert!(matches!(
+            apply_fork_volume(&vol, Some(&wrong_driver), &fork_req),
+            Err(ControlError::VolumeConflict(_))
+        ));
+        let mut wrong_owner = branch.clone();
+        wrong_owner.owner_node = Some("node-other".to_owned());
+        assert!(matches!(
+            apply_fork_volume(&vol, Some(&wrong_owner), &fork_req),
+            Err(ControlError::VolumeConflict(_))
+        ));
         assert!(apply_fork_volume(&ext_vol, None, &fork_req).is_err());
         let mut wrong_tenant_fork = fork_req.clone();
         wrong_tenant_fork.tenant = "mallory".to_owned();

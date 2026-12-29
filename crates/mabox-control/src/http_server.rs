@@ -191,7 +191,6 @@ pub struct TypedPollOutcome {
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
     pub volume_deletes: Vec<crate::NodeVolumeDeleteDispatch>,
-    pub volume_forks: Vec<crate::NodeVolumeForkDispatch>,
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
@@ -205,6 +204,7 @@ pub struct TypedPollOutcome {
 pub struct TypedPollOutcomeWithOrphans {
     pub poll: TypedPollOutcome,
     pub orphan_reaps: Vec<crate::NodeOrphanReapDirective>,
+    pub volume_forks: Vec<crate::NodeVolumeForkDispatch>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1536,6 +1536,13 @@ impl LocalVolumeForkHub {
         {
             items.push(dispatch);
         }
+    }
+
+    fn has_pending(&self, node_id: &str) -> bool {
+        let guard = self.queues.pin();
+        guard
+            .get(node_id)
+            .is_some_and(|queue| queue.lock().is_ok_and(|items| !items.is_empty()))
     }
 
     fn drain_for_node(&self, node_id: &str) -> Vec<crate::NodeVolumeForkDispatch> {
@@ -17646,7 +17653,7 @@ async fn dispatch_repository_async(
                                 template_builds: out.poll.template_builds,
                                 checkpoint_deletes: out.poll.checkpoint_deletes,
                                 volume_deletes: out.poll.volume_deletes,
-                                volume_forks: out.poll.volume_forks,
+                                volume_forks: out.volume_forks,
                                 exec_signals: out.poll.exec_signals,
                                 data_rpcs: out.poll.data_rpcs,
                                 artifact_prewarms: out.poll.artifact_prewarms,
@@ -19201,7 +19208,6 @@ async fn poll_repository_async(
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
         let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
-        let volume_forks = runtime.local_volume_forks.drain_for_node(node.as_str());
         let private_networks =
             collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
         return Ok(TypedPollOutcome {
@@ -19210,7 +19216,6 @@ async fn poll_repository_async(
             template_builds,
             checkpoint_deletes,
             volume_deletes,
-            volume_forks,
             exec_signals,
             data_rpcs,
             artifact_prewarms,
@@ -19239,13 +19244,11 @@ async fn poll_repository_async(
             .local_checkpoint_cleanups
             .drain_for_node(node.as_str());
         let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
-        let volume_forks = runtime.local_volume_forks.drain_for_node(node.as_str());
         if !exec_signals.is_empty()
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
             || !checkpoint_deletes.is_empty()
             || !volume_deletes.is_empty()
-            || !volume_forks.is_empty()
         {
             let cache_nodes =
                 runtime.cached_cache_nodes(&pool, requester_az.as_deref(), node.as_str());
@@ -19253,7 +19256,6 @@ async fn poll_repository_async(
             return Ok(TypedPollOutcome {
                 checkpoint_deletes,
                 volume_deletes,
-                volume_forks,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -19294,13 +19296,11 @@ async fn poll_repository_async(
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
         let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
-        let volume_forks = runtime.local_volume_forks.drain_for_node(node.as_str());
         if !commands.is_empty()
             || !execs.is_empty()
             || !template_builds.is_empty()
             || !checkpoint_deletes.is_empty()
             || !volume_deletes.is_empty()
-            || !volume_forks.is_empty()
             || !exec_signals.is_empty()
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
@@ -19313,7 +19313,6 @@ async fn poll_repository_async(
                 template_builds,
                 checkpoint_deletes,
                 volume_deletes,
-                volume_forks,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -19334,13 +19333,11 @@ async fn poll_repository_async(
             .local_checkpoint_cleanups
             .drain_for_node(node.as_str());
         let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
-        let volume_forks = runtime.local_volume_forks.drain_for_node(node.as_str());
         if !exec_signals.is_empty()
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
             || !checkpoint_deletes.is_empty()
             || !volume_deletes.is_empty()
-            || !volume_forks.is_empty()
         {
             let cache_nodes =
                 runtime.cached_cache_nodes(&pool, requester_az.as_deref(), node.as_str());
@@ -19348,7 +19345,6 @@ async fn poll_repository_async(
             return Ok(TypedPollOutcome {
                 checkpoint_deletes,
                 volume_deletes,
-                volume_forks,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -19392,7 +19388,6 @@ async fn poll_repository_async(
     let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
     let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
     let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
-    let volume_forks = runtime.local_volume_forks.drain_for_node(node.as_str());
     let private_networks =
         collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
     Ok(TypedPollOutcome {
@@ -19401,7 +19396,6 @@ async fn poll_repository_async(
         template_builds,
         checkpoint_deletes,
         volume_deletes,
-        volume_forks,
         exec_signals,
         data_rpcs,
         artifact_prewarms,
@@ -19433,11 +19427,16 @@ async fn poll_node_with_orphan_reconcile_async(
     } else {
         Vec::new()
     };
-    if !orphan_reaps.is_empty() {
+    if !orphan_reaps.is_empty() || runtime.local_volume_forks.has_pending(node.as_str()) {
         req.wait_ms = Some(0);
     }
     let poll = poll_repository_async(repo, config, runtime, req).await?;
-    Ok(TypedPollOutcomeWithOrphans { poll, orphan_reaps })
+    let volume_forks = runtime.local_volume_forks.drain_for_node(node.as_str());
+    Ok(TypedPollOutcomeWithOrphans {
+        poll,
+        orphan_reaps,
+        volume_forks,
+    })
 }
 
 fn is_terminal_stopped_state(desired: DesiredState, observed: SandboxStateWire) -> bool {
@@ -19800,14 +19799,7 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
         || message.contains("not attached to this volume")
         || message.contains("co-located shared posix")
         || message.contains("shared POSIX workspace")
-        || message.contains("dual-host split-brain")
-        || message.contains("capacity exhausted")
-        || message.contains("anti-affinity")
-        || message.contains("anti_affinity")
         || message.contains("cache_only")
-        || message.contains("CacheOnly")
-        || message.contains("force_fence")
-        || message.contains("cannot fork a deleted volume")
         || message.contains("cannot split an active Gang")
         || message.contains("batch job action invalid in phase")
         || message.contains("non-preemptible")
@@ -34354,6 +34346,56 @@ mod tests {
                 "{label}: cross-tenant fork cannot see acme volume"
             );
 
+            // Seed sibling tenant & sibling volume records so tenant+volume_id predicates
+            // (fence_volume / fork_volume / existing_target lookup) are tested under multi-volume state.
+            for (t, vid) in [
+                ("other-tenant", "ws-swarm-branch"),
+                ("other-tenant", "ws-swarm-1"),
+                ("acme", "ws-unrelated"),
+            ] {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "tenant": t,
+                    "volume_id": vid,
+                    "driver": "shared_posix",
+                    "size_mib": 128
+                }))
+                .unwrap();
+                assert_eq!(
+                    server
+                        .dispatch_async("POST", "/v1/volumes", None, &body)
+                        .await
+                        .status,
+                    201,
+                    "{label}: seed {t}/{vid}"
+                );
+            }
+
+            // Unit-verify LocalVolumeForkHub dedup key across tenant, source_volume_id, and target_volume_id.
+            let fork_hub = super::LocalVolumeForkHub::default();
+            for (t, src, dst) in [
+                ("t1", "src-a", "dst-1"),
+                ("t1", "src-a", "dst-1"), // exact duplicate -> deduplicated
+                ("t1", "src-a", "dst-2"), // different target -> kept
+                ("t1", "src-b", "dst-1"), // different source -> kept
+                ("t2", "src-a", "dst-1"), // different tenant -> kept
+            ] {
+                fork_hub.enqueue(
+                    "n-hub",
+                    crate::NodeVolumeForkDispatch {
+                        tenant: t.to_owned(),
+                        source_volume_id: src.to_owned(),
+                        target_volume_id: dst.to_owned(),
+                        size_mib: 64,
+                    },
+                );
+            }
+            assert_eq!(
+                fork_hub.drain_for_node("n-hub").len(),
+                4,
+                "{label}: LocalVolumeForkHub must dedup only on full (tenant, source, target)"
+            );
+            assert_eq!(fork_hub.drain_for_node("n-hub"), Vec::new());
+
             // 9. Live CoW Fork (`POST /v1/volumes/ws-swarm-1/fork`) succeeds WHILE SB-1 is attached,
             //    pins branch to `node-sp-a`, and dispatches `NodeVolumeForkDispatch`!
             let fork_body = serde_json::to_vec(&serde_json::json!({
@@ -34390,17 +34432,26 @@ mod tests {
                 400
             );
 
+            // Poll with non-zero wait_ms MUST return immediately without sleeping when a fork is pending!
+            let t0 = std::time::Instant::now();
             let poll_fork = server
-                .poll_node_all_typed(super::TypedNodePoll {
-                    node_id: "node-sp-a".to_owned(),
-                    capacity_cpu: 2,
-                    capacity_memory_mib: 1024,
-                    now_unix_ms: crate::unix_now_ms(),
-                    wait_ms: Some(0),
-                    ..super::TypedNodePoll::default()
+                .poll_node_with_inventory_typed(super::TypedNodePollWithInventory {
+                    poll: super::TypedNodePoll {
+                        node_id: "node-sp-a".to_owned(),
+                        capacity_cpu: 2,
+                        capacity_memory_mib: 1024,
+                        now_unix_ms: crate::unix_now_ms(),
+                        wait_ms: Some(1_500),
+                        ..super::TypedNodePoll::default()
+                    },
+                    live_sandboxes: None,
                 })
                 .await
                 .expect("poll fork");
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(800),
+                "{label}: pending volume_fork must short-circuit long-poll wait_ms"
+            );
             assert_eq!(
                 poll_fork.volume_forks,
                 vec![crate::NodeVolumeForkDispatch {
@@ -34468,7 +34519,297 @@ mod tests {
             assert_eq!(f_json["volume"]["status"], "available");
             assert!(f_json["volume"]["epoch"].as_u64().unwrap() >= 2);
 
-            // 11. Delete forked branch dispatches `NodeVolumeDeleteDispatch` to `node-sp-a`.
+            // 10b. Independent GPU-only exhaustion on `node-sp-b` (16 CPU / 32 GiB RAM / 0 GPU),
+            //      RAM-only exhaustion on `node-sp-a` (1 CPU / 512 MiB free),
+            //      and multi-volume same-owner vs conflicting-owner co-location!
+            let gpu_sb = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "acme",
+                "sandbox": "sb-sp-gpu",
+                "idempotency_key": "idem-create-sp-gpu",
+                "now_unix_ms": crate::unix_now_ms(),
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 1,
+                    "memory_mib": 256,
+                    "renewal_window_ms": 10_000
+                },
+                "policy": {
+                    "gpu_count": 1,
+                    "mounts": [{
+                        "name": "ws",
+                        "kind": "volume",
+                        "source": "ws-swarm-1",
+                        "mount_path": "/workspace",
+                        "volume": { "volume_id": "ws-swarm-1", "driver": "shared_posix", "size_mib": 256 }
+                    }]
+                }
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &gpu_sb)
+                    .await
+                    .status,
+                200
+            );
+            // Direct unit checks on `validate_shared_posix_target_node_async` for independent
+            // GPU-only and RAM-only exhaustion (not masked by outer explicit-node validators).
+            let gpu_persisted = server
+                .repo
+                .find_sandbox_by_id("sb-sp-gpu")
+                .await
+                .unwrap()
+                .expect("sb-sp-gpu persisted");
+            assert!(
+                super::validate_shared_posix_target_node_async(
+                    server.repo.as_ref(),
+                    &gpu_persisted,
+                    &crate::NodeId::new("node-sp-b").unwrap(),
+                )
+                .await
+                .is_err(),
+                "{label}: validate_shared_posix_target_node_async must reject GPU-only exhaustion"
+            );
+            let assign_gpu = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "acme",
+                "sandbox": "sb-sp-gpu",
+                "node_id": "node-sp-b",
+                "expected_revision": 1,
+                "idempotency_key": "idem-assign-sp-gpu"
+            }))
+            .unwrap();
+            let gpu_http = server
+                .dispatch_async("POST", "/v1/command", None, &assign_gpu)
+                .await;
+            assert!(
+                matches!(gpu_http.status, 400 | 409),
+                "{label}: GPU-only exhaustion on owner_node must fail closed (got {})",
+                gpu_http.status
+            );
+
+            // RAM-only exhaustion on `node-sp-a` (1 vCPU / 512 MiB free, request 1 vCPU / 1024 MiB).
+            let ram_sb = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "acme",
+                "sandbox": "sb-sp-ram",
+                "idempotency_key": "idem-create-sp-ram",
+                "now_unix_ms": crate::unix_now_ms(),
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 1,
+                    "memory_mib": 1024,
+                    "renewal_window_ms": 10_000
+                },
+                "policy": {
+                    "mounts": [{
+                        "name": "ws",
+                        "kind": "volume",
+                        "source": "ws-swarm-branch",
+                        "mount_path": "/workspace",
+                        "volume": { "volume_id": "ws-swarm-branch", "driver": "shared_posix", "size_mib": 256 }
+                    }]
+                }
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &ram_sb)
+                    .await
+                    .status,
+                200
+            );
+            let ram_persisted = server
+                .repo
+                .find_sandbox_by_id("sb-sp-ram")
+                .await
+                .unwrap()
+                .expect("sb-sp-ram persisted");
+            let mut cpu_only_sb = ram_persisted.clone();
+            cpu_only_sb.spec.vcpu_count = 2;
+            cpu_only_sb.spec.memory_mib = 256;
+            assert!(
+                super::validate_shared_posix_target_node_async(
+                    server.repo.as_ref(),
+                    &cpu_only_sb,
+                    &crate::NodeId::new("node-sp-a").unwrap(),
+                )
+                .await
+                .is_err(),
+                "{label}: validate_shared_posix_target_node_async must reject CPU-only exhaustion"
+            );
+            assert!(
+                super::validate_shared_posix_target_node_async(
+                    server.repo.as_ref(),
+                    &ram_persisted,
+                    &crate::NodeId::new("node-sp-a").unwrap(),
+                )
+                .await
+                .is_err(),
+                "{label}: validate_shared_posix_target_node_async must reject RAM-only exhaustion"
+            );
+            let assign_ram = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "acme",
+                "sandbox": "sb-sp-ram",
+                "node_id": "node-sp-a",
+                "expected_revision": 1,
+                "idempotency_key": "idem-assign-sp-ram"
+            }))
+            .unwrap();
+            let ram_http = server
+                .dispatch_async("POST", "/v1/command", None, &assign_ram)
+                .await;
+            assert!(
+                matches!(ram_http.status, 400 | 409),
+                "{label}: RAM-only exhaustion on owner_node must fail closed (got {})",
+                ram_http.status
+            );
+
+            // Conflicting multi-volume owners (`ws-swarm-1` on node-sp-b + `ws-swarm-branch` on node-sp-a) -> 409!
+            let dual_conflict = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "acme",
+                "sandbox": "sb-sp-dual-conflict",
+                "idempotency_key": "idem-create-dual-conflict",
+                "now_unix_ms": crate::unix_now_ms(),
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 1,
+                    "memory_mib": 256,
+                    "renewal_window_ms": 10_000
+                },
+                "policy": {
+                    "mounts": [
+                        {
+                            "name": "ws1",
+                            "kind": "volume",
+                            "source": "ws-swarm-1",
+                            "mount_path": "/ws1",
+                            "volume": { "volume_id": "ws-swarm-1", "driver": "shared_posix", "size_mib": 256 }
+                        },
+                        {
+                            "name": "ws2",
+                            "kind": "volume",
+                            "source": "ws-swarm-branch",
+                            "mount_path": "/ws2",
+                            "volume": { "volume_id": "ws-swarm-branch", "driver": "shared_posix", "size_mib": 256 }
+                        }
+                    ]
+                }
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &dual_conflict)
+                    .await
+                    .status,
+                200
+            );
+            let assign_dual_conflict = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "acme",
+                "sandbox": "sb-sp-dual-conflict",
+                "node_id": "auto",
+                "expected_revision": 1,
+                "idempotency_key": "idem-assign-dual-conflict"
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &assign_dual_conflict)
+                    .await
+                    .status,
+                409,
+                "{label}: conflicting SharedPosix owner_nodes on one sandbox must fail closed"
+            );
+
+            // Two SharedPosix volumes pinned to the SAME owner_node (`node-sp-b`) succeed cleanly!
+            let fork_b2 = serde_json::to_vec(&serde_json::json!({
+                "tenant": "acme",
+                "target_volume_id": "ws-swarm-b2"
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/volumes/ws-swarm-1/fork", None, &fork_b2)
+                    .await
+                    .status,
+                201
+            );
+            let dual_same = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "acme",
+                "sandbox": "sb-sp-dual-same",
+                "idempotency_key": "idem-create-dual-same",
+                "now_unix_ms": crate::unix_now_ms(),
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 1,
+                    "memory_mib": 256,
+                    "renewal_window_ms": 10_000
+                },
+                "policy": {
+                    "mounts": [
+                        {
+                            "name": "ws1",
+                            "kind": "volume",
+                            "source": "ws-swarm-1",
+                            "mount_path": "/ws1",
+                            "volume": { "volume_id": "ws-swarm-1", "driver": "shared_posix", "size_mib": 256 }
+                        },
+                        {
+                            "name": "ws2",
+                            "kind": "volume",
+                            "source": "ws-swarm-b2",
+                            "mount_path": "/ws2",
+                            "volume": { "volume_id": "ws-swarm-b2", "driver": "shared_posix", "size_mib": 256 }
+                        }
+                    ]
+                }
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &dual_same)
+                    .await
+                    .status,
+                200
+            );
+            let assign_dual_same = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "acme",
+                "sandbox": "sb-sp-dual-same",
+                "node_id": "auto",
+                "expected_revision": 1,
+                "idempotency_key": "idem-assign-dual-same"
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &assign_dual_same)
+                    .await
+                    .status,
+                200,
+                "{label}: two SharedPosix volumes on the same owner_node must co-locate"
+            );
+
+            // Detach `sb-sp-ram` and `sb-sp-dual-conflict` from `ws-swarm-branch` before deleting it.
+            for sb_id in ["sb-sp-ram", "sb-sp-dual-conflict"] {
+                let det = serde_json::to_vec(&serde_json::json!({
+                    "tenant": "acme",
+                    "sandbox": sb_id,
+                    "node_id": "node-sp-a"
+                }))
+                .unwrap();
+                let _ = server
+                    .dispatch_async("POST", "/v1/volumes/ws-swarm-branch/detach", None, &det)
+                    .await;
+            }
+
+            // 11. Delete forked branch dispatches `NodeVolumeDeleteDispatch` to `node-sp-a`,
+            //     and attempting to fork a deleted volume fails closed with 409!
             let del_branch = server
                 .dispatch_async(
                     "DELETE",
@@ -34478,6 +34819,24 @@ mod tests {
                 )
                 .await;
             assert_eq!(del_branch.status, 200);
+            let fork_deleted = serde_json::to_vec(&serde_json::json!({
+                "tenant": "acme",
+                "target_volume_id": "ws-from-deleted"
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async(
+                        "POST",
+                        "/v1/volumes/ws-swarm-branch/fork",
+                        None,
+                        &fork_deleted
+                    )
+                    .await
+                    .status,
+                404,
+                "{label}: forking a deleted volume must fail closed with 404"
+            );
             let poll_del = server
                 .poll_node_all_typed(super::TypedNodePoll {
                     node_id: "node-sp-a".to_owned(),

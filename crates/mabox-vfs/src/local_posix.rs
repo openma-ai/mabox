@@ -34,13 +34,11 @@ use crate::fuse_abi::{
 };
 
 #[cfg(target_os = "linux")]
-const FUSE_LK_FLOCK: u32 = 1 << 0;
-const FUSE_SETATTR_MODE: u32 = 1 << 0;
-const FUSE_SETATTR_SIZE: u32 = 1 << 3;
-const FUSE_SETATTR_ATIME: u32 = 1 << 4;
-const FUSE_SETATTR_MTIME: u32 = 1 << 5;
-const FUSE_RENAME_NOREPLACE: u32 = 1 << 0;
-const FUSE_RENAME_EXCHANGE: u32 = 1 << 1;
+const FUSE_LK_FLOCK: u32 = 0x01;
+const FUSE_SETATTR_MODE: u32 = 0x01;
+const FUSE_SETATTR_SIZE: u32 = 0x08;
+const FUSE_RENAME_NOREPLACE: u32 = 0x01;
+const FUSE_RENAME_EXCHANGE: u32 = 0x02;
 
 #[cfg(target_os = "linux")]
 const RESOLVE_BENEATH: u64 = 0x08;
@@ -83,26 +81,32 @@ fn openat2_beneath(
             libc::SYS_openat2,
             root_fd,
             cstr.as_ptr(),
-            &how as *const LinuxOpenHow,
+            std::ptr::from_ref(&how),
             std::mem::size_of::<LinuxOpenHow>(),
         )
     };
-    if fd >= 0 {
+    if let Ok(raw_fd) = std::os::fd::RawFd::try_from(fd)
+        && raw_fd >= 0
+    {
         #[allow(unsafe_code)]
-        let file = unsafe { File::from_raw_fd(fd as std::os::fd::RawFd) };
+        let file = unsafe { File::from_raw_fd(raw_fd) };
         return Ok(file);
     }
-    let err = io::Error::last_os_error();
+    Err(map_openat2_errno(rel_path, io::Error::last_os_error()))
+}
+
+#[cfg(target_os = "linux")]
+fn map_openat2_errno(rel_path: &str, err: io::Error) -> VfsError {
     match err.raw_os_error() {
-        Some(libc::EXDEV | libc::ELOOP) => Err(VfsError::PermissionDenied(format!(
+        Some(libc::EXDEV | libc::ELOOP) => VfsError::PermissionDenied(format!(
             "path {rel_path:?} escapes shared POSIX workspace root (RESOLVE_BENEATH)"
-        ))),
-        Some(libc::ENOENT) => Err(VfsError::NotFound(rel_path.to_owned())),
-        Some(libc::EEXIST) => Err(VfsError::AlreadyExists(rel_path.to_owned())),
-        Some(libc::EACCES | libc::EPERM) => Err(VfsError::PermissionDenied(err.to_string())),
-        Some(libc::ENOTDIR) => Err(VfsError::NotADirectory(rel_path.to_owned())),
-        Some(libc::EISDIR) => Err(VfsError::IsADirectory(rel_path.to_owned())),
-        _ => Err(VfsError::Io(err)),
+        )),
+        Some(libc::ENOENT) => VfsError::NotFound(rel_path.to_owned()),
+        Some(libc::EEXIST) => VfsError::AlreadyExists(rel_path.to_owned()),
+        Some(libc::EACCES | libc::EPERM) => VfsError::PermissionDenied(err.to_string()),
+        Some(libc::ENOTDIR) => VfsError::NotADirectory(rel_path.to_owned()),
+        Some(libc::EISDIR) => VfsError::IsADirectory(rel_path.to_owned()),
+        _ => VfsError::Io(err),
     }
 }
 
@@ -378,38 +382,35 @@ impl LocalPosixBackend {
             if exclusive {
                 flags |= libc::O_EXCL;
             }
-            match openat2_beneath(
+            return openat2_beneath(
                 self.root_dir_file.as_raw_fd(),
                 &rel_str,
                 flags,
                 mode & 0o777,
-            ) {
-                Ok(file) => return Ok(file),
-                Err(VfsError::Io(ref err)) if err.raw_os_error() == Some(libc::ENOSYS) => {
-                    // Older Linux kernel without SYS_openat2: fall back to verified path open.
-                }
-                Err(err) => return Err(err),
-            }
+            );
         }
-        let mut opts = OpenOptions::new();
-        opts.read(read)
-            .write(write)
-            .create(create)
-            .truncate(truncate);
-        if exclusive {
-            opts.create_new(true);
-        }
-        #[cfg(unix)]
+        #[cfg(not(target_os = "linux"))]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            if create {
-                opts.mode(mode & 0o777);
+            let mut opts = OpenOptions::new();
+            opts.read(read)
+                .write(write)
+                .create(create)
+                .truncate(truncate);
+            if exclusive {
+                opts.create_new(true);
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                if create {
+                    opts.mode(mode & 0o777);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            opts.open(&full)
+                .map_err(|err| map_io_err(err, &rel.display().to_string()))
         }
-        #[cfg(not(unix))]
-        let _ = mode;
-        opts.open(&full)
-            .map_err(|err| map_io_err(err, &rel.display().to_string()))
     }
 
     /// Reads the entire contents of relative file `rel_path` strictly within `root_dir`.
@@ -475,7 +476,7 @@ impl LocalPosixBackend {
             } else {
                 rel.join(&name)
             };
-            let meta = entry.metadata()?;
+            let meta = fs::symlink_metadata(entry.path())?;
             let ino = guard.get_or_insert(child_rel);
             let attr = metadata_to_vfs_attr(ino, &meta);
             out.push(VfsDirEntry {
@@ -746,7 +747,7 @@ impl LocalPosixFuseSession {
         };
         let client_flags = u64::from(flags_lo) | (u64::from(flags_hi) << 32);
 
-        let mut negotiated = client_flags
+        let negotiated = client_flags
             & (init_flags::FUSE_ASYNC_READ
                 | init_flags::FUSE_POSIX_LOCKS
                 | init_flags::FUSE_BIG_WRITES
@@ -757,7 +758,6 @@ impl LocalPosixFuseSession {
                 | init_flags::FUSE_DIRECT_IO_ALLOW_MMAP);
         if negotiated & init_flags::FUSE_DIRECT_IO_ALLOW_MMAP != 0 {
             self.direct_io_allow_mmap.store(true, Ordering::Relaxed);
-            negotiated |= init_flags::FUSE_INIT_EXT;
         }
         let out_flags_lo = u32::try_from(negotiated & 0xFFFF_FFFF).unwrap_or(0);
         let out_flags_hi = u32::try_from(negotiated >> 32).unwrap_or(0);
@@ -1010,7 +1010,7 @@ impl LocalPosixFuseSession {
                 return encode_error_reply(unique, VfsError::Io(err).errno());
             }
         }
-        let _ = (valid & (FUSE_SETATTR_ATIME | FUSE_SETATTR_MTIME), &full);
+        let _ = &full;
         match self.backend.getattr_ino(ino) {
             Ok(attr) => encode_ok_reply(unique, &encode_zero_ttl_attr_out(&attr)),
             Err(err) => encode_error_reply(unique, err.errno()),
@@ -1432,14 +1432,15 @@ impl LocalPosixFuseSession {
                     .unwrap_or(posix_errno::EAGAIN);
                 return encode_error_reply(unique, errno);
             }
-            let l_len = if lk_end == u64::MAX || lk_end >= i64::MAX as u64 {
+            let l_len = if lk_end == u64::MAX || lk_end >= i64::MAX.cast_unsigned() {
                 0
             } else {
                 i64::try_from(lk_end.saturating_sub(lk_start).saturating_add(1)).unwrap_or(0)
             };
             let mut fl = libc::flock {
-                l_type: i16::try_from(lk_type).unwrap_or(libc::F_UNLCK as i16),
-                l_whence: libc::SEEK_SET as i16,
+                l_type: i16::try_from(lk_type)
+                    .unwrap_or_else(|_| i16::try_from(libc::F_UNLCK).unwrap_or(2)),
+                l_whence: i16::try_from(libc::SEEK_SET).unwrap_or(0),
                 l_start: i64::try_from(lk_start).unwrap_or(0),
                 l_len,
                 l_pid: 0, // Required to be 0 for Linux F_OFD_* locks.
@@ -1471,7 +1472,7 @@ impl LocalPosixFuseSession {
                 push_u32(&mut out, u32::try_from(fl.l_pid).unwrap_or(lk_pid));
                 return encode_ok_reply(unique, &out);
             }
-            return encode_ok_reply(unique, &[]);
+            encode_ok_reply(unique, &[])
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1700,6 +1701,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "renamed.txt");
         backend.remove_file("sub/renamed.txt").expect("remove");
+        assert!(backend.stat_path("sub/renamed.txt").is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2067,6 +2069,1129 @@ mod tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn local_posix_exhaustive_fuse_opcodes_error_paths_and_locking() {
+        let root = temp_dir("fuse-exhaustive");
+        let not_a_dir = root.join("plain-file");
+        fs::write(&not_a_dir, b"x").expect("write");
+        assert!(matches!(
+            LocalPosixBackend::open(&not_a_dir),
+            Err(VfsError::NotADirectory(_))
+        ));
+
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        let backend = Arc::new(LocalPosixBackend::open(&ws).expect("open ws"));
+        assert_eq!(backend.root_dir(), fs::canonicalize(&ws).expect("canon"));
+        assert!(matches!(backend.mkdir(""), Err(VfsError::AlreadyExists(_))));
+        assert_eq!(validate_posix_child_name("ok.txt").unwrap(), "ok.txt");
+        assert!(validate_posix_child_name("").is_err());
+        assert!(validate_posix_child_name(".").is_err());
+        assert!(validate_posix_child_name("a\\b").is_err());
+        assert!(validate_posix_child_name("a\0b").is_err());
+        assert_eq!(
+            sanitize_workspace_rel_path("./x/y").unwrap(),
+            PathBuf::from("x/y")
+        );
+        assert!(sanitize_workspace_rel_path("x/../y").is_err());
+
+        // Exact ABI flag constants (guards against shift/hex regressions).
+        assert_eq!(init_flags::FUSE_POSIX_LOCKS, 2);
+        assert_eq!(init_flags::FUSE_FLOCK_LOCKS, 1024);
+        assert_eq!(init_flags::FUSE_DIRECT_IO_ALLOW_MMAP, 1_u64 << 36);
+        assert_eq!(open_flags::FOPEN_DIRECT_IO, 1);
+
+        #[cfg(target_os = "linux")]
+        {
+            for (raw_errno, expected_errno) in [
+                (libc::EXDEV, posix_errno::EACCES),
+                (libc::ELOOP, posix_errno::EACCES),
+                (libc::ENOENT, posix_errno::ENOENT),
+                (libc::EEXIST, posix_errno::EEXIST),
+                (libc::EACCES, posix_errno::EACCES),
+                (libc::EPERM, posix_errno::EACCES),
+                (libc::ENOTDIR, posix_errno::ENOTDIR),
+                (libc::EISDIR, posix_errno::EISDIR),
+            ] {
+                let err = map_openat2_errno("p", io::Error::from_raw_os_error(raw_errno));
+                assert_eq!(err.errno(), expected_errno, "raw_errno={raw_errno}");
+            }
+            // Verify O_RDONLY vs O_WRONLY mode selection on openat2_beneath (even under root UID).
+            backend.write_file("mode_probe.txt", b"abc").expect("probe");
+            let mut ro_f = backend
+                .open_contained_file(
+                    Path::new("mode_probe.txt"),
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0,
+                )
+                .expect("open rdonly");
+            assert!(ro_f.write(b"z").is_err(), "O_RDONLY fd must reject write");
+            let mut wo_f = backend
+                .open_contained_file(
+                    Path::new("mode_probe.txt"),
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    0,
+                )
+                .expect("open wronly");
+            assert!(
+                wo_f.read(&mut [0_u8; 1]).is_err(),
+                "O_WRONLY fd must reject read"
+            );
+            backend.remove_file("mode_probe.txt").expect("rm probe");
+        }
+
+        // Removing a file also removes its inode mapping while leaving ROOT_INO intact.
+        backend
+            .write_file("ephemeral.txt", b"tmp")
+            .expect("write tmp");
+        let eph_attr = backend.stat_path("ephemeral.txt").expect("stat tmp");
+        backend.remove_file("ephemeral.txt").expect("rm tmp");
+        assert!(backend.getattr_ino(eph_attr.ino).is_err());
+
+        // Rename directory with nested child updates inode map prefix cleanly.
+        backend.mkdir("dir_b").expect("mkdir dir_b");
+        backend.mkdir("dir_a").expect("mkdir dir_a");
+        backend
+            .write_file("dir_a/nested.txt", b"nested-val")
+            .expect("write nested");
+        let nested_attr = backend.stat_path("dir_a/nested.txt").expect("stat nested");
+        assert!(nested_attr.mtime_secs > 0);
+        assert_eq!(nested_attr.size, 10);
+        let top_list = backend.list_dir("").expect("list root");
+        assert_eq!(
+            top_list.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["dir_a", "dir_b"]
+        );
+        backend.rename("dir_a", "dir_renamed").expect("rename dir");
+        assert_eq!(
+            backend
+                .getattr_ino(nested_attr.ino)
+                .expect("getattr after dir rename")
+                .size,
+            10
+        );
+        // Removing root rel does not evict ROOT_INO.
+        backend
+            .inodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_rel(Path::new(""));
+        assert!(backend.getattr_ino(ROOT_INO).is_ok());
+
+        // Map all IO error kinds cleanly.
+        for (kind, expected) in [
+            (io::ErrorKind::NotFound, posix_errno::ENOENT),
+            (io::ErrorKind::AlreadyExists, posix_errno::EEXIST),
+            (io::ErrorKind::PermissionDenied, posix_errno::EACCES),
+            (io::ErrorKind::DirectoryNotEmpty, posix_errno::ENOTEMPTY),
+            (io::ErrorKind::IsADirectory, posix_errno::EISDIR),
+            (io::ErrorKind::NotADirectory, posix_errno::ENOTDIR),
+        ] {
+            let err = map_io_err(io::Error::new(kind, "synthetic"), "p");
+            assert_eq!(err.errno(), expected);
+        }
+
+        let vm1 = LocalPosixFuseSession::new(Arc::clone(&backend), false);
+        let vm2 = LocalPosixFuseSession::new(Arc::clone(&backend), false);
+        let ro = LocalPosixFuseSession::new(Arc::clone(&backend), true);
+        assert!(format!("{vm1:?}").contains("LocalPosixFuseSession"));
+        assert_eq!(vm1.backend().root_dir(), backend.root_dir());
+
+        // Truncated header, fire-and-forget, ACCESS, unknown opcode.
+        assert_eq!(
+            reply_errno(&vm1.handle_request(&[0_u8; 4]).expect("short")),
+            -posix_errno::EINVAL
+        );
+        assert!(
+            vm1.handle_request(&build_fuse_req(opcode::FUSE_FORGET, 1, ROOT_INO, &[]))
+                .is_none()
+        );
+        assert!(
+            vm1.handle_request(&build_fuse_req(opcode::FUSE_BATCH_FORGET, 2, ROOT_INO, &[]))
+                .is_none()
+        );
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_ACCESS, 3, ROOT_INO, &[]))
+                    .expect("access")
+            ),
+            0
+        );
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(9999, 4, ROOT_INO, &[]))
+                    .expect("unknown")
+            ),
+            -posix_errno::EOPNOTSUPP
+        );
+
+        // INIT error paths + exact flag negotiation + pre-6.2 kernel without FUSE_DIRECT_IO_ALLOW_MMAP.
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_INIT, 5, 0, &[0_u8; 8]))
+                    .expect("short init")
+            ),
+            -posix_errno::EINVAL
+        );
+        let mut bad_ver = Vec::new();
+        push_u32(&mut bad_ver, 6);
+        push_u32(&mut bad_ver, 38);
+        push_u32(&mut bad_ver, 4096);
+        push_u32(&mut bad_ver, 0);
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_INIT, 6, 0, &bad_ver))
+                    .expect("bad major")
+            ),
+            -posix_errno::EPROTO
+        );
+        let mut bad_minor = Vec::new();
+        push_u32(&mut bad_minor, FUSE_KERNEL_VERSION);
+        push_u32(&mut bad_minor, FUSE_MIN_MINOR_VERSION - 1);
+        push_u32(&mut bad_minor, 4096);
+        push_u32(&mut bad_minor, 0);
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_INIT, 60, 0, &bad_minor))
+                    .expect("bad minor")
+            ),
+            -posix_errno::EPROTO
+        );
+        let mut min_minor = Vec::new();
+        push_u32(&mut min_minor, FUSE_KERNEL_VERSION);
+        push_u32(&mut min_minor, FUSE_MIN_MINOR_VERSION);
+        push_u32(&mut min_minor, 4096);
+        push_u32(&mut min_minor, 0);
+        push_u32(
+            &mut min_minor,
+            u32::try_from(init_flags::FUSE_DIRECT_IO_ALLOW_MMAP >> 32).unwrap(),
+        );
+        // Without FUSE_INIT_EXT, flags_hi bytes MUST be ignored!
+        let min_rep = vm2
+            .handle_request(&build_fuse_req(opcode::FUSE_INIT, 61, 0, &min_minor))
+            .expect("min minor init");
+        assert_eq!(reply_errno(&min_rep), 0);
+        assert_eq!(u32::from_ne_bytes(min_rep[28..32].try_into().unwrap()), 0);
+        assert_eq!(u32::from_ne_bytes(min_rep[48..52].try_into().unwrap()), 0);
+        assert_eq!(vm2.open_flags_for_path(Path::new("db.sqlite-shm")), 0);
+
+        let mut pre62_init = Vec::new();
+        push_u32(&mut pre62_init, FUSE_KERNEL_VERSION);
+        push_u32(&mut pre62_init, 36);
+        push_u32(&mut pre62_init, 65_536);
+        let pre62_flags = init_flags::FUSE_POSIX_LOCKS | init_flags::FUSE_FLOCK_LOCKS;
+        push_u32(&mut pre62_init, u32::try_from(pre62_flags).unwrap());
+        let pre62_rep = vm2
+            .handle_request(&build_fuse_req(opcode::FUSE_INIT, 7, 0, &pre62_init))
+            .expect("pre62 init");
+        assert_eq!(reply_errno(&pre62_rep), 0);
+        assert_eq!(
+            u32::from_ne_bytes(pre62_rep[16..20].try_into().unwrap()),
+            FUSE_KERNEL_VERSION
+        );
+        assert_eq!(
+            u32::from_ne_bytes(pre62_rep[20..24].try_into().unwrap()),
+            36
+        );
+        assert_eq!(
+            u32::from_ne_bytes(pre62_rep[24..28].try_into().unwrap()),
+            65_536
+        );
+        assert_eq!(
+            u32::from_ne_bytes(pre62_rep[28..32].try_into().unwrap()),
+            u32::try_from(pre62_flags).unwrap()
+        );
+        assert_eq!(
+            u16::from_ne_bytes(pre62_rep[32..34].try_into().unwrap()),
+            64
+        );
+        assert_eq!(
+            u16::from_ne_bytes(pre62_rep[34..36].try_into().unwrap()),
+            48
+        );
+        assert_eq!(
+            u32::from_ne_bytes(pre62_rep[36..40].try_into().unwrap()),
+            FUSE_MAX_WRITE_BYTES
+        );
+        assert_eq!(u32::from_ne_bytes(pre62_rep[40..44].try_into().unwrap()), 1);
+        assert_eq!(
+            u16::from_ne_bytes(pre62_rep[44..46].try_into().unwrap()),
+            256
+        );
+        // Pre-6.2 kernel omits FOPEN_DIRECT_IO on `-shm` files while keeping it on regular files.
+        assert_eq!(vm2.open_flags_for_path(Path::new("db.sqlite-shm")), 0);
+        assert_eq!(
+            vm2.open_flags_for_path(Path::new("db.sqlite")),
+            open_flags::FOPEN_DIRECT_IO
+        );
+
+        // INIT with ALL supported flags + unknown unsupported bit verifies exact negotiated mask.
+        let all_supported = init_flags::FUSE_ASYNC_READ
+            | init_flags::FUSE_POSIX_LOCKS
+            | init_flags::FUSE_BIG_WRITES
+            | init_flags::FUSE_FLOCK_LOCKS
+            | init_flags::FUSE_DO_READDIRPLUS
+            | init_flags::FUSE_MAX_PAGES
+            | init_flags::FUSE_INIT_EXT
+            | init_flags::FUSE_DIRECT_IO_ALLOW_MMAP;
+        let unknown_bit: u64 = 1_u64 << 29;
+        let mut modern_init = Vec::new();
+        push_u32(&mut modern_init, FUSE_KERNEL_VERSION);
+        push_u32(&mut modern_init, FUSE_KERNEL_MINOR_VERSION);
+        push_u32(&mut modern_init, FUSE_MAX_READAHEAD_BYTES);
+        push_u32(
+            &mut modern_init,
+            u32::try_from((all_supported | unknown_bit) & 0xFFFF_FFFF).unwrap(),
+        );
+        push_u32(
+            &mut modern_init,
+            u32::try_from(all_supported >> 32).unwrap(),
+        );
+        let mod_rep = vm1
+            .handle_request(&build_fuse_req(opcode::FUSE_INIT, 8, 0, &modern_init))
+            .expect("modern init");
+        assert_eq!(reply_errno(&mod_rep), 0);
+        assert_eq!(
+            u32::from_ne_bytes(mod_rep[28..32].try_into().unwrap()),
+            u32::try_from(all_supported & 0xFFFF_FFFF).unwrap()
+        );
+        assert_eq!(
+            u32::from_ne_bytes(mod_rep[48..52].try_into().unwrap()),
+            u32::try_from(all_supported >> 32).unwrap()
+        );
+        assert_eq!(
+            vm1.open_flags_for_path(Path::new("db.sqlite-shm")),
+            open_flags::FOPEN_DIRECT_IO
+        );
+
+        // GETATTR on root & unknown ino.
+        let ga_root = vm1
+            .handle_request(&build_fuse_req(opcode::FUSE_GETATTR, 9, ROOT_INO, &[]))
+            .expect("getattr root");
+        assert_eq!(reply_errno(&ga_root), 0);
+        assert_eq!(u64::from_ne_bytes(ga_root[16..24].try_into().unwrap()), 0); // attr_valid=0
+        assert_eq!(
+            u32::from_ne_bytes(ga_root[16 + 16 + 80..16 + 16 + 84].try_into().unwrap()),
+            4096
+        );
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_GETATTR, 10, 999_999, &[]))
+                    .expect("getattr missing")
+            ),
+            -posix_errno::ENOENT
+        );
+
+        // CREATE with high mode bits (0o100_640) masks cleanly to 0o640, O_EXCL fails with EEXIST,
+        // non-EXCL non-TRUNC preserves data, O_TRUNC clears data.
+        let mut cbody = Vec::new();
+        push_u32(&mut cbody, 2 | 0o200); // O_RDWR | O_EXCL
+        push_u32(&mut cbody, 0o100_640);
+        push_u32(&mut cbody, 0);
+        push_u32(&mut cbody, 0);
+        cbody.extend_from_slice(b"data.bin\0");
+        let crep = vm1
+            .handle_request(&build_fuse_req(opcode::FUSE_CREATE, 11, ROOT_INO, &cbody))
+            .expect("create");
+        assert_eq!(reply_errno(&crep), 0);
+        assert_eq!(crep.len(), 16 + 128 + 16);
+        #[cfg(unix)]
+        {
+            let created_mode = backend.stat_path("data.bin").expect("stat created").mode & 0o777;
+            assert_eq!(created_mode, 0o640);
+        }
+        let data_ino = u64::from_ne_bytes(crep[16..24].try_into().unwrap());
+        let fh1 = u64::from_ne_bytes(crep[144..152].try_into().unwrap());
+        // Second O_EXCL create fails with EEXIST.
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_CREATE, 12, ROOT_INO, &cbody))
+                    .expect("create excl")
+            ),
+            -posix_errno::EEXIST
+        );
+        // Write 10 bytes.
+        let mut wbody = Vec::new();
+        push_u64(&mut wbody, fh1);
+        push_u64(&mut wbody, 0);
+        push_u32(&mut wbody, 10);
+        for _ in 0..5 {
+            push_u32(&mut wbody, 0);
+        }
+        wbody.extend_from_slice(b"0123456789");
+        let wrep = vm1
+            .handle_request(&build_fuse_req(opcode::FUSE_WRITE, 13, data_ino, &wbody))
+            .expect("write");
+        assert_eq!(reply_errno(&wrep), 0);
+        assert_eq!(u32::from_ne_bytes(wrep[16..20].try_into().unwrap()), 10);
+
+        // CREATE without O_EXCL and without O_TRUNC preserves existing bytes.
+        let mut cbody_keep = Vec::new();
+        push_u32(&mut cbody_keep, 2); // O_RDWR
+        push_u32(&mut cbody_keep, 0o644);
+        push_u32(&mut cbody_keep, 0);
+        push_u32(&mut cbody_keep, 0);
+        cbody_keep.extend_from_slice(b"data.bin\0");
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(
+                    opcode::FUSE_CREATE,
+                    130,
+                    ROOT_INO,
+                    &cbody_keep
+                ))
+                .expect("create keep")
+            ),
+            0
+        );
+        assert_eq!(backend.read_file("data.bin").expect("keep"), b"0123456789");
+
+        // CREATE with O_TRUNC clears existing bytes.
+        backend
+            .write_file("trunc_me.bin", b"abcdef")
+            .expect("seed trunc");
+        let mut cbody_trunc = Vec::new();
+        push_u32(&mut cbody_trunc, 2 | 0o1000); // O_RDWR | O_TRUNC
+        push_u32(&mut cbody_trunc, 0o644);
+        push_u32(&mut cbody_trunc, 0);
+        push_u32(&mut cbody_trunc, 0);
+        cbody_trunc.extend_from_slice(b"trunc_me.bin\0");
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(
+                    opcode::FUSE_CREATE,
+                    131,
+                    ROOT_INO,
+                    &cbody_trunc
+                ))
+                .expect("create trunc")
+            ),
+            0
+        );
+        assert_eq!(backend.read_file("trunc_me.bin").expect("truncated"), b"");
+        backend.remove_file("trunc_me.bin").expect("rm trunc");
+
+        // SETATTR: SIZE only -> truncates to 5 without changing mode; MODE only -> masks 0o104_600 -> 0o600;
+        // valid=0 -> leaves both unchanged.
+        let mut sa_size = vec![0_u8; 88];
+        sa_size[0..4].copy_from_slice(&FUSE_SETATTR_SIZE.to_ne_bytes());
+        sa_size[16..24].copy_from_slice(&5_u64.to_ne_bytes());
+        let sa_size_rep = vm1
+            .handle_request(&build_fuse_req(
+                opcode::FUSE_SETATTR,
+                14,
+                data_ino,
+                &sa_size,
+            ))
+            .expect("setattr size");
+        assert_eq!(reply_errno(&sa_size_rep), 0);
+        assert_eq!(sa_size_rep.len(), 16 + 104);
+        assert_eq!(
+            backend.read_file("data.bin").expect("read truncated"),
+            b"01234"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            backend.stat_path("data.bin").expect("mode intact").mode & 0o777,
+            0o640
+        );
+
+        let mut sa_mode = vec![0_u8; 88];
+        sa_mode[0..4].copy_from_slice(&FUSE_SETATTR_MODE.to_ne_bytes());
+        sa_mode[64..68].copy_from_slice(&0o104_600_u32.to_ne_bytes());
+        let sa_mode_rep = vm1
+            .handle_request(&build_fuse_req(
+                opcode::FUSE_SETATTR,
+                141,
+                data_ino,
+                &sa_mode,
+            ))
+            .expect("setattr mode");
+        assert_eq!(reply_errno(&sa_mode_rep), 0);
+        #[cfg(unix)]
+        assert_eq!(
+            backend.stat_path("data.bin").expect("mode updated").mode & 0o7777,
+            0o600
+        );
+        assert_eq!(
+            backend.read_file("data.bin").expect("size intact"),
+            b"01234"
+        );
+
+        let sabody = vec![0_u8; 88];
+        let sa_noop_rep = vm1
+            .handle_request(&build_fuse_req(
+                opcode::FUSE_SETATTR,
+                142,
+                data_ino,
+                &sabody,
+            ))
+            .expect("setattr noop");
+        assert_eq!(reply_errno(&sa_noop_rep), 0);
+        assert_eq!(
+            backend.read_file("data.bin").expect("noop intact"),
+            b"01234"
+        );
+
+        // OPEN flag tests: O_RDONLY | O_TRUNC does NOT truncate; O_WRONLY writes cleanly; O_RDWR | O_TRUNC truncates.
+        let mut open_rdonly_trunc = Vec::new();
+        push_u32(&mut open_rdonly_trunc, 0o1000); // O_RDONLY | O_TRUNC
+        push_u32(&mut open_rdonly_trunc, 0);
+        let open_rot_rep = vm1
+            .handle_request(&build_fuse_req(
+                opcode::FUSE_OPEN,
+                143,
+                data_ino,
+                &open_rdonly_trunc,
+            ))
+            .expect("open rdonly trunc");
+        assert_eq!(reply_errno(&open_rot_rep), 0);
+        assert_eq!(open_rot_rep.len(), 32); // header(16) + fuse_open_out(16)
+        assert_eq!(
+            backend
+                .read_file("data.bin")
+                .expect("rdonly must not trunc"),
+            b"01234"
+        );
+        let mut open_wronly = Vec::new();
+        push_u32(&mut open_wronly, 1); // O_WRONLY
+        push_u32(&mut open_wronly, 0);
+        let open_wo_rep = vm1
+            .handle_request(&build_fuse_req(
+                opcode::FUSE_OPEN,
+                144,
+                data_ino,
+                &open_wronly,
+            ))
+            .expect("open wronly");
+        assert_eq!(reply_errno(&open_wo_rep), 0);
+        let fh_wo = u64::from_ne_bytes(open_wo_rep[16..24].try_into().unwrap());
+        let mut r_wo = Vec::new();
+        push_u64(&mut r_wo, fh_wo);
+        push_u64(&mut r_wo, 0);
+        push_u32(&mut r_wo, 4);
+        assert_ne!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_READ, 145, data_ino, &r_wo))
+                    .expect("read on wronly")
+            ),
+            0
+        );
+        let mut open_rw_trunc = Vec::new();
+        push_u32(&mut open_rw_trunc, 2 | 0o1000); // O_RDWR | O_TRUNC
+        push_u32(&mut open_rw_trunc, 0);
+        backend.write_file("ot.bin", b"xyz").expect("seed ot");
+        let ot_ino = backend.stat_path("ot.bin").expect("stat ot").ino;
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(
+                    opcode::FUSE_OPEN,
+                    146,
+                    ot_ino,
+                    &open_rw_trunc
+                ))
+                .expect("open rw trunc")
+            ),
+            0
+        );
+        assert_eq!(backend.read_file("ot.bin").expect("ot truncated"), b"");
+        backend.remove_file("ot.bin").expect("rm ot");
+
+        // LSEEK: SEEK_DATA (3), SEEK_HOLE (4), ENXIO past EOF (both DATA & HOLE), invalid whence.
+        let mut ls_data = Vec::new();
+        push_u64(&mut ls_data, fh1);
+        push_u64(&mut ls_data, 2);
+        push_u32(&mut ls_data, 3);
+        let seek_data_rep = vm1
+            .handle_request(&build_fuse_req(opcode::FUSE_LSEEK, 15, data_ino, &ls_data))
+            .expect("seek data");
+        assert_eq!(reply_errno(&seek_data_rep), 0);
+        assert_eq!(
+            u64::from_ne_bytes(seek_data_rep[16..24].try_into().unwrap()),
+            2
+        );
+
+        let mut ls_hole = Vec::new();
+        push_u64(&mut ls_hole, fh1);
+        push_u64(&mut ls_hole, 4);
+        push_u32(&mut ls_hole, 4);
+        let seek_hole_rep = vm1
+            .handle_request(&build_fuse_req(opcode::FUSE_LSEEK, 16, data_ino, &ls_hole))
+            .expect("seek hole");
+        assert_eq!(reply_errno(&seek_hole_rep), 0);
+        assert_eq!(
+            u64::from_ne_bytes(seek_hole_rep[16..24].try_into().unwrap()),
+            5
+        );
+
+        let mut ls_hole_eof = Vec::new();
+        push_u64(&mut ls_hole_eof, fh1);
+        push_u64(&mut ls_hole_eof, 5);
+        push_u32(&mut ls_hole_eof, 4);
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(
+                    opcode::FUSE_LSEEK,
+                    161,
+                    data_ino,
+                    &ls_hole_eof
+                ))
+                .expect("seek hole eof")
+            ),
+            -posix_errno::ENXIO
+        );
+
+        let mut ls_eof = Vec::new();
+        push_u64(&mut ls_eof, fh1);
+        push_u64(&mut ls_eof, 5);
+        push_u32(&mut ls_eof, 3);
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_LSEEK, 17, data_ino, &ls_eof))
+                    .expect("seek eof")
+            ),
+            -posix_errno::ENXIO
+        );
+        let mut ls_bad_w = Vec::new();
+        push_u64(&mut ls_bad_w, fh1);
+        push_u64(&mut ls_bad_w, 0);
+        push_u32(&mut ls_bad_w, 99);
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_LSEEK, 18, data_ino, &ls_bad_w))
+                    .expect("seek bad whence")
+            ),
+            -posix_errno::EINVAL
+        );
+
+        // Locking across two independent handles (vm1 + vm2): GETLK / SETLK / SETLKW / FLOCK.
+        let mut open_rw = Vec::new();
+        push_u32(&mut open_rw, 2); // O_RDWR
+        push_u32(&mut open_rw, 0);
+        let open2_rep = vm2
+            .handle_request(&build_fuse_req(opcode::FUSE_OPEN, 19, data_ino, &open_rw))
+            .expect("open vm2");
+        assert_eq!(reply_errno(&open2_rep), 0);
+        let fh2 = u64::from_ne_bytes(open2_rep[16..24].try_into().unwrap());
+
+        let make_lk = |fh: u64, start: u64, end: u64, lk_type: u32, lk_flags: u32| {
+            let mut b = Vec::new();
+            push_u64(&mut b, fh);
+            push_u64(&mut b, 0);
+            push_u64(&mut b, start);
+            push_u64(&mut b, end);
+            push_u32(&mut b, lk_type);
+            push_u32(&mut b, 42);
+            push_u32(&mut b, lk_flags);
+            b
+        };
+        // vm1 takes write lock [0, 64]
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(
+                    opcode::FUSE_SETLK,
+                    20,
+                    data_ino,
+                    &make_lk(fh1, 0, 64, 1, 0)
+                ))
+                .expect("setlk wr")
+            ),
+            0
+        );
+        let getlk_rep = vm2
+            .handle_request(&build_fuse_req(
+                opcode::FUSE_GETLK,
+                21,
+                data_ino,
+                &make_lk(fh2, 0, 64, 1, 0),
+            ))
+            .expect("getlk");
+        assert_eq!(reply_errno(&getlk_rep), 0);
+        #[cfg(target_os = "linux")]
+        {
+            // On Linux, real OFD lock conflict is detected by vm2 with exact [start, end]!
+            assert_eq!(u64::from_ne_bytes(getlk_rep[16..24].try_into().unwrap()), 0);
+            assert_eq!(
+                u64::from_ne_bytes(getlk_rep[24..32].try_into().unwrap()),
+                64
+            );
+            assert_eq!(
+                u32::from_ne_bytes(getlk_rep[32..36].try_into().unwrap()),
+                1,
+                "F_OFD_GETLK must report conflicting F_WRLCK"
+            );
+            assert_eq!(
+                reply_errno(
+                    &vm2.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLK,
+                        22,
+                        data_ino,
+                        &make_lk(fh2, 0, 64, 1, 0)
+                    ))
+                    .expect("setlk conflict")
+                ),
+                -posix_errno::EAGAIN
+            );
+            // Full-file lock using i64::MAX.cast_unsigned() reports out_end == u64::MAX via GETLK!
+            assert_eq!(
+                reply_errno(
+                    &vm1.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLK,
+                        221,
+                        data_ino,
+                        &make_lk(fh1, 0, i64::MAX.cast_unsigned(), 1, 0)
+                    ))
+                    .expect("setlk full")
+                ),
+                0
+            );
+            let getlk_full = vm2
+                .handle_request(&build_fuse_req(
+                    opcode::FUSE_GETLK,
+                    222,
+                    data_ino,
+                    &make_lk(fh2, 100, 200, 1, 0),
+                ))
+                .expect("getlk full");
+            assert_eq!(reply_errno(&getlk_full), 0);
+            assert_eq!(
+                u64::from_ne_bytes(getlk_full[24..32].try_into().unwrap()),
+                u64::MAX
+            );
+            // Unlock vm1 -> vm2 now succeeds.
+            assert_eq!(
+                reply_errno(
+                    &vm1.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLK,
+                        23,
+                        data_ino,
+                        &make_lk(fh1, 0, u64::MAX, 2, 0)
+                    ))
+                    .expect("unlock")
+                ),
+                0
+            );
+            assert_eq!(
+                reply_errno(
+                    &vm2.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLK,
+                        24,
+                        data_ino,
+                        &make_lk(fh2, 0, 64, 1, 0)
+                    ))
+                    .expect("setlk after unlock")
+                ),
+                0
+            );
+            // Flock path: LOCK_SH (0) shared succeeds on both, LOCK_EX (1) conflicts under SETLK (LOCK_NB),
+            // LOCK_UN (2) releases, invalid type returns EINVAL.
+            assert_eq!(
+                reply_errno(
+                    &vm1.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLK,
+                        241,
+                        data_ino,
+                        &make_lk(fh1, 0, 0, 0, FUSE_LK_FLOCK)
+                    ))
+                    .expect("flock sh 1")
+                ),
+                0
+            );
+            assert_eq!(
+                reply_errno(
+                    &vm2.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLK,
+                        242,
+                        data_ino,
+                        &make_lk(fh2, 0, 0, 0, FUSE_LK_FLOCK)
+                    ))
+                    .expect("flock sh 2")
+                ),
+                0
+            );
+            assert_eq!(
+                reply_errno(
+                    &vm2.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLK,
+                        243,
+                        data_ino,
+                        &make_lk(fh2, 0, 0, 2, FUSE_LK_FLOCK)
+                    ))
+                    .expect("flock un 2")
+                ),
+                0
+            );
+            assert_eq!(
+                reply_errno(
+                    &vm1.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLKW,
+                        25,
+                        data_ino,
+                        &make_lk(fh1, 0, 0, 1, FUSE_LK_FLOCK)
+                    ))
+                    .expect("flock ex")
+                ),
+                0
+            );
+            assert_eq!(
+                reply_errno(
+                    &vm2.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLK,
+                        26,
+                        data_ino,
+                        &make_lk(fh2, 0, 0, 1, FUSE_LK_FLOCK)
+                    ))
+                    .expect("flock conflict")
+                ),
+                -posix_errno::EAGAIN
+            );
+            assert_eq!(
+                reply_errno(
+                    &vm1.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLK,
+                        27,
+                        data_ino,
+                        &make_lk(fh1, 0, 0, 2, FUSE_LK_FLOCK)
+                    ))
+                    .expect("flock un")
+                ),
+                0
+            );
+            assert_eq!(
+                reply_errno(
+                    &vm1.handle_request(&build_fuse_req(
+                        opcode::FUSE_SETLK,
+                        28,
+                        data_ino,
+                        &make_lk(fh1, 0, 0, 99, FUSE_LK_FLOCK)
+                    ))
+                    .expect("flock bad type")
+                ),
+                -posix_errno::EINVAL
+            );
+        }
+
+        // FLUSH + RELEASE removes fh -> subsequent READ fails with EBADF.
+        let mut fh_only = Vec::new();
+        push_u64(&mut fh_only, fh2);
+        assert_eq!(
+            reply_errno(
+                &vm2.handle_request(&build_fuse_req(opcode::FUSE_FLUSH, 29, data_ino, &fh_only))
+                    .expect("flush")
+            ),
+            0
+        );
+        assert_eq!(
+            reply_errno(
+                &vm2.handle_request(&build_fuse_req(
+                    opcode::FUSE_RELEASE,
+                    30,
+                    data_ino,
+                    &fh_only
+                ))
+                .expect("release")
+            ),
+            0
+        );
+        let mut rbad = Vec::new();
+        push_u64(&mut rbad, fh2);
+        push_u64(&mut rbad, 0);
+        push_u32(&mut rbad, 4);
+        assert_eq!(
+            reply_errno(
+                &vm2.handle_request(&build_fuse_req(opcode::FUSE_READ, 31, data_ino, &rbad))
+                    .expect("read released")
+            ),
+            -posix_errno::EBADF
+        );
+
+        // RENAME v1 + RENAME2 EXCHANGE (-EOPNOTSUPP) + NOREPLACE collision (-EEXIST).
+        let mut rn1 = Vec::new();
+        push_u64(&mut rn1, ROOT_INO);
+        rn1.extend_from_slice(b"data.bin\0data_v1.bin\0");
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_RENAME, 32, ROOT_INO, &rn1))
+                    .expect("rename v1")
+            ),
+            0
+        );
+        let mut rn_ex = Vec::new();
+        push_u64(&mut rn_ex, ROOT_INO);
+        push_u32(&mut rn_ex, FUSE_RENAME_EXCHANGE);
+        push_u32(&mut rn_ex, 0);
+        rn_ex.extend_from_slice(b"data_v1.bin\0dir_b\0");
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_RENAME2, 33, ROOT_INO, &rn_ex))
+                    .expect("rename2 exchange")
+            ),
+            -posix_errno::EOPNOTSUPP
+        );
+        let mut rn_nr = Vec::new();
+        push_u64(&mut rn_nr, ROOT_INO);
+        push_u32(&mut rn_nr, FUSE_RENAME_NOREPLACE);
+        push_u32(&mut rn_nr, 0);
+        rn_nr.extend_from_slice(b"data_v1.bin\0dir_b\0");
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_RENAME2, 34, ROOT_INO, &rn_nr))
+                    .expect("rename2 noreplace")
+            ),
+            -posix_errno::EEXIST
+        );
+        // RENAME2 with flags = 0 overwrites an existing target cleanly.
+        backend.write_file("ov_src.txt", b"new").expect("ov src");
+        backend.write_file("ov_dst.txt", b"old").expect("ov dst");
+        let mut rn_ov = Vec::new();
+        push_u64(&mut rn_ov, ROOT_INO);
+        push_u32(&mut rn_ov, 0);
+        push_u32(&mut rn_ov, 0);
+        rn_ov.extend_from_slice(b"ov_src.txt\0ov_dst.txt\0");
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_RENAME2, 341, ROOT_INO, &rn_ov))
+                    .expect("rename2 overwrite")
+            ),
+            0
+        );
+        assert_eq!(backend.read_file("ov_dst.txt").expect("ov read"), b"new");
+        backend.remove_file("ov_dst.txt").expect("rm ov");
+
+        // READDIR (non-plus) + READDIRPLUS: verify exact offsets (1, 2, ...), padded lengths,
+        // exact max_size boundary (== first_len fits; == first_len + second_len - 1 stops after 1),
+        // DT_DIR/DT_REG/DT_LNK, and bad dh.
+        backend.write_file("a", b"1").expect("short name a");
+        #[cfg(unix)]
+        {
+            let mut sym = Vec::new();
+            sym.extend_from_slice(b"zz_link\0data_v1.bin\0");
+            assert_eq!(
+                reply_errno(
+                    &vm1.handle_request(&build_fuse_req(opcode::FUSE_SYMLINK, 35, ROOT_INO, &sym))
+                        .expect("symlink")
+                ),
+                0
+            );
+        }
+        let od = vm1
+            .handle_request(&build_fuse_req(opcode::FUSE_OPENDIR, 36, ROOT_INO, &[]))
+            .expect("opendir");
+        let dh = u64::from_ne_bytes(od[16..24].try_into().unwrap());
+        let mut rd_all = Vec::new();
+        push_u64(&mut rd_all, dh);
+        push_u64(&mut rd_all, 0);
+        push_u32(&mut rd_all, 4096);
+        let rd_rep = vm1
+            .handle_request(&build_fuse_req(opcode::FUSE_READDIR, 37, ROOT_INO, &rd_all))
+            .expect("readdir");
+        assert_eq!(reply_errno(&rd_rep), 0);
+        let mut entry_lens = Vec::new();
+        let mut cursor = 16;
+        let mut expected_off = 1_u64;
+        let mut saw_dir = false;
+        let mut saw_reg = false;
+        let mut saw_lnk = false;
+        while cursor + 24 <= rd_rep.len() {
+            let next_off = u64::from_ne_bytes(rd_rep[cursor + 8..cursor + 16].try_into().unwrap());
+            assert_eq!(next_off, expected_off, "readdir next_off must be idx + 1");
+            let namelen =
+                u32::from_ne_bytes(rd_rep[cursor + 16..cursor + 20].try_into().unwrap()) as usize;
+            let dtype = u32::from_ne_bytes(rd_rep[cursor + 20..cursor + 24].try_into().unwrap());
+            if dtype == 4 {
+                saw_dir = true;
+            } else if dtype == 8 {
+                saw_reg = true;
+            } else if dtype == 10 {
+                saw_lnk = true;
+            }
+            let padded = (24 + namelen + 7) & !7;
+            if expected_off == 1 {
+                // First sorted entry is `"a"` (len 1 -> raw 25 -> padded 32).
+                assert_eq!(namelen, 1);
+                assert_eq!(padded, 32);
+            }
+            entry_lens.push(padded);
+            cursor += padded;
+            expected_off += 1;
+        }
+        assert_eq!(cursor, rd_rep.len());
+        assert!(saw_dir && saw_reg);
+        #[cfg(unix)]
+        assert!(saw_lnk);
+        assert!(entry_lens.len() >= 2);
+        // Exact boundary max_size == first entry len MUST fit entry 1 (kills > vs >= / ==).
+        let first_len = u32::try_from(entry_lens[0]).unwrap();
+        let second_len = u32::try_from(entry_lens[1]).unwrap();
+        let mut rd_exact = Vec::new();
+        push_u64(&mut rd_exact, dh);
+        push_u64(&mut rd_exact, 0);
+        push_u32(&mut rd_exact, first_len);
+        let rd_exact_rep = vm1
+            .handle_request(&build_fuse_req(
+                opcode::FUSE_READDIR,
+                380,
+                ROOT_INO,
+                &rd_exact,
+            ))
+            .expect("readdir exact");
+        assert_eq!(rd_exact_rep.len(), 16 + entry_lens[0]);
+        // max_size == first + second - 1 fits entry 1 only (kills + vs * in out.len() + encoded.len()).
+        let mut rd_cap = Vec::new();
+        push_u64(&mut rd_cap, dh);
+        push_u64(&mut rd_cap, 0);
+        push_u32(&mut rd_cap, first_len + second_len - 1);
+        let rd_cap_rep = vm1
+            .handle_request(&build_fuse_req(opcode::FUSE_READDIR, 38, ROOT_INO, &rd_cap))
+            .expect("readdir cap");
+        assert_eq!(rd_cap_rep.len(), 16 + entry_lens[0]);
+        // READDIRPLUS exact first entry verification (kills encode_zero_ttl_direntplus -> vec![0]/[1]).
+        let mut plus_req = Vec::new();
+        push_u64(&mut plus_req, dh);
+        push_u64(&mut plus_req, 0);
+        push_u32(&mut plus_req, 4096);
+        let plus_out = vm1
+            .handle_request(&build_fuse_req(
+                opcode::FUSE_READDIRPLUS,
+                381,
+                ROOT_INO,
+                &plus_req,
+            ))
+            .expect("readdirplus");
+        assert_eq!(reply_errno(&plus_out), 0);
+        assert!(plus_out.len() >= 16 + 128 + 32);
+        assert_eq!(u64::from_ne_bytes(plus_out[32..40].try_into().unwrap()), 0); // entry_valid=0
+        assert_eq!(u64::from_ne_bytes(plus_out[40..48].try_into().unwrap()), 0); // attr_valid=0
+        assert_eq!(
+            u64::from_ne_bytes(plus_out[16 + 128 + 8..16 + 128 + 16].try_into().unwrap()),
+            1
+        );
+        let mut rd_bad = Vec::new();
+        push_u64(&mut rd_bad, 999_999);
+        push_u64(&mut rd_bad, 0);
+        push_u32(&mut rd_bad, 4096);
+        assert_eq!(
+            reply_errno(
+                &vm1.handle_request(&build_fuse_req(opcode::FUSE_READDIR, 39, ROOT_INO, &rd_bad))
+                    .expect("readdir bad dh")
+            ),
+            -posix_errno::EBADF
+        );
+
+        // STATFS exact field assertions.
+        let sf_rep = vm1
+            .handle_request(&build_fuse_req(opcode::FUSE_STATFS, 40, ROOT_INO, &[]))
+            .expect("statfs");
+        assert_eq!(reply_errno(&sf_rep), 0);
+        assert_eq!(
+            u64::from_ne_bytes(sf_rep[16..24].try_into().unwrap()),
+            1_048_576
+        );
+        assert_eq!(u32::from_ne_bytes(sf_rep[56..60].try_into().unwrap()), 4096);
+        assert_eq!(u32::from_ne_bytes(sf_rep[60..64].try_into().unwrap()), 255);
+
+        // Read-only session rejects EVERY mutating opcode with -EROFS while allowing O_RDONLY open.
+        let mut rdonly_open_body = Vec::new();
+        push_u32(&mut rdonly_open_body, 0); // O_RDONLY
+        push_u32(&mut rdonly_open_body, 0);
+        assert_eq!(
+            reply_errno(
+                &ro.handle_request(&build_fuse_req(
+                    opcode::FUSE_OPEN,
+                    41,
+                    data_ino,
+                    &rdonly_open_body
+                ))
+                .expect("ro open rdonly")
+            ),
+            0
+        );
+        assert_eq!(
+            reply_errno(
+                &ro.handle_request(&build_fuse_req(opcode::FUSE_OPEN, 42, data_ino, &open_rw))
+                    .expect("ro open rdwr")
+            ),
+            -posix_errno::EROFS
+        );
+        assert_eq!(
+            reply_errno(
+                &ro.handle_request(&build_fuse_req(
+                    opcode::FUSE_OPEN,
+                    421,
+                    data_ino,
+                    &open_wronly
+                ))
+                .expect("ro open wronly")
+            ),
+            -posix_errno::EROFS
+        );
+        for (op, body) in [
+            (opcode::FUSE_WRITE, wbody.as_slice()),
+            (opcode::FUSE_SETATTR, sabody.as_slice()),
+            (opcode::FUSE_SYMLINK, b"a\0b\0".as_slice()),
+            (opcode::FUSE_MKDIR, b"\0\0\0\0\0\0\0\0d\0".as_slice()),
+            (opcode::FUSE_UNLINK, b"data_v1.bin\0".as_slice()),
+            (opcode::FUSE_RMDIR, b"dir_b\0".as_slice()),
+            (opcode::FUSE_RENAME, rn1.as_slice()),
+            (opcode::FUSE_LINK, b"\0\0\0\0\0\0\0\0h\0".as_slice()),
+        ] {
+            assert_eq!(
+                reply_errno(
+                    &ro.handle_request(&build_fuse_req(op, 43, ROOT_INO, body))
+                        .expect("ro mutating")
+                ),
+                -posix_errno::EROFS,
+                "ro opcode {op} must return -EROFS"
+            );
+        }
+
+        // Verify HostVsockVfsBridge Debug, active_mount_ids, and unregister_mount across both mount maps.
+        let bridge = crate::HostVsockVfsBridge::new("sb-bridge-inspect");
+        let store = Arc::new(crate::backend::InMemoryObjectStore::new(
+            "https://oss.example.com",
+            "b1",
+        ));
+        let cache = Arc::new(
+            crate::TenantReadCache::new(crate::cache::VfsCacheConfig::new(root.join("cache-e")))
+                .expect("open cache"),
+        );
+        let cfg = mabox_control::ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".into(),
+            bucket: "b1".into(),
+            ..mabox_control::ObjectStoreMountConfig::default()
+        };
+        let opts = crate::engine::VfsEngineOptions::new(
+            "models",
+            "t1",
+            "/mnt/models",
+            root.join("stage-e"),
+            5,
+            cfg,
+        );
+        let engine =
+            Arc::new(crate::MaboxVfsEngine::new(opts, store, cache).expect("open vfs engine"));
+        bridge.register_mount(3, engine).expect("register engine");
+        bridge
+            .register_local_posix_mount(7, Arc::clone(&backend), false)
+            .expect("register local posix");
+        assert_eq!(bridge.active_mount_ids(), vec![3, 7]);
+        let dbg = format!("{bridge:?}");
+        assert!(dbg.contains("mount_count: 2"), "unexpected Debug: {dbg}");
+        assert!(bridge.unregister_mount(3).is_some());
+        assert_eq!(bridge.active_mount_ids(), vec![7]);
 
         let _ = fs::remove_dir_all(&root);
     }

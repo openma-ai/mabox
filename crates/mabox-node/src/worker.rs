@@ -806,6 +806,31 @@ fn publish_direct_exec_lifecycle_event(
     }
 }
 
+#[must_use]
+fn evacuation_reason_for_command(
+    command_kind: &NodeCommandKind,
+    observed: SandboxStateWire,
+) -> Option<&'static str> {
+    if observed != SandboxStateWire::Paused {
+        return None;
+    }
+    match command_kind {
+        NodeCommandKind::Pause => Some("sandbox_pause_evacuate"),
+        NodeCommandKind::Snapshot { checkpoint_id } => {
+            if checkpoint_id.starts_with("rebalance-gpu_host_surplus_pressure-") {
+                Some("gpu_host_surplus_pressure")
+            } else if checkpoint_id.starts_with("preempt-park-") {
+                Some("node_preemption_park")
+            } else if checkpoint_id.starts_with("rebalance-") {
+                Some("rebalance_evacuate")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn publish_command_lifecycle_event(
     bus: Option<&crate::lifecycle_events::NodeLifecycleEventBus>,
     command_kind: &NodeCommandKind,
@@ -833,7 +858,7 @@ fn publish_command_lifecycle_event(
             isolation_class: isolation_class.to_owned(),
             generation: event.generation,
         });
-    } else if matches!(command_kind, NodeCommandKind::Pause) {
+    } else if let Some(reason) = evacuation_reason_for_command(command_kind, event.observed) {
         let target_tier = if policy_local_only {
             Some(mabox_protocol::EvacuationTier::Tier2Nvme)
         } else {
@@ -842,7 +867,7 @@ fn publish_command_lifecycle_event(
         bus.publish(mabox_protocol::NodeLifecycleEvent::EvacuationTriggered {
             sandbox_id: sandbox_name.to_owned(),
             tenant: tenant.to_owned(),
-            reason: "sandbox_pause_evacuate".to_owned(),
+            reason: reason.to_owned(),
             target_tier,
         });
     }
@@ -12897,7 +12922,7 @@ mod tests {
             &NodeCommandKind::Start,
             &NodeEvent {
                 error: Some("boom".to_owned()),
-                ..ok_running
+                ..ok_running.clone()
             },
             "sb-1",
             "acme",
@@ -12905,5 +12930,64 @@ mod tests {
             false,
         );
         assert!(sub.try_recv().unwrap().is_none());
+
+        // Rebalance / surplus-shedding / preemption-park Snapshot pauses emit EvacuationTriggered,
+        // while ordinary user snapshots and non-Paused observations do not.
+        assert_eq!(
+            super::evacuation_reason_for_command(
+                &NodeCommandKind::Pause,
+                SandboxStateWire::Running
+            ),
+            None
+        );
+        assert_eq!(
+            super::evacuation_reason_for_command(
+                &NodeCommandKind::Destroy,
+                SandboxStateWire::Paused
+            ),
+            None
+        );
+        for (cp_id, expected_reason) in [
+            (
+                "rebalance-gpu_host_surplus_pressure-g1-cpu-1",
+                Some("gpu_host_surplus_pressure"),
+            ),
+            ("preempt-park-g1-r3", Some("node_preemption_park")),
+            ("rebalance-draining-g1-cpu-1", Some("rebalance_evacuate")),
+            ("user-checkpoint-1", None),
+        ] {
+            let cmd = NodeCommandKind::Snapshot {
+                checkpoint_id: cp_id.to_owned(),
+            };
+            assert_eq!(
+                super::evacuation_reason_for_command(&cmd, SandboxStateWire::Paused),
+                expected_reason
+            );
+            super::publish_command_lifecycle_event(
+                Some(&bus),
+                &cmd,
+                &NodeEvent {
+                    observed: SandboxStateWire::Paused,
+                    ..ok_running.clone()
+                },
+                "sb-1",
+                "acme",
+                "micro_vm",
+                false,
+            );
+            if let Some(reason) = expected_reason {
+                assert_eq!(
+                    sub.try_recv().unwrap().unwrap().event,
+                    NodeLifecycleEvent::EvacuationTriggered {
+                        sandbox_id: "sb-1".to_owned(),
+                        tenant: "acme".to_owned(),
+                        reason: reason.to_owned(),
+                        target_tier: Some(EvacuationTier::Tier3Oss),
+                    }
+                );
+            } else {
+                assert!(sub.try_recv().unwrap().is_none());
+            }
+        }
     }
 }

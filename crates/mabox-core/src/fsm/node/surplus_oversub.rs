@@ -271,17 +271,21 @@ pub fn default_reserved_dispatch_cpus(total_cpus: usize) -> usize {
     (total_cpus / 8).clamp(2, MAX_AUTO_RESERVED_DISPATCH_CPUS)
 }
 
-/// Derives a validated, fail-closed [`HostResourcePartition`] from host hardware
-/// topology and optional deployment overrides (`AGENTS.md` §2 zero-config default).
+/// Derives a validated, fail-closed [`HostResourcePartition`] from physical-core
+/// SMT sibling groups (e.g., `[[0, 4], [1, 5], [2, 6], [3, 7]]` on an 8-vCPU
+/// 4-core host) so primary workloads (`R`) and co-located surplus sandboxes (`S`)
+/// never share SMT hyper-thread siblings on the same physical CPU core
+/// (`Issue #235`, `INV-S43`, `AGENTS.md` §2 zero-config default).
 ///
 /// # Errors
 ///
-/// Returns an error when `total_cpus == 0`, `total_memory_mib == 0`,
-/// `reserved_dispatch_cpus_override == Some(0)` or `>= total_cpus`,
-/// `pinned_dma_ram_mib >= total_memory_mib`, or watermark/hysteresis bounds are invalid.
+/// Returns an error when `physical_core_groups` contains zero logical CPUs,
+/// `total_memory_mib == 0`, `reserved_dispatch_cpus_override == Some(0)` or
+/// `>= total_cpus`, `pinned_dma_ram_mib >= total_memory_mib`, or
+/// watermark/hysteresis bounds are invalid.
 #[allow(clippy::too_many_arguments)]
-pub fn derive_host_resource_partition(
-    total_cpus: usize,
+pub fn derive_host_resource_partition_for_topology(
+    physical_core_groups: &[Vec<usize>],
     total_memory_mib: u64,
     pinned_dma_ram_mib: u64,
     host_kernel_reserve_mib: u64,
@@ -289,6 +293,21 @@ pub fn derive_host_resource_partition(
     high_watermark_pct_override: Option<u8>,
     hysteresis_pct_override: Option<u8>,
 ) -> Result<HostResourcePartition, &'static str> {
+    let mut seen = BTreeSet::new();
+    let mut cores: Vec<Vec<usize>> = Vec::with_capacity(physical_core_groups.len());
+    let mut total_cpus = 0_usize;
+    for group in physical_core_groups {
+        let mut cpus: Vec<usize> = group
+            .iter()
+            .copied()
+            .filter(|cpu| seen.insert(*cpu))
+            .collect();
+        cpus.sort_unstable();
+        if !cpus.is_empty() {
+            total_cpus += cpus.len();
+            cores.push(cpus);
+        }
+    }
     if total_cpus == 0 {
         return Err("host total_cpus must be > 0");
     }
@@ -308,7 +327,7 @@ pub fn derive_host_resource_partition(
         return Err("pinned_dma_ram_mib must be strictly less than total_memory_mib");
     }
 
-    let reserved_count = match reserved_dispatch_cpus_override {
+    let target_reserved = match reserved_dispatch_cpus_override {
         Some(0) => return Err("reserved_dispatch_cpus must be > 0"),
         Some(n) if n >= total_cpus => {
             return Err("reserved_dispatch_cpus must leave at least 1 surplus CPU");
@@ -317,8 +336,30 @@ pub fn derive_host_resource_partition(
         None => default_reserved_dispatch_cpus(total_cpus),
     };
 
-    let reserved_cpus: Vec<usize> = (0..reserved_count).collect();
-    let surplus_cpus: Vec<usize> = (reserved_count..total_cpus).collect();
+    let (mut reserved_cpus, mut surplus_cpus) = if cores.len() == 1 {
+        let only_core = &cores[0];
+        (
+            only_core[..target_reserved].to_vec(),
+            only_core[target_reserved..].to_vec(),
+        )
+    } else {
+        // Reserve whole physical cores (all SMT siblings together) so noisy-neighbor
+        // surplus sandboxes never share L1/L2/execution units with reserved cores,
+        // while keeping at least one complete physical core for surplus workloads.
+        let mut reserved = Vec::new();
+        let mut split_idx = 0_usize;
+        while split_idx + 1 < cores.len() && reserved.len() < target_reserved {
+            reserved.extend_from_slice(&cores[split_idx]);
+            split_idx += 1;
+        }
+        let mut surplus = Vec::new();
+        for core in &cores[split_idx..] {
+            surplus.extend_from_slice(core);
+        }
+        (reserved, surplus)
+    };
+    reserved_cpus.sort_unstable();
+    surplus_cpus.sort_unstable();
     let reserved_cpuset = format_cpu_range_list(&reserved_cpus);
     let surplus_cpuset = format_cpu_range_list(&surplus_cpus);
 
@@ -343,6 +384,36 @@ pub fn derive_host_resource_partition(
         high_watermark_pct,
         hysteresis_pct,
     })
+}
+
+/// Derives a validated, fail-closed [`HostResourcePartition`] from flat host CPU
+/// count and optional deployment overrides (`AGENTS.md` §2 zero-config default).
+///
+/// # Errors
+///
+/// Returns an error when `total_cpus == 0`, `total_memory_mib == 0`,
+/// `reserved_dispatch_cpus_override == Some(0)` or `>= total_cpus`,
+/// `pinned_dma_ram_mib >= total_memory_mib`, or watermark/hysteresis bounds are invalid.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_host_resource_partition(
+    total_cpus: usize,
+    total_memory_mib: u64,
+    pinned_dma_ram_mib: u64,
+    host_kernel_reserve_mib: u64,
+    reserved_dispatch_cpus_override: Option<usize>,
+    high_watermark_pct_override: Option<u8>,
+    hysteresis_pct_override: Option<u8>,
+) -> Result<HostResourcePartition, &'static str> {
+    let flat_cores: Vec<Vec<usize>> = (0..total_cpus).map(|cpu| vec![cpu]).collect();
+    derive_host_resource_partition_for_topology(
+        &flat_cores,
+        total_memory_mib,
+        pinned_dma_ram_mib,
+        host_kernel_reserve_mib,
+        reserved_dispatch_cpus_override,
+        high_watermark_pct_override,
+        hysteresis_pct_override,
+    )
 }
 
 /// Fail-closed check asserting all non-oversubscribable hardware isolation fences
@@ -1658,5 +1729,68 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn topology_partition_keeps_smt_siblings_strictly_disjoint_across_physical_cores() {
+        // GCP c4-standard-8-lssd (Granite Rapids 4 physical cores x 2 SMT threads):
+        // Core 0 = [0,4], Core 1 = [1,5], Core 2 = [2,6], Core 3 = [3,7].
+        let smt_8 = vec![vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]];
+        let p = derive_host_resource_partition_for_topology(
+            &smt_8, 30_000, 6_000, 512, None, None, None,
+        )
+        .expect("smt 8-vcpu partition");
+        assert_eq!(p.total_cpus, 8);
+        assert_eq!(p.reserved_cpus, vec![0, 4]);
+        assert_eq!(p.surplus_cpus, vec![1, 2, 3, 5, 6, 7]);
+        assert_eq!(p.reserved_cpuset, "0,4");
+        assert_eq!(p.surplus_cpuset, "1-3,5-7");
+        assert!(validate_hard_isolation_fences(&p, 0, 1_024).is_ok());
+
+        // Single physical core with leading empty group and unsorted SMT threads splits cleanly on override.
+        let single_core = vec![vec![], vec![4, 0]];
+        let p1 = derive_host_resource_partition_for_topology(
+            &single_core,
+            8_192,
+            1_024,
+            512,
+            Some(1),
+            None,
+            None,
+        )
+        .expect("single core 2-thread split");
+        assert_eq!(p1.reserved_cpus, vec![0]);
+        assert_eq!(p1.surplus_cpus, vec![4]);
+
+        // Empty groups and duplicate logical CPUs are deduplicated; cap always preserves >=1 full surplus core.
+        let messy = vec![vec![], vec![2, 6, 2], vec![0, 4], vec![1, 5], vec![3, 7]];
+        let p_cap = derive_host_resource_partition_for_topology(
+            &messy,
+            16_384,
+            2_048,
+            512,
+            Some(3),
+            None,
+            None,
+        )
+        .expect("dedup + multi-core reserve");
+        assert_eq!(p_cap.total_cpus, 8);
+        assert_eq!(p_cap.reserved_cpus, vec![0, 2, 4, 6]);
+        assert_eq!(p_cap.surplus_cpus, vec![1, 3, 5, 7]);
+
+        // Two-core SMT host with override=3 must still preserve 1 complete surplus physical core.
+        let smt_4 = vec![vec![0, 4], vec![1, 5]];
+        let p2 = derive_host_resource_partition_for_topology(
+            &smt_4,
+            16_384,
+            2_048,
+            512,
+            Some(3),
+            None,
+            None,
+        )
+        .expect("2-core smt cap");
+        assert_eq!(p2.reserved_cpus, vec![0, 4]);
+        assert_eq!(p2.surplus_cpus, vec![1, 5]);
     }
 }

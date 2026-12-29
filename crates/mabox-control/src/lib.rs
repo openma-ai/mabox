@@ -25057,6 +25057,75 @@ mod tests {
         assert_eq!(parked[0].action, RebalanceAction::ParkInObjectStore);
         assert_eq!(parked[0].reason, RebalanceReason::GpuHostSurplusPressure);
 
+        // Preempting node with `park_idle_on_preempting = false` and no migration target must NOT park
+        // (kills `reason == Preempting && config.park_idle_on_preempting` -> `||` mutant).
+        let mut cp_preempt_no_park = ControlPlane::new(MemoryStore::default());
+        let p_node = NodeId::new("spot-no-park").expect("id");
+        cp_preempt_no_park
+            .heartbeat_with_metrics(
+                p_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    pool: "default".to_owned(),
+                    preempting: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                3_000,
+            )
+            .expect("spot node");
+        let p_key = SandboxKey::new("acme", SandboxId::new("s-spot").expect("id")).expect("k");
+        let p_created = cp_preempt_no_park
+            .create_with_policy(
+                CreateRequest {
+                    key: p_key.clone(),
+                    spec: mk_core_spec(1, 512),
+                    idempotency_key: IdempotencyKey::new("cr-spot").expect("idem"),
+                    now_unix_ms: 3_010,
+                },
+                SandboxPolicy::default(),
+            )
+            .expect("create spot sb");
+        let p_as = cp_preempt_no_park
+            .assign_node(
+                &p_key,
+                &p_node,
+                p_created.sandbox.revision,
+                IdempotencyKey::new("as-spot").expect("idem"),
+            )
+            .expect("assign spot sb");
+        cp_preempt_no_park
+            .apply_node_event_at(
+                &p_key,
+                NodeEvent {
+                    operation_id: p_as.operation_id,
+                    sandbox: p_key.sandbox.as_str().to_owned(),
+                    generation: p_as.generation,
+                    fence_token: p_as.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+                3_020,
+            )
+            .expect("spot sb running");
+        assert!(
+            cp_preempt_no_park
+                .state()
+                .expect("st")
+                .plan_rebalance(&RebalanceConfig {
+                    now_unix_ms: 3_030,
+                    park_idle_on_preempting: false,
+                    migration_transport: MigrationTransport::Auto,
+                    ..RebalanceConfig::default()
+                })
+                .is_empty(),
+            "Preempting node must not park into object store when park_idle_on_preempting=false"
+        );
+
         // Direct accounting check for NodeResourceUsage::record_active_sandbox.
         let mut usage = NodeResourceUsage::default();
         usage.record_active_sandbox(2, 1_024, &mk_surplus_policy(), 81_920);

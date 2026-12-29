@@ -876,7 +876,7 @@ fn build_control_backend_runtime(
             if config.overcommit.max_allocated_memory_mib == 0 && initial_memory_mib > 0 {
                 config.overcommit.max_allocated_memory_mib = initial_memory_mib;
             }
-            if let Some(ctrl) = resolve_host_surplus_controller_from_env(
+            if let Some(ctrl) = mabox_node::engine_kit::resolve_host_surplus_controller_from_env(
                 usize::try_from(physical_cpu).unwrap_or(1),
                 initial_memory_mib.max(1),
                 0,
@@ -1158,7 +1158,7 @@ fn build_control_backend_runtime(
             cfg.default_rootfs_dir = env::var_os("MABOX_ROOTFS_DIR")
                 .map(PathBuf::from)
                 .or_else(|| host_report.linux_ns.rootfs_dir.clone());
-            if let Some(ctrl) = resolve_host_surplus_controller_from_env(
+            if let Some(ctrl) = mabox_node::engine_kit::resolve_host_surplus_controller_from_env(
                 usize::try_from(physical_cpu).unwrap_or(1),
                 detected_mem.max(1),
                 capacity_gpus,
@@ -2259,10 +2259,10 @@ fn serve_control(
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
     let lifecycle_events =
         mabox_node::lifecycle_events::NodeLifecycleEventBus::with_default_capacity(node_id.clone());
-    let lifecycle_events_sock = env::var_os("MABOX_LIFECYCLE_EVENTS_SOCK")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let surplus_controller = resolve_host_surplus_controller_from_env(
+    let lifecycle_events_sock = mabox_node::engine_kit::parse_non_empty_env_path(env::var_os(
+        "MABOX_LIFECYCLE_EVENTS_SOCK",
+    ));
+    let surplus_controller = mabox_node::engine_kit::resolve_host_surplus_controller_from_env(
         physical_cpu_usize,
         explicit_capacity_memory_mib
             .or_else(detect_local_host_memory_mib)
@@ -2446,69 +2446,6 @@ fn serve_control(
         "mabox-node-agent shutdown drain completed"
     );
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_host_surplus_controller_from_values(
-    total_cpus: usize,
-    total_memory_mib: u64,
-    capacity_gpus: u32,
-    host_kernel_reserve_mib: u64,
-    reserved_override: Option<usize>,
-    pinned_dma_ram_override: Option<u64>,
-    high_watermark_override: Option<u8>,
-    offload_signal_file: Option<PathBuf>,
-) -> Option<Arc<mabox_node::engine_kit::HostSurplusController>> {
-    if capacity_gpus == 0 && reserved_override.is_none() {
-        return None;
-    }
-    let pinned_dma_ram_mib = pinned_dma_ram_override.unwrap_or(total_memory_mib / 5);
-    let partition = mabox_core::fsm::node::derive_host_resource_partition(
-        total_cpus,
-        total_memory_mib,
-        pinned_dma_ram_mib,
-        host_kernel_reserve_mib,
-        reserved_override,
-        high_watermark_override,
-        None,
-    )
-    .ok()?;
-    Some(match offload_signal_file {
-        Some(path) => {
-            mabox_node::engine_kit::HostSurplusController::with_offload_signal_file(partition, path)
-        }
-        None => mabox_node::engine_kit::HostSurplusController::new(partition),
-    })
-}
-
-fn resolve_host_surplus_controller_from_env(
-    total_cpus: usize,
-    total_memory_mib: u64,
-    capacity_gpus: u32,
-    host_kernel_reserve_mib: u64,
-) -> Option<Arc<mabox_node::engine_kit::HostSurplusController>> {
-    let reserved_override = env::var("MABOX_RESERVED_DISPATCH_CPUS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok());
-    let pinned_dma_ram_override = env::var("MABOX_PINNED_DMA_RAM_MIB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    let high_watermark_override = env::var("MABOX_SURPLUS_HIGH_WATERMARK_PCT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u8>().ok());
-    let offload_signal = env::var_os("MABOX_CPU_OFFLOAD_ACTIVE_FILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    resolve_host_surplus_controller_from_values(
-        total_cpus,
-        total_memory_mib,
-        capacity_gpus,
-        host_kernel_reserve_mib,
-        reserved_override,
-        pinned_dma_ram_override,
-        high_watermark_override,
-        offload_signal,
-    )
 }
 
 fn start_native_otlp_telemetry_from_env(
@@ -6915,48 +6852,5 @@ MemAvailable:   12000000 kB
         );
 
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn resolve_host_surplus_controller_derives_gpu_host_fences_and_skips_plain_cpu_nodes() {
-        // Plain CPU-only node without override stays Unpartitioned (None).
-        assert!(
-            super::resolve_host_surplus_controller_from_values(
-                8, 16_384, 0, 512, None, None, None, None
-            )
-            .is_none()
-        );
-        // GPU host auto-derives disjoint 20% pinned DMA RAM + reserved dispatch cores.
-        let gpu_ctrl = super::resolve_host_surplus_controller_from_values(
-            192, 1_048_576, 8, 512, None, None, None, None,
-        )
-        .expect("gpu controller");
-        assert_eq!(gpu_ctrl.partition().reserved_cpuset, "0-23");
-        assert_eq!(gpu_ctrl.partition().surplus_cpuset, "24-191");
-        assert_eq!(gpu_ctrl.partition().reserved_pinned_ram_mib, 1_048_576 / 5);
-
-        // Explicit reserved dispatch CPU override + signal file works on hybrid/test hosts.
-        let sig_path = std::env::temp_dir().join(format!(
-            "mabox-agent-offload-sig-{}.txt",
-            std::process::id()
-        ));
-        std::fs::write(&sig_path, "1\n").unwrap();
-        let override_ctrl = super::resolve_host_surplus_controller_from_values(
-            8,
-            16_384,
-            0,
-            512,
-            Some(2),
-            Some(2_048),
-            Some(75),
-            Some(sig_path.clone()),
-        )
-        .expect("override controller");
-        assert_eq!(override_ctrl.partition().reserved_cpuset, "0-1");
-        assert_eq!(override_ctrl.partition().surplus_cpuset, "2-7");
-        assert_eq!(override_ctrl.partition().reserved_pinned_ram_mib, 2_048);
-        assert_eq!(override_ctrl.partition().high_watermark_pct, 75);
-        assert!(override_ctrl.is_cpu_offload_active());
-        let _ = std::fs::remove_file(&sig_path);
     }
 }

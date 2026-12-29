@@ -1173,6 +1173,80 @@ impl HostSurplusController {
     }
 }
 
+/// Converts an optional environment variable value into a non-empty [`PathBuf`].
+#[must_use]
+pub fn parse_non_empty_env_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Resolves an optional [`HostSurplusController`] from explicit topology &
+/// deployment override values (`Issue #235`, `AGENTS.md` §2 zero-config default).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_host_surplus_controller_from_values(
+    total_cpus: usize,
+    total_memory_mib: u64,
+    capacity_gpus: u32,
+    host_kernel_reserve_mib: u64,
+    reserved_override: Option<usize>,
+    pinned_dma_ram_override: Option<u64>,
+    high_watermark_override: Option<u8>,
+    offload_signal_file: Option<PathBuf>,
+) -> Option<Arc<HostSurplusController>> {
+    if capacity_gpus == 0 && reserved_override.is_none() {
+        return None;
+    }
+    let pinned_dma_ram_mib = pinned_dma_ram_override.unwrap_or(total_memory_mib / 5);
+    let partition = mabox_core::fsm::node::derive_host_resource_partition(
+        total_cpus,
+        total_memory_mib,
+        pinned_dma_ram_mib,
+        host_kernel_reserve_mib,
+        reserved_override,
+        high_watermark_override,
+        None,
+    )
+    .ok()?;
+    Some(match offload_signal_file {
+        Some(path) => HostSurplusController::with_offload_signal_file(partition, path),
+        None => HostSurplusController::new(partition),
+    })
+}
+
+/// Resolves an optional [`HostSurplusController`] from host hardware topology
+/// and optional `MABOX_*` deployment overrides (`MABOX_RESERVED_DISPATCH_CPUS`,
+/// `MABOX_PINNED_DMA_RAM_MIB`, `MABOX_SURPLUS_HIGH_WATERMARK_PCT`,
+/// `MABOX_CPU_OFFLOAD_ACTIVE_FILE`).
+#[must_use]
+pub fn resolve_host_surplus_controller_from_env(
+    total_cpus: usize,
+    total_memory_mib: u64,
+    capacity_gpus: u32,
+    host_kernel_reserve_mib: u64,
+) -> Option<Arc<HostSurplusController>> {
+    let reserved_override = std::env::var("MABOX_RESERVED_DISPATCH_CPUS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let pinned_dma_ram_override = std::env::var("MABOX_PINNED_DMA_RAM_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let high_watermark_override = std::env::var("MABOX_SURPLUS_HIGH_WATERMARK_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok());
+    let offload_signal =
+        parse_non_empty_env_path(std::env::var_os("MABOX_CPU_OFFLOAD_ACTIVE_FILE"));
+    resolve_host_surplus_controller_from_values(
+        total_cpus,
+        total_memory_mib,
+        capacity_gpus,
+        host_kernel_reserve_mib,
+        reserved_override,
+        pinned_dma_ram_override,
+        high_watermark_override,
+        offload_signal,
+    )
+}
+
 /// Reads cumulative active CPU time (`usage_usec`) from a per-sandbox Linux
 /// `cgroup v2` leaf directory's `cpu.stat` file.
 #[must_use]
@@ -1702,6 +1776,48 @@ mod tests {
         assert!(ctrl.is_cpu_offload_active());
         ctrl.set_cpu_offload_active(false);
         assert!(!ctrl.is_cpu_offload_active());
+
+        // Env path parser & host surplus controller resolvers (Issue #235).
+        assert_eq!(parse_non_empty_env_path(None), None);
+        assert_eq!(
+            parse_non_empty_env_path(Some(std::ffi::OsString::from(""))),
+            None
+        );
+        assert_eq!(
+            parse_non_empty_env_path(Some(std::ffi::OsString::from("/tmp/ev.sock"))),
+            Some(PathBuf::from("/tmp/ev.sock"))
+        );
+        assert!(
+            resolve_host_surplus_controller_from_values(8, 16_384, 0, 512, None, None, None, None)
+                .is_none()
+        );
+        let gpu_ctrl = resolve_host_surplus_controller_from_values(
+            192, 1_048_576, 8, 512, None, None, None, None,
+        )
+        .expect("gpu controller");
+        assert_eq!(gpu_ctrl.partition().reserved_cpuset, "0-23");
+        assert_eq!(gpu_ctrl.partition().surplus_cpuset, "24-191");
+        assert_eq!(gpu_ctrl.partition().reserved_pinned_ram_mib, 209_715);
+        let env_ctrl = resolve_host_surplus_controller_from_env(192, 1_048_576, 8, 512)
+            .expect("env gpu controller");
+        assert_eq!(env_ctrl.partition().reserved_cpuset, "0-23");
+        fs::write(&sig_file, "1\n").unwrap();
+        let ov_ctrl = resolve_host_surplus_controller_from_values(
+            8,
+            16_384,
+            0,
+            512,
+            Some(2),
+            Some(2_048),
+            Some(75),
+            Some(sig_file),
+        )
+        .expect("override controller");
+        assert_eq!(ov_ctrl.partition().reserved_cpuset, "0-1");
+        assert_eq!(ov_ctrl.partition().surplus_cpuset, "2-7");
+        assert_eq!(ov_ctrl.partition().reserved_pinned_ram_mib, 2_048);
+        assert_eq!(ov_ctrl.partition().high_watermark_pct, 75);
+        assert!(ov_ctrl.is_cpu_offload_active());
 
         let _ = fs::remove_dir_all(&dir);
     }

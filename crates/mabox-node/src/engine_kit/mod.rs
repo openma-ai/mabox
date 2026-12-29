@@ -102,11 +102,12 @@ pub use resources::{
     attach_pid_to_sandbox_cgroup_v2, attach_pid_to_surplus_cgroup_v2, compute_cgroup_memory_high,
     compute_cgroup_memory_swap_max, compute_sandbox_swap_max_bytes, enforce_host_ksm_guardrail,
     enforce_host_ksm_guardrail_at, evaluate_ksm_guardrail, parse_block_stat_read_ios,
-    parse_ksm_run_value, parse_proc_swaps_zram_devices, parse_proc_vmstat_pswpin,
-    parse_zram_comp_algorithm, parse_zram_mm_stat, probe_host_ksm_state, probe_host_zram,
-    probe_host_zram_from_roots, probe_ksm_state_at, read_cgroup_v2_cpu_usage_usec,
-    read_cgroup_v2_frozen, remove_sandbox_cgroup_v2, sanitize_cgroup_leaf_name,
-    set_cgroup_v2_frozen, trigger_cgroup_v2_memory_reclaim,
+    parse_ksm_run_value, parse_non_empty_env_path, parse_proc_swaps_zram_devices,
+    parse_proc_vmstat_pswpin, parse_zram_comp_algorithm, parse_zram_mm_stat, probe_host_ksm_state,
+    probe_host_zram, probe_host_zram_from_roots, probe_ksm_state_at, read_cgroup_v2_cpu_usage_usec,
+    read_cgroup_v2_frozen, remove_sandbox_cgroup_v2, resolve_host_surplus_controller_from_env,
+    resolve_host_surplus_controller_from_values, sanitize_cgroup_leaf_name, set_cgroup_v2_frozen,
+    trigger_cgroup_v2_memory_reclaim,
 };
 
 use crate::{HostPreset, RuntimeBackendKind};

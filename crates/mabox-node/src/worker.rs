@@ -2196,6 +2196,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             match poll_outcome {
                 Ok(mut resp) => {
                     let _ = dispatch_orphan_reaps(&shared, std::mem::take(&mut resp.orphan_reaps));
+                    dispatch_volume_forks(&shared, std::mem::take(&mut resp.volume_forks));
                     if let Some(metrics) = &shared.metrics {
                         metrics.inc_poll();
                     }
@@ -2257,6 +2258,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             match poll_outcome {
                 Ok(mut resp) => {
                     let _ = dispatch_orphan_reaps(&shared, std::mem::take(&mut resp.orphan_reaps));
+                    dispatch_volume_forks(&shared, std::mem::take(&mut resp.volume_forks));
                     if let Some(metrics) = &shared.metrics {
                         metrics.inc_poll();
                     }
@@ -2823,57 +2825,6 @@ fn dispatch_batch<T: ControlTransport>(
         });
     }
 
-    for vol_fork in response.volume_forks {
-        dispatched_new += 1;
-        let runtime_slot = Arc::clone(&shared.shards[0]);
-        let node_id = shared.node_id.clone();
-        tokio::spawn(async move {
-            let tenant = vol_fork.tenant;
-            let source_volume_id = vol_fork.source_volume_id;
-            let target_volume_id = vol_fork.target_volume_id;
-            let size_mib = vol_fork.size_mib;
-            let res = tokio::task::spawn_blocking(move || {
-                let guard = runtime_slot.blocking_lock();
-                guard.agent.runtime().fork_volume(
-                    &tenant,
-                    &source_volume_id,
-                    &target_volume_id,
-                    size_mib,
-                )
-            })
-            .await;
-            match res {
-                Ok(Ok(Some(report))) => {
-                    tracing::info!(
-                        component = "mabox-node-agent",
-                        node_id = %node_id,
-                        source = %report.source_volume_id,
-                        target = %report.target_volume_id,
-                        backend = ?report.backend_kind,
-                        "processed live shared_posix volume fork dispatch"
-                    );
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        component = "mabox-node-agent",
-                        node_id = %node_id,
-                        error = %error,
-                        "host shared_posix volume fork dispatch failed"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        component = "mabox-node-agent",
-                        node_id = %node_id,
-                        error = %error,
-                        "host shared_posix volume fork task panicked"
-                    );
-                }
-            }
-        });
-    }
-
     // Dispatch exec signals immediately without acquiring `exec_sem` so signals
     // can always interrupt saturated workers.
     for signal in response.exec_signals {
@@ -2953,6 +2904,61 @@ fn dispatch_orphan_reaps<T: ControlTransport>(
         });
     }
     dispatched_new
+}
+
+fn dispatch_volume_forks<T: ControlTransport>(
+    shared: &WorkerShared<T>,
+    volume_forks: Vec<mabox_control::NodeVolumeForkDispatch>,
+) {
+    for vol_fork in volume_forks {
+        let runtime_slot = Arc::clone(&shared.shards[0]);
+        let node_id = shared.node_id.clone();
+        tokio::spawn(async move {
+            let tenant = vol_fork.tenant;
+            let source_volume_id = vol_fork.source_volume_id;
+            let target_volume_id = vol_fork.target_volume_id;
+            let size_mib = vol_fork.size_mib;
+            let res = tokio::task::spawn_blocking(move || {
+                let guard = runtime_slot.blocking_lock();
+                guard.agent.runtime().fork_volume(
+                    &tenant,
+                    &source_volume_id,
+                    &target_volume_id,
+                    size_mib,
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(Some(report))) => {
+                    tracing::info!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        source = %report.source_volume_id,
+                        target = %report.target_volume_id,
+                        backend = ?report.backend_kind,
+                        "processed live shared_posix volume fork dispatch"
+                    );
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        error = %error,
+                        "host shared_posix volume fork dispatch failed"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        error = %error,
+                        "host shared_posix volume fork task panicked"
+                    );
+                }
+            }
+        });
+    }
 }
 
 struct InFlightSandboxGuard {
@@ -13209,7 +13215,7 @@ mod tests {
         );
 
         let expected_file = sp_mgr.volume_dir("acme", "ws-w-dst").join("mnt/hello.txt");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !expected_file.is_file() && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

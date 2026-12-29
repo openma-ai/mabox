@@ -504,7 +504,7 @@ impl SharedPosixVolumeManager {
         let dst_base = dst_dir.join("base.ext4");
 
         // Idempotent: if target is already materialized on disk, return immediately.
-        if dst_dir.exists() && (dst_base.is_file() || dst_mnt.is_dir()) {
+        if dst_base.is_file() || dst_mnt.is_dir() {
             let kind = if dst_base.is_file() {
                 self.preferred_ext4_backend_kind()
             } else {
@@ -1906,6 +1906,21 @@ mod tests {
                 .expect("rm loop dst")
         );
 
+        // Empty target directory (without `base.ext4` or `mnt/`) must NOT short-circuit fork.
+        let empty_dst = mgr.volume_dir("acme", "ws-1-empty-dir");
+        fs::create_dir_all(&empty_dst).expect("mkdir empty dst");
+        let empty_fork = mgr
+            .fork_volume_live("acme", "ws-1", "ws-1-empty-dir", 128)
+            .expect("fork into pre-created empty target dir");
+        assert_eq!(
+            fs::read(empty_fork.target_dir.join("mnt").join("shared.txt")).expect("read forked"),
+            b"mutated-source"
+        );
+        assert!(
+            mgr.delete_volume("acme", "ws-1-empty-dir")
+                .expect("delete empty-dir fork")
+        );
+
         // 7. Release all sandboxes -> unmount & delete succeed cleanly!
         mgr.release_sandbox("sb-1");
         assert_eq!(mgr.attached_sandbox_count("acme", "ws-1"), 1);
@@ -2072,6 +2087,95 @@ mod tests {
             0,
             "Drop must release workspace refcount"
         );
+
+        // Negative path: non-OK vsock reply must trigger retry; wrong-mount_id ack must be ignored;
+        // explicit guest MountAttachAck { ok: false } must surface through `wait_attached`!
+        let reject_vsock_path = sock_dir.join("fc-reject.vsock");
+        let _ = fs::remove_file(&reject_vsock_path);
+        let reject_listener = UnixListener::bind(&reject_vsock_path).expect("bind reject vsock");
+        reject_listener
+            .set_nonblocking(true)
+            .expect("nonblocking reject listener");
+        let prepared_reject = PreparedFirecrackerSharedPosixBridge::prepare(
+            "sb-fc-reject",
+            "acme",
+            &vfs_mounts,
+            &mgr,
+        )
+        .expect("prepare reject")
+        .expect("some reject bridge");
+        let reject_guest = thread::spawn(move || {
+            let accept_with_deadline =
+                |listener: &UnixListener| -> Option<std::os::unix::net::UnixStream> {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let _ = stream.set_nonblocking(false);
+                                return Some(stream);
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => return None,
+                        }
+                    }
+                    None
+                };
+            // Connection 1: reject with non-`OK ` line so `connect_firecracker_vsock_port` retries.
+            let Some(mut s1) = accept_with_deadline(&reject_listener) else {
+                return;
+            };
+            let mut r1 = BufReader::new(s1.try_clone().expect("clone s1"));
+            let mut line1 = String::new();
+            let _ = r1.read_line(&mut line1);
+            let _ = s1.write_all(b"ERR busy\n");
+            let _ = s1.flush();
+            drop(r1);
+            drop(s1);
+
+            // Connection 2: accept, send mismatched mount_id ack (ok=true) then real ack (ok=false).
+            let Some(mut s2) = accept_with_deadline(&reject_listener) else {
+                return;
+            };
+            let mut r2 = BufReader::new(s2.try_clone().expect("clone s2"));
+            let mut line2 = String::new();
+            let _ = r2.read_line(&mut line2);
+            let _ = s2.write_all(b"OK 9999\n");
+            let _ = s2.flush();
+            if let Ok(Some(VfsVsockFrame::MountAttach { mount_id, .. })) =
+                read_vfs_vsock_frame_opt(&mut r2)
+            {
+                let _ = write_vfs_vsock_frame(
+                    &mut s2,
+                    &VfsVsockFrame::MountAttachAck {
+                        mount_id: mount_id + 99,
+                        ok: true,
+                        error: None,
+                    },
+                );
+                let _ = write_vfs_vsock_frame(
+                    &mut s2,
+                    &VfsVsockFrame::MountAttachAck {
+                        mount_id,
+                        ok: false,
+                        error: Some("guest denied mount".to_owned()),
+                    },
+                );
+            }
+        });
+        let active_reject = prepared_reject.start_serving(reject_vsock_path.clone());
+        let attach_err = active_reject
+            .wait_attached(Duration::from_secs(3))
+            .expect_err("wait_attached must fail on guest rejection");
+        assert!(
+            attach_err.contains("guest denied mount"),
+            "unexpected attach_err: {attach_err}"
+        );
+        drop(active_reject);
+        let _ = reject_guest.join();
+        let _ = fs::remove_file(&reject_vsock_path);
+        assert_eq!(mgr.attached_sandbox_count("acme", "ws-fc-1"), 0);
 
         // Verify DormantFsHandler fails closed without manager and routes via RESOLVE_BENEATH once configured!
         let unconfigured_dormant = crate::DormantFsHandler::new();

@@ -8790,6 +8790,7 @@ relative:x:1001:1001::relative/path:/bin/sh
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn crun_package_cache_mounts_overlay_injects_env_and_rejects_cross_tenant() {
         use mabox_control::{
             PackageCacheEcosystem, PackageCacheScope, ResolvedPackageCacheLayer,
@@ -8891,8 +8892,20 @@ relative:x:1001:1001::relative/path:/bin/sh
         }];
         assert!(rt.prepare_policy_mounts(&bundle_b, &cross).is_err());
 
-        crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_a);
-        assert!(!bundle_a.join("pkg-cache").exists());
+        // Orphan cleanup reaps unskipped bundles (including their package cache overlays).
+        let skip = HashSet::from(["sb-b".to_owned()]);
+        let cleaned = rt
+            .cleanup_orphaned_sandboxes_skipping(&skip)
+            .expect("cleanup orphaned bundles");
+        assert_eq!(cleaned, 1);
+        assert!(!bundle_a.exists());
+        assert!(bundle_b.exists());
+        assert_eq!(
+            rt.cleanup_orphaned_sandboxes_skipping(&HashSet::new())
+                .expect("cleanup remaining orphan"),
+            1
+        );
+        assert!(!bundle_b.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

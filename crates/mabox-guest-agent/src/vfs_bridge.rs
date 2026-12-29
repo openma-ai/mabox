@@ -1820,10 +1820,15 @@ mod tests {
         )
         .unwrap();
 
+        let attach_deadline = Instant::now() + Duration::from_millis(500);
         let dev = loop {
             if let Some(d) = mounter.devices.lock().unwrap().get(&1).cloned() {
                 break d;
             }
+            assert!(
+                Instant::now() < attach_deadline,
+                "timed out waiting for mount 1 attach"
+            );
             thread::sleep(Duration::from_millis(5));
         };
 
@@ -1937,10 +1942,15 @@ mod tests {
         )
         .unwrap();
 
+        let attach_deadline = Instant::now() + Duration::from_millis(500);
         let dev = loop {
             if let Some(d) = mounter.devices.lock().unwrap().get(&1).cloned() {
                 break d;
             }
+            assert!(
+                Instant::now() < attach_deadline,
+                "timed out waiting for mount 1 attach"
+            );
             thread::sleep(Duration::from_millis(5));
         };
 

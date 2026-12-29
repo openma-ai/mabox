@@ -1246,7 +1246,11 @@ mod tests {
             )
             .expect("pack cas tar to ext4");
             assert!(is_ext4_image_file(&cas_ext4));
-            assert!(cas_ext4.starts_with(package_cache_root(&storage).join("tenants")));
+            assert_eq!(
+                package_cache_root(&storage),
+                storage.root().join("package-caches")
+            );
+            assert!(cas_ext4.starts_with(storage.root().join("package-caches").join("tenants")));
             assert_eq!(cas_sha, cas_tar_blob.digest.as_str());
 
             let dir_ext4_layer = ResolvedPackageCacheLayer {

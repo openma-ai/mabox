@@ -2813,6 +2813,7 @@ pub struct CrunRuntime {
     /// spawns `crun state` subprocesses every 2s while holding shard locks (Issue #145).
     cgroup_dir_cache: Mutex<HashMap<String, PathBuf>>,
     secret_resolver: crate::secret_resolver::SecretResolver,
+    shared_posix_volumes: Arc<crate::shared_posix::SharedPosixVolumeManager>,
 }
 
 impl CrunRuntime {
@@ -2894,6 +2895,10 @@ impl CrunRuntime {
             .shared_allocated_gpus
             .clone()
             .unwrap_or_else(|| Arc::new(Mutex::new(BTreeSet::new())));
+        let shared_posix_volumes = crate::shared_posix::SharedPosixVolumeManager::shared_for_root(
+            config.work_dir.join("shared-posix"),
+            "crun-node",
+        );
         Ok(Self {
             config,
             state_root,
@@ -2905,7 +2910,54 @@ impl CrunRuntime {
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
             cgroup_dir_cache: Mutex::new(HashMap::new()),
             secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
+            shared_posix_volumes,
         })
+    }
+
+    /// Overrides the node-wide [`crate::shared_posix::SharedPosixVolumeManager`]
+    /// so mixed-tier runtimes (`crun`, `gVisor`, `Firecracker`) on the same host
+    /// share one authoritative host-mounted `mabox-ublk` workspace manager (#144).
+    #[must_use]
+    pub fn with_shared_posix_volumes(
+        mut self,
+        manager: Arc<crate::shared_posix::SharedPosixVolumeManager>,
+    ) -> Self {
+        self.shared_posix_volumes = manager;
+        self
+    }
+
+    /// Returns a reference to the node-wide [`crate::shared_posix::SharedPosixVolumeManager`].
+    #[must_use]
+    pub fn shared_posix_volumes(&self) -> &Arc<crate::shared_posix::SharedPosixVolumeManager> {
+        &self.shared_posix_volumes
+    }
+
+    /// Removes a deleted co-located `SharedPosix` volume on this host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError::Config`] if active sandboxes remain attached.
+    pub fn remove_volume(&self, tenant: &str, volume_id: &str) -> Result<bool, CrunRuntimeError> {
+        self.shared_posix_volumes
+            .delete_volume(tenant, volume_id)
+            .map_err(CrunRuntimeError::Config)
+    }
+
+    /// Executes a live `#88` `CoW` fork of an active co-located `SharedPosix` workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError::Config`] on validation or fork failure.
+    pub fn fork_volume(
+        &self,
+        tenant: &str,
+        source_volume_id: &str,
+        target_volume_id: &str,
+        size_mib: u64,
+    ) -> Result<crate::shared_posix::SharedPosixForkReport, CrunRuntimeError> {
+        self.shared_posix_volumes
+            .fork_volume_live(tenant, source_volume_id, target_volume_id, size_mib)
+            .map_err(CrunRuntimeError::Config)
     }
 
     fn allocate_crun_gpus(&self, policy: &SandboxPolicy) -> Result<Vec<String>, CrunRuntimeError> {
@@ -4416,8 +4468,23 @@ impl CrunRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[cfg(test)]
     fn prepare_policy_mounts(
         &self,
+        bundle_dir: &Path,
+        policy: &SandboxPolicy,
+    ) -> Result<Vec<Value>, CrunRuntimeError> {
+        let fallback_id = bundle_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("crun-sandbox");
+        self.prepare_policy_mounts_for_sandbox(fallback_id, bundle_dir, policy)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare_policy_mounts_for_sandbox(
+        &self,
+        sandbox_id: &str,
         bundle_dir: &Path,
         policy: &SandboxPolicy,
     ) -> Result<Vec<Value>, CrunRuntimeError> {
@@ -4467,11 +4534,49 @@ impl CrunRuntime {
                         "options": ["rbind", rw_opt, "nosuid", "nodev"]
                     }));
                 }
-                MountKind::Block | MountKind::Volume => {
+                MountKind::Block => {
                     return Err(CrunRuntimeError::UnsupportedOperation(format!(
-                        "persistent block/volume mount {} requires a Firecracker microVM runtime",
+                        "persistent block mount {} requires a Firecracker microVM runtime",
                         mount.name
                     )));
+                }
+                MountKind::Volume => {
+                    let Some(cfg) = mount.volume.as_ref() else {
+                        return Err(CrunRuntimeError::Config(format!(
+                            "volume mount {} is missing volume configuration",
+                            mount.name
+                        )));
+                    };
+                    if mabox_control::is_colocated_shared_posix_mount(cfg) {
+                        let tenant = policy
+                            .labels
+                            .get("mabox.tenant")
+                            .map_or("default", String::as_str);
+                        let subpath = cfg.shared_posix.as_ref().and_then(|c| c.subpath.as_deref());
+                        let acquired = self
+                            .shared_posix_volumes
+                            .acquire_mount(
+                                tenant,
+                                &cfg.volume_id,
+                                sandbox_id,
+                                cfg.size_mib,
+                                cfg.epoch,
+                                subpath,
+                                cfg.forked_from.as_deref(),
+                            )
+                            .map_err(CrunRuntimeError::Config)?;
+                        extra_mounts.push(json!({
+                            "destination": mount.mount_path,
+                            "type": "bind",
+                            "source": acquired.host_path.display().to_string(),
+                            "options": ["rbind", rw_opt, "nosuid", "nodev"]
+                        }));
+                    } else {
+                        return Err(CrunRuntimeError::UnsupportedOperation(format!(
+                            "persistent block/volume mount {} requires a Firecracker microVM runtime",
+                            mount.name
+                        )));
+                    }
                 }
                 MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
                     // Handled by host-managed `SandboxVfsManager` (ADR-015).
@@ -4783,23 +4888,25 @@ impl CrunRuntime {
             }
         }
 
-        // Prepare OCI mounts for shadow directories and tmpfs mounts.
-        let extra_mounts = match self.prepare_policy_mounts(&bundle_dir, policy) {
-            Ok(m) => m,
-            Err(err) => {
-                if let Some(vfs_mgr) = &self.config.vfs_manager {
-                    vfs_mgr.teardown_sandbox(&id_str, None);
+        // Prepare OCI mounts for shadow directories, tmpfs, and co-located SharedPosix mounts.
+        let extra_mounts =
+            match self.prepare_policy_mounts_for_sandbox(&id_str, &bundle_dir, policy) {
+                Ok(m) => m,
+                Err(err) => {
+                    self.shared_posix_volumes.release_sandbox(&id_str);
+                    if let Some(vfs_mgr) = &self.config.vfs_manager {
+                        vfs_mgr.teardown_sandbox(&id_str, None);
+                    }
+                    if overlay_mounted {
+                        unmount_overlay_if_mounted(&rootfs_dir);
+                    }
+                    if let Some(d) = erofs_lease_digest.take() {
+                        self.erofs_mounts.release(&d);
+                    }
+                    let _ = fs::remove_dir_all(&bundle_dir);
+                    return Err(err);
                 }
-                if overlay_mounted {
-                    unmount_overlay_if_mounted(&rootfs_dir);
-                }
-                if let Some(d) = erofs_lease_digest.take() {
-                    self.erofs_mounts.release(&d);
-                }
-                let _ = fs::remove_dir_all(&bundle_dir);
-                return Err(err);
-            }
-        };
+            };
 
         // Determine container networking & zero-trust egress proxy wiring via shared VethSlotPool.
         let effective_net_mode = self.effective_network_mode(policy);
@@ -5485,6 +5592,7 @@ impl RuntimeControl for CrunRuntime {
         if let Some(vfs_mgr) = &self.config.vfs_manager {
             vfs_mgr.teardown_sandbox(id_str, None);
         }
+        self.shared_posix_volumes.release_sandbox(id_str);
         if let Some(mut handle) = entry.proxy_handle.take() {
             handle.shutdown();
         }
@@ -8906,6 +9014,76 @@ relative:x:1001:1001::relative/path:/bin/sh
             1
         );
         assert!(!bundle_b.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crun_shared_posix_workspace_bind_mounts_forks_and_rejects_block_volumes() {
+        let dir = std::env::temp_dir().join(format!("mabox-crun-sp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rootfs = dir.join("rootfs");
+        fs::create_dir_all(&rootfs).expect("mkdir");
+        let cfg = CrunRuntimeConfig::new(dir.join("work"), &rootfs);
+        let mgr = Arc::new(
+            crate::shared_posix::SharedPosixVolumeManager::new(
+                dir.join("shared-posix"),
+                "crun-test",
+            )
+            .with_kernel_mounts_enabled(false),
+        );
+        let rt = CrunRuntime::new(cfg)
+            .expect("rt")
+            .with_shared_posix_volumes(Arc::clone(&mgr));
+        assert_eq!(rt.shared_posix_volumes().root_dir(), mgr.root_dir());
+
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        pol.mounts.push(MountSpec {
+            name: "ws".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/workspace".to_owned(),
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "ws-crun-1".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 2,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..MountSpec::default()
+        });
+        let bundle = dir.join("work/bundles/sb-crun-sp");
+        fs::create_dir_all(&bundle).expect("mkdir bundle");
+        let mounts = rt
+            .prepare_policy_mounts_for_sandbox("sb-crun-sp", &bundle, &pol)
+            .expect("shared_posix bind mount");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0]["destination"], "/workspace");
+        assert_eq!(mounts[0]["type"], "bind");
+        assert_eq!(mgr.attached_sandbox_count("acme", "ws-crun-1"), 1);
+
+        // Live fork while mounted succeeds; remove while mounted fails closed.
+        let report = rt
+            .fork_volume("acme", "ws-crun-1", "ws-crun-branch", 64)
+            .expect("fork while mounted");
+        assert_eq!(report.target_volume_id, "ws-crun-branch");
+        assert!(rt.remove_volume("acme", "ws-crun-1").is_err());
+
+        mgr.release_sandbox("sb-crun-sp");
+        assert!(rt.remove_volume("acme", "ws-crun-1").expect("remove"));
+        assert!(
+            rt.remove_volume("acme", "ws-crun-branch")
+                .expect("remove branch")
+        );
+
+        // BlockUblk still rejected on crun.
+        pol.mounts[0].volume.as_mut().unwrap().driver = mabox_control::VolumeDriverKind::BlockUblk;
+        assert!(
+            rt.prepare_policy_mounts_for_sandbox("sb-crun-blk", &bundle, &pol)
+                .is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

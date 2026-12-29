@@ -2534,6 +2534,31 @@ impl SqliteStore {
         self.inner.detach_volume(request)
     }
 
+    /// Fences the previous owner host of a co-located `SharedPosix` workspace in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing volume, guard rejection, or SQLite failure.
+    pub fn fence_volume(
+        &self,
+        request: &crate::FenceVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        self.inner.fence_volume(request)
+    }
+
+    /// Creates a live `#88` `CoW` branch from an existing co-located `SharedPosix`
+    /// workspace in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source, conflict, or SQLite failure.
+    pub fn fork_volume(
+        &self,
+        request: &crate::ForkVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        self.inner.fork_volume(request)
+    }
+
     /// Detaches all volumes held by `sandbox_id` on terminal transition in SQLite.
     ///
     /// # Errors

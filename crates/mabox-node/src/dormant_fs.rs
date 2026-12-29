@@ -274,6 +274,7 @@ struct DormantEntry {
 pub struct DormantFsHandler {
     entries: Mutex<HashMap<String, DormantEntry>>,
     vfs_manager: Mutex<Option<Arc<SandboxVfsManager>>>,
+    shared_posix_volumes: Mutex<Option<Arc<crate::shared_posix::SharedPosixVolumeManager>>>,
 }
 
 impl DormantFsHandler {
@@ -299,6 +300,60 @@ impl DormantFsHandler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(manager);
+    }
+
+    /// Attaches a node-wide [`crate::shared_posix::SharedPosixVolumeManager`] so
+    /// dormant sandboxes can inspect/mutate co-located `SharedPosix` workspaces
+    /// via `RESOLVE_BENEATH`-contained [`mabox_vfs::LocalPosixBackend`] (#144).
+    #[must_use]
+    pub fn with_shared_posix_volumes(
+        self,
+        manager: Arc<crate::shared_posix::SharedPosixVolumeManager>,
+    ) -> Self {
+        self.set_shared_posix_volumes(manager);
+        self
+    }
+
+    /// Installs or replaces the node-wide [`crate::shared_posix::SharedPosixVolumeManager`].
+    pub fn set_shared_posix_volumes(
+        &self,
+        manager: Arc<crate::shared_posix::SharedPosixVolumeManager>,
+    ) {
+        let mut guard = self
+            .shared_posix_volumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(manager);
+    }
+
+    /// Opens a `RESOLVE_BENEATH`-contained [`mabox_vfs::LocalPosixBackend`] for
+    /// a co-located `SharedPosix` workspace attached to a dormant sandbox (#144).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed when no shared-POSIX manager is attached, epoch is stale,
+    /// or subpath escapes the workspace root.
+    pub fn open_shared_posix_backend(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        sandbox_id: &str,
+        size_mib: u64,
+        epoch: u64,
+        subpath: Option<&str>,
+    ) -> Result<Arc<mabox_vfs::LocalPosixBackend>, String> {
+        let mgr = self
+            .shared_posix_volumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                "shared_posix_volumes manager not configured on DormantFsHandler".to_owned()
+            })?;
+        let acquired = mgr.acquire_mount(
+            tenant, volume_id, sandbox_id, size_mib, epoch, subpath, None,
+        )?;
+        crate::shared_posix::SharedPosixVolumeManager::open_local_posix_backend(&acquired)
     }
 
     fn resolve_vfs_mount(

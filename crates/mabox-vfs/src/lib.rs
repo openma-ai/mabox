@@ -29,6 +29,7 @@ pub mod exchange;
 pub mod fuse_abi;
 pub mod host_fuse;
 pub mod lisafs;
+pub mod local_posix;
 pub mod manager;
 pub mod oci_backend;
 pub mod pmem_slab;
@@ -71,6 +72,10 @@ pub use host_fuse::{
 pub use lisafs::{
     LISAFS_HEADER_LEN, LisafsMessage, LisafsSession, LisafsUnixServer, MAX_LISAFS_MESSAGE_BYTES,
     msg_id as lisafs_msg_id, read_lisafs_message_opt, write_lisafs_message,
+};
+pub use local_posix::{
+    LocalPosixBackend, LocalPosixFuseSession, sanitize_workspace_rel_path,
+    validate_posix_child_name,
 };
 pub use mabox_control::{NvmeCacheDomain, SharedNvmeCacheBudget};
 pub use manager::{PreparedHostVfsBind, PreparedLisafsMount, SandboxVfsManager};

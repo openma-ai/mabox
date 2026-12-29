@@ -2387,14 +2387,58 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .remove_volume(tenant, volume_id)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::Crun(runtime) => runtime
+                .remove_volume(tenant, volume_id)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::GVisor(runtime) => runtime
+                .remove_volume(tenant, volume_id)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::AppleVz(runtime) => runtime
+                .remove_volume(tenant, volume_id)
+                .map_err(ManagedRuntimeError::AppleVz),
             Self::InMemory(_)
-            | Self::AppleVz(_)
-            | Self::GVisor(_)
-            | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_) => Ok(false),
+        }
+    }
+
+    /// Executes a live `#88` `CoW` fork of an active co-located `SharedPosix`
+    /// workspace on supported runtimes (#144).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on validation or fork failure.
+    pub fn fork_volume(
+        &self,
+        tenant: &str,
+        source_volume_id: &str,
+        target_volume_id: &str,
+        size_mib: u64,
+    ) -> Result<Option<crate::shared_posix::SharedPosixForkReport>, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .fork_volume(tenant, source_volume_id, target_volume_id, size_mib)
+                .map(Some)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::Crun(runtime) => runtime
+                .fork_volume(tenant, source_volume_id, target_volume_id, size_mib)
+                .map(Some)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::GVisor(runtime) => runtime
+                .fork_volume(tenant, source_volume_id, target_volume_id, size_mib)
+                .map(Some)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::AppleVz(runtime) => runtime
+                .fork_volume(tenant, source_volume_id, target_volume_id, size_mib)
+                .map(Some)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_) => Ok(None),
         }
     }
 

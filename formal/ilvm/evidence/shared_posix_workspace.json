@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "module": "shared_posix_workspace",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-29T16:15:00Z",
+  "updated_at_utc": "2026-12-29T16:15:00Z",
+  "spec_path": "formal/ilvm/shared_posix_workspace.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/shared_posix.rs",
+  "paper_tracks": ["ilvm", "storage", "scheduling", "security"],
+  "issue": 144,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S45 (INV_NO_DUAL_HOST_SPLIT_BRAIN)",
+      "INV-S45 (INV_HARD_SINGLE_HOST_COLOCATION)",
+      "INV-SEC11 (INV_TENANT_ISOLATION)",
+      "INV-S45 (INV_NO_ACTIVE_MOUNT_EVICTION)",
+      "INV-S45 (INV_FAILOVER_FENCING_AND_ACK_SOUNDNESS)"
+    ],
+    "liveness": [
+      "INV-L33 (LIVE_FAILOVER_CONVERGES)",
+      "INV-L33 (LIVE_RECONCILE_CONVERGES)",
+      "INV-L33 (LIVE_SNAPSHOT_PIN_RELEASES)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 276,
+    "edges_explored": 1302,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "delete_volume",
+      "fence_and_mount_node2",
+      "mount_node1",
+      "unmount_owner"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 25,
+      "total": 25
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "BUG-144-ILVM-01",
+      "summary": "Optimistically mutating owner_node=1 prior to driver_mount_node1 and clearing owner_node=0 in the Rejected handler broke INV_NO_DUAL_HOST_SPLIT_BRAIN in 32 states under Cancel(applied=true) followed by Rejected (leaving node1_mounted=true with owner_node=0). Moving owner_node/owner_epoch publication atomically into driver_mount_node1 eliminated the split-owner window.",
+      "caught_by": "INV_NO_DUAL_HOST_SPLIT_BRAIN"
+    }
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/shared_posix_workspace.ilvm --mutate && cargo test -p mabox-core shared_posix --locked && python3 scripts/check_fvdd.py"
+}

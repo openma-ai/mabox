@@ -9302,6 +9302,78 @@ impl LsmStore {
         Ok(updated)
     }
 
+    /// Fences the previous owner host of a co-located `SharedPosix` workspace,
+    /// advancing `epoch` and rebinding `owner_node` (`INV-S45`, `INV-L33`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing volume, guard rejection, or store error.
+    pub fn fence_volume(
+        &self,
+        request: &crate::FenceVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        let _guard = self
+            .inner
+            .volume_write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (request.tenant.clone(), request.volume_id.clone());
+        let vol_g = self.inner.volumes.pin();
+        let Some(existing) = vol_g.get(&key) else {
+            return Err(ControlError::VolumeNotFound {
+                tenant: request.tenant.clone(),
+                volume_id: request.volume_id.clone(),
+            });
+        };
+        let mut updated = existing.as_ref().clone();
+        crate::apply_fence_volume(&mut updated, request)?;
+        let mut batch = self.inner.new_batch();
+        batch.put_volume(&updated)?;
+        self.inner
+            .commit_batch_with_meta(batch)
+            .map_err(ControlError::Store)?;
+        vol_g.insert(key, Arc::new(updated.clone()));
+        Ok(updated)
+    }
+
+    /// Creates a live `#88` `CoW` branch from an existing co-located `SharedPosix`
+    /// workspace without interrupting active writers (`INV-S45`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source, conflict, or store error.
+    pub fn fork_volume(
+        &self,
+        request: &crate::ForkVolumeRequest,
+    ) -> Result<crate::VolumeRecord, ControlError> {
+        let _guard = self
+            .inner
+            .volume_write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vol_g = self.inner.volumes.pin();
+        let src_key = (request.tenant.clone(), request.source_volume_id.clone());
+        let Some(source) = vol_g.get(&src_key) else {
+            return Err(ControlError::VolumeNotFound {
+                tenant: request.tenant.clone(),
+                volume_id: request.source_volume_id.clone(),
+            });
+        };
+        let dst_key = (request.tenant.clone(), request.target_volume_id.clone());
+        let existing_target = vol_g.get(&dst_key).map(AsRef::as_ref);
+        let (record, created_new) =
+            crate::apply_fork_volume(source.as_ref(), existing_target, request)?;
+        if created_new {
+            let mut batch = self.inner.new_batch();
+            batch.put_volume(&record)?;
+            self.inner
+                .commit_batch_with_meta(batch)
+                .map_err(ControlError::Store)?;
+            vol_g.insert(dst_key, Arc::new(record.clone()));
+        }
+        Ok(record)
+    }
+
     /// Detaches all volumes attached to `sandbox_id` upon terminal transition.
     ///
     /// # Errors

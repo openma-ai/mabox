@@ -230,12 +230,16 @@ pub use vfs::{
 };
 pub use volumes::{
     AttachVolumeRequest, CreateVolumeRequest, DEFAULT_VOLUME_SIZE_MIB, DetachVolumeRequest,
-    MAX_VOLUME_SIZE_MIB, MIN_VOLUME_SIZE_MIB, NodeVolumeDeleteDispatch, SharedPosixVolumeConfig,
+    FenceVolumeRequest, ForkVolumeRequest, MAX_VOLUME_SIZE_MIB, MIN_VOLUME_SIZE_MIB,
+    NodeVolumeDeleteDispatch, NodeVolumeForkDispatch, SharedPosixDurability, SharedPosixError,
+    SharedPosixFailoverInput, SharedPosixPhase, SharedPosixPlacementInput, SharedPosixVolumeConfig,
     VolumeAccessMode, VolumeAttachment, VolumeDriverKind, VolumeFsmError, VolumeMountConfig,
     VolumePhase, VolumeRecord, apply_attach_volume, apply_create_volume,
-    apply_detach_sandbox_from_volume, apply_detach_volume, ensure_volume_deletable,
-    map_volume_fsm_error, validate_volume_id, validate_volume_size_mib,
-    volume_mount_config_from_record,
+    apply_detach_sandbox_from_volume, apply_detach_volume, apply_fence_volume, apply_fork_volume,
+    ensure_volume_deletable, evaluate_shared_posix_failover, evaluate_shared_posix_placement,
+    is_colocated_shared_posix, is_colocated_shared_posix_mount, map_shared_posix_error,
+    map_volume_fsm_error, validate_shared_posix_mount_epoch, validate_shared_posix_subpath,
+    validate_volume_id, validate_volume_size_mib, volume_mount_config_from_record,
 };
 
 /// Minimum configurable sandbox rootfs size in MiB.
@@ -16653,6 +16657,72 @@ impl<S: ControlStore> ControlPlane<S> {
             };
             apply_detach_volume(vol, request)?;
             out = Some(vol.clone());
+            Ok(())
+        })?;
+        out.ok_or_else(|| ControlError::Store(StoreError::Backend("missing volume output".into())))
+    }
+
+    /// Fences the previous owner host of a co-located `SharedPosix` workspace,
+    /// advancing `epoch` and rebinding `owner_node` (`INV-S45`, `INV-L33`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if missing, cross-tenant, or failover guards reject it.
+    pub fn fence_volume(
+        &mut self,
+        request: &FenceVolumeRequest,
+    ) -> Result<VolumeRecord, ControlError> {
+        let mut out: Option<VolumeRecord> = None;
+        self.mutate(|state| {
+            let Some(vol) = state
+                .volumes
+                .iter_mut()
+                .find(|v| v.tenant == request.tenant && v.volume_id == request.volume_id)
+            else {
+                return Err(ControlError::VolumeNotFound {
+                    tenant: request.tenant.clone(),
+                    volume_id: request.volume_id.clone(),
+                });
+            };
+            apply_fence_volume(vol, request)?;
+            out = Some(vol.clone());
+            Ok(())
+        })?;
+        out.ok_or_else(|| ControlError::Store(StoreError::Backend("missing volume output".into())))
+    }
+
+    /// Creates a live `#88` `CoW` branch from an existing co-located `SharedPosix`
+    /// workspace without interrupting active writers (`INV-S45`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if missing, cross-tenant, invalid, or conflicting.
+    pub fn fork_volume(
+        &mut self,
+        request: &ForkVolumeRequest,
+    ) -> Result<VolumeRecord, ControlError> {
+        let mut out: Option<VolumeRecord> = None;
+        self.mutate(|state| {
+            let Some(source) = state
+                .volumes
+                .iter()
+                .find(|v| v.tenant == request.tenant && v.volume_id == request.source_volume_id)
+                .cloned()
+            else {
+                return Err(ControlError::VolumeNotFound {
+                    tenant: request.tenant.clone(),
+                    volume_id: request.source_volume_id.clone(),
+                });
+            };
+            let existing_target = state
+                .volumes
+                .iter()
+                .find(|v| v.tenant == request.tenant && v.volume_id == request.target_volume_id);
+            let (record, created_new) = apply_fork_volume(&source, existing_target, request)?;
+            if created_new {
+                state.volumes.push(record.clone());
+            }
+            out = Some(record);
             Ok(())
         })?;
         out.ok_or_else(|| ControlError::Store(StoreError::Backend("missing volume output".into())))

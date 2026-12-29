@@ -293,6 +293,7 @@ impl ControlTransport for DirectControlTransport {
             template_builds: out.poll.template_builds,
             checkpoint_deletes: out.poll.checkpoint_deletes,
             volume_deletes: out.poll.volume_deletes,
+            volume_forks: out.poll.volume_forks,
             exec_signals: out.poll.exec_signals,
             data_rpcs: out.poll.data_rpcs,
             artifact_prewarms: out.poll.artifact_prewarms,

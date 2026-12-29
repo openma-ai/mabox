@@ -125,6 +125,7 @@ impl ControlTransport for InProcessTransport {
             template_builds: out.template_builds,
             checkpoint_deletes: out.checkpoint_deletes,
             volume_deletes: out.volume_deletes,
+            volume_forks: out.volume_forks,
             exec_signals: out.exec_signals,
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,

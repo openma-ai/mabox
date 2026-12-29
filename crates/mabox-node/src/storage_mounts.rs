@@ -164,6 +164,17 @@ pub struct PreparedDrive {
     pub is_persistent_volume: bool,
 }
 
+/// Co-located `SharedPosix` workspace metadata attached to a [`PreparedVfsMount`]
+/// served over Firecracker `FUSE-over-vsock:1028` (`#144`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedSharedPosixVolume {
+    pub volume_id: String,
+    pub size_mib: u64,
+    pub epoch: u64,
+    pub subpath: Option<String>,
+    pub forked_from: Option<String>,
+}
+
 /// One host-managed VFS mount prepared for Firecracker `FUSE-over-vsock` (`port 1028`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedVfsMount {
@@ -171,6 +182,9 @@ pub struct PreparedVfsMount {
     pub mount_name: String,
     pub mount_path: String,
     pub read_only: bool,
+    /// Present when this VFS mount is backed by a single-host co-located
+    /// `SharedPosix` workspace (`#144`) via [`mabox_vfs::LocalPosixBackend`].
+    pub shared_posix: Option<PreparedSharedPosixVolume>,
 }
 
 /// Output of [`prepare_firecracker_mounts`].
@@ -1159,7 +1173,10 @@ pub(crate) fn policy_has_vfs_mounts(policy: &SandboxPolicy) -> bool {
         matches!(
             m.kind,
             MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs
-        )
+        ) || (m.kind == MountKind::Volume
+            && m.volume
+                .as_ref()
+                .is_some_and(mabox_control::is_colocated_shared_posix_mount))
     }) || policy
         .resolved_harness
         .as_ref()
@@ -1449,10 +1466,57 @@ pub fn prepare_firecracker_mounts_with_resolver(
                         });
                     }
                     VolumeDriverKind::SharedPosix => {
-                        return Err(format!(
-                            "mount {} uses VolumeDriverKind::SharedPosix (volume {:?}) which is reserved for the standalone PD-split POSIX FS (#144/#147/#191) and requires an external POSIX FS host bridge",
-                            mount.name, cfg.volume_id
-                        ));
+                        if let Some(ep) = cfg
+                            .shared_posix
+                            .as_ref()
+                            .and_then(|c| c.endpoint.as_deref())
+                            .filter(|e| !e.trim().is_empty())
+                        {
+                            return Err(format!(
+                                "mount {} uses VolumeDriverKind::SharedPosix (volume {:?}, endpoint {ep:?}) which is reserved for the external PD-split POSIX FS (#147)",
+                                mount.name, cfg.volume_id
+                            ));
+                        }
+                        let subpath = match cfg
+                            .shared_posix
+                            .as_ref()
+                            .and_then(|c| c.subpath.as_deref())
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            Some(raw) => {
+                                Some(mabox_control::validate_shared_posix_subpath(raw).map_err(
+                                    |err| {
+                                        format!(
+                                            "mount {} invalid shared_posix subpath {raw:?}: {err}",
+                                            mount.name
+                                        )
+                                    },
+                                )?)
+                            }
+                            None => None,
+                        };
+                        let mount_id = u32::try_from(out.vfs_mounts.len() + 1)
+                            .map_err(|_| "too many VFS mounts on sandbox".to_owned())?;
+                        let read_only =
+                            mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                        out.vfs_mounts.push(PreparedVfsMount {
+                            mount_id,
+                            mount_name: mount.name.clone(),
+                            mount_path: mount.mount_path.clone(),
+                            read_only,
+                            shared_posix: Some(PreparedSharedPosixVolume {
+                                volume_id: cfg.volume_id.clone(),
+                                size_mib: cfg.size_mib,
+                                epoch: cfg.epoch,
+                                subpath,
+                                forked_from: cfg.forked_from.clone(),
+                            }),
+                        });
+                        out.directives.push(GuestMountDirective::Vfs {
+                            mount_id,
+                            mount_path: mount.mount_path.clone(),
+                            read_only,
+                        });
                     }
                 }
             }
@@ -1484,6 +1548,7 @@ pub fn prepare_firecracker_mounts_with_resolver(
                     mount_name: mount.name.clone(),
                     mount_path: mount.mount_path.clone(),
                     read_only,
+                    shared_posix: None,
                 });
                 out.directives.push(GuestMountDirective::Vfs {
                     mount_id,
@@ -1508,6 +1573,7 @@ pub fn prepare_firecracker_mounts_with_resolver(
                 mount_name: "harness".to_owned(),
                 mount_path: harness.mount_path.clone(),
                 read_only: true,
+                shared_posix: None,
             });
             out.directives.push(GuestMountDirective::Vfs {
                 mount_id,
@@ -1652,6 +1718,7 @@ pub fn prepare_firecracker_mounts_with_resolver(
                     mount_name: format!("pkg_cache_{idx}"),
                     mount_path: layer.mount_path.clone(),
                     read_only: true,
+                    shared_posix: None,
                 });
                 out.directives.push(GuestMountDirective::Vfs {
                     mount_id,
@@ -1796,7 +1863,7 @@ pub fn prepare_firecracker_mounts_with_resolver(
     // `64 × 256 KiB`) for zero-copy `FUSE-over-vsock:1028` read delivery
     // (`INV-S26`, `INV-SEC9`). PID 1 does not mount this raw block device;
     // `GuestVfsBridge` opens it on `PmemSlabEnable`.
-    if options.enable_pmem_dax && !out.vfs_mounts.is_empty() {
+    if options.enable_pmem_dax && out.vfs_mounts.iter().any(|m| m.shared_posix.is_none()) {
         if !needs_mounts_dir {
             fs::create_dir_all(&mounts_dir).map_err(|err| err.to_string())?;
         }
@@ -2456,6 +2523,7 @@ done
                     epoch: 0,
                     durable_lsn: 0,
                     shared_posix: None,
+                    forked_from: None,
                 }),
                 ..MountSpec::default()
             }],
@@ -2514,19 +2582,59 @@ done
             "PERSISTED_BY_SANDBOX_A"
         );
 
-        // SharedPosix driver must fail closed until an external POSIX FS host bridge exists.
+        // Co-located SharedPosix (endpoint == None, #144) prepares a coherent
+        // FUSE-over-vsock VFS mount; external endpoint (#147) still fails closed.
         let mut shared_policy = policy.clone();
         shared_policy.mounts[0].volume = Some(mabox_control::VolumeMountConfig {
             volume_id: "shared-vol-1".into(),
             driver: VolumeDriverKind::SharedPosix,
             size_mib: 64,
-            epoch: 0,
+            epoch: 2,
             durable_lsn: 0,
             shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+            forked_from: None,
+        });
+        let prep_shared = prepare_firecracker_mounts(
+            &storage,
+            &dir.join("sb-shared"),
+            &shared_policy,
+            &BTreeMap::new(),
+            &opts,
+        )
+        .expect("co-located SharedPosix prepares FUSE-over-vsock mount");
+        assert_eq!(prep_shared.vfs_mounts.len(), 1);
+        assert_eq!(
+            prep_shared.vfs_mounts[0]
+                .shared_posix
+                .as_ref()
+                .map(|sp| (sp.volume_id.as_str(), sp.epoch)),
+            Some(("shared-vol-1", 2))
+        );
+        assert_eq!(
+            prep_shared.directives,
+            vec![GuestMountDirective::Vfs {
+                mount_id: 1,
+                mount_path: "/mnt/bench-volume".to_owned(),
+                read_only: false,
+            }]
+        );
+
+        // External SharedPosix endpoint (#147) fails closed until external bridge exists.
+        shared_policy.mounts[0].volume = Some(mabox_control::VolumeMountConfig {
+            volume_id: "shared-ext-1".into(),
+            driver: VolumeDriverKind::SharedPosix,
+            size_mib: 64,
+            epoch: 0,
+            durable_lsn: 0,
+            shared_posix: Some(mabox_control::SharedPosixVolumeConfig {
+                endpoint: Some("unix:///run/external-posix.sock".to_owned()),
+                ..mabox_control::SharedPosixVolumeConfig::default()
+            }),
+            forked_from: None,
         });
         let err = prepare_firecracker_mounts(
             &storage,
-            &dir.join("sb-shared"),
+            &dir.join("sb-shared-ext"),
             &shared_policy,
             &BTreeMap::new(),
             &opts,
@@ -2568,6 +2676,7 @@ done
             epoch: 0,
             durable_lsn: 0,
             shared_posix: None,
+            forked_from: None,
         });
         let xfs_opts = PrepareMountsOptions {
             mke2fs_bin: Some(mock_mke2fs.clone()),
@@ -2607,6 +2716,7 @@ done
             epoch: 0,
             durable_lsn: 0,
             shared_posix: None,
+            forked_from: None,
         });
         let fallback_opts = PrepareMountsOptions {
             mke2fs_bin: Some(mock_mke2fs),

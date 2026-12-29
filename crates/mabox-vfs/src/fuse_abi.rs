@@ -33,11 +33,14 @@ pub mod opcode {
     pub const FUSE_FORGET: u32 = 2;
     pub const FUSE_GETATTR: u32 = 3;
     pub const FUSE_SETATTR: u32 = 4;
+    pub const FUSE_READLINK: u32 = 5;
+    pub const FUSE_SYMLINK: u32 = 6;
     pub const FUSE_MKNOD: u32 = 8;
     pub const FUSE_MKDIR: u32 = 9;
     pub const FUSE_UNLINK: u32 = 10;
     pub const FUSE_RMDIR: u32 = 11;
     pub const FUSE_RENAME: u32 = 12;
+    pub const FUSE_LINK: u32 = 13;
     pub const FUSE_OPEN: u32 = 14;
     pub const FUSE_READ: u32 = 15;
     pub const FUSE_WRITE: u32 = 16;
@@ -49,6 +52,9 @@ pub mod opcode {
     pub const FUSE_OPENDIR: u32 = 27;
     pub const FUSE_READDIR: u32 = 28;
     pub const FUSE_RELEASEDIR: u32 = 29;
+    pub const FUSE_GETLK: u32 = 31;
+    pub const FUSE_SETLK: u32 = 32;
+    pub const FUSE_SETLKW: u32 = 33;
     pub const FUSE_ACCESS: u32 = 34;
     pub const FUSE_CREATE: u32 = 35;
     pub const FUSE_DESTROY: u32 = 38;
@@ -62,17 +68,22 @@ pub mod opcode {
 /// FUSE `INIT` feature flags (`linux/fuse.h`).
 pub mod init_flags {
     pub const FUSE_ASYNC_READ: u64 = 1 << 0;
+    pub const FUSE_POSIX_LOCKS: u64 = 1 << 1;
     pub const FUSE_BIG_WRITES: u64 = 1 << 5;
+    pub const FUSE_FLOCK_LOCKS: u64 = 1 << 10;
     pub const FUSE_DO_READDIRPLUS: u64 = 1 << 13;
     pub const FUSE_READDIRPLUS_AUTO: u64 = 1 << 14;
     pub const FUSE_MAX_PAGES: u64 = 1 << 22;
     pub const FUSE_INIT_EXT: u64 = 1 << 30;
+    /// Linux 6.2+ `FUSE_DIRECT_IO_ALLOW_MMAP` (bit 36 in `flags | (flags2 << 32)`).
+    pub const FUSE_DIRECT_IO_ALLOW_MMAP: u64 = 1 << 36;
     /// Linux 6.9+ `FUSE_PASSTHROUGH` (bit 37 in `flags | (flags2 << 32)`).
     pub const FUSE_PASSTHROUGH: u64 = 1 << 37;
 }
 
 /// FUSE `OPEN` response flags (`include/uapi/linux/fuse.h`).
 pub mod open_flags {
+    pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
     pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
     pub const FOPEN_NOFLUSH: u32 = 1 << 5;
     pub const FOPEN_PARALLEL_DIRECT_WRITES: u32 = 1 << 6;

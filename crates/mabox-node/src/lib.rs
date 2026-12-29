@@ -80,6 +80,7 @@ pub mod private_mesh;
 pub mod promote;
 mod runtime;
 pub mod secret_resolver;
+pub mod shared_posix;
 pub mod storage_mounts;
 pub mod tap_network;
 pub mod template_builder;
@@ -139,6 +140,10 @@ pub use promote::{
 pub use secret_resolver::{
     AwsSigV4Headers, SecretBytes, SecretResolveError, SecretResolver, SecretResolverConfig,
     SecretUri, format_amz_utc_timestamps, sign_aws_sigv4_secretsmanager, validate_tenant_scope,
+};
+pub use shared_posix::{
+    AcquiredSharedPosixMount, ActiveFirecrackerVfsBridge, PreparedFirecrackerSharedPosixBridge,
+    SharedPosixForkReport, SharedPosixHostBackendKind, SharedPosixVolumeManager,
 };
 pub use tap_network::{
     HOST_NFT_TABLE, NETNS_GUEST_IP, NETNS_GUEST_MAC, NETNS_TAP_GATEWAY_IP, NETNS_TAP_NAME,
@@ -2574,6 +2579,9 @@ struct FirecrackerRecord {
     /// Optional Route B per-TrustDomain `virtio-pmem` Chunk Slab attached for
     /// zero-copy `mabox-vfs` reads over `FUSE-over-vsock:1028`.
     vfs_pmem_slab: Option<storage_mounts::PreparedVfsPmemSlab>,
+    /// Optional host-side `FUSE-over-vsock:1028` bridge serving co-located
+    /// `SharedPosix` workspaces (`#144`).
+    vfs_bridge: Option<shared_posix::ActiveFirecrackerVfsBridge>,
     /// Authoritative pure Sans-I/O execution & egress-fencing phase
     /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
@@ -2870,6 +2878,8 @@ pub struct FirecrackerRuntime {
     pre_restored_fsm: mabox_core::fsm::node::PreRestoredVmPoolFsm,
     /// Parked frozen (still-paused) microVM slots keyed by FSM `slot_id` (Issue #104).
     pre_restored_slots: HashMap<u64, PreRestoredVmSlot>,
+    /// Node-wide co-located `SharedPosix` workspace manager (#144).
+    shared_posix_volumes: Arc<shared_posix::SharedPosixVolumeManager>,
 }
 
 impl FirecrackerRuntime {
@@ -2943,6 +2953,10 @@ impl FirecrackerRuntime {
             memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
             pre_restored_fsm,
             pre_restored_slots: HashMap::new(),
+            shared_posix_volumes: shared_posix::SharedPosixVolumeManager::shared_for_root(
+                state_dir.join("shared-posix"),
+                "firecracker-node",
+            ),
         }
     }
 
@@ -2997,6 +3011,10 @@ impl FirecrackerRuntime {
             memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
             pre_restored_fsm,
             pre_restored_slots: HashMap::new(),
+            shared_posix_volumes: shared_posix::SharedPosixVolumeManager::shared_for_root(
+                state_dir.join("shared-posix"),
+                "firecracker-node",
+            ),
         }
     }
 
@@ -3072,6 +3090,10 @@ impl FirecrackerRuntime {
             memory_snapshot_tracker: shared_memory_tracker_for_state_dir(&state_dir),
             pre_restored_fsm,
             pre_restored_slots: HashMap::new(),
+            shared_posix_volumes: shared_posix::SharedPosixVolumeManager::shared_for_root(
+                state_dir.join("shared-posix"),
+                "firecracker-node",
+            ),
         }
     }
 
@@ -5992,6 +6014,9 @@ impl FirecrackerRuntime {
 
     /// Removes a deleted persistent `BlockUblk` volume's host backing image.
     ///
+    /// Removes a deleted persistent volume's local backing image (`BlockUblk` or
+    /// co-located `SharedPosix`, #191 / #144).
+    ///
     /// # Errors
     ///
     /// Returns [`FirecrackerRuntimeError::Policy`] if validation or file unlink fails.
@@ -6000,7 +6025,47 @@ impl FirecrackerRuntime {
         tenant: &str,
         volume_id: &str,
     ) -> Result<bool, FirecrackerRuntimeError> {
-        storage_mounts::remove_persistent_volume_image(&self.storage, None, tenant, volume_id)
+        let removed_blk =
+            storage_mounts::remove_persistent_volume_image(&self.storage, None, tenant, volume_id)
+                .map_err(FirecrackerRuntimeError::Policy)?;
+        let removed_shared = self
+            .shared_posix_volumes
+            .delete_volume(tenant, volume_id)
+            .map_err(FirecrackerRuntimeError::Policy)?;
+        Ok(removed_blk || removed_shared)
+    }
+
+    /// Overrides the node-wide [`shared_posix::SharedPosixVolumeManager`] so
+    /// mixed-tier runtimes on the same host share one host-mounted workspace manager (#144).
+    #[must_use]
+    pub fn with_shared_posix_volumes(
+        mut self,
+        manager: Arc<shared_posix::SharedPosixVolumeManager>,
+    ) -> Self {
+        self.shared_posix_volumes = manager;
+        self
+    }
+
+    /// Returns the node-wide [`shared_posix::SharedPosixVolumeManager`].
+    #[must_use]
+    pub fn shared_posix_volumes(&self) -> &Arc<shared_posix::SharedPosixVolumeManager> {
+        &self.shared_posix_volumes
+    }
+
+    /// Executes a live `#88` `CoW` fork of an active co-located `SharedPosix` workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Policy`] on validation or fork failure.
+    pub fn fork_volume(
+        &self,
+        tenant: &str,
+        source_volume_id: &str,
+        target_volume_id: &str,
+        size_mib: u64,
+    ) -> Result<shared_posix::SharedPosixForkReport, FirecrackerRuntimeError> {
+        self.shared_posix_volumes
+            .fork_volume_live(tenant, source_volume_id, target_volume_id, size_mib)
             .map_err(FirecrackerRuntimeError::Policy)
     }
 
@@ -6539,6 +6604,7 @@ impl FirecrackerRuntime {
                 cpu_pin_lease: None,
                 cgroup_dir: None,
                 vfs_pmem_slab: None,
+                vfs_bridge: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                 pre_restored_slot_dir: None,
@@ -7216,6 +7282,21 @@ impl FirecrackerRuntime {
                 return Err(FirecrackerRuntimeError::Policy(error));
             }
         };
+        let prepared_vfs_bridge = match shared_posix::PreparedFirecrackerSharedPosixBridge::prepare(
+            id.as_str(),
+            tenant.unwrap_or("default"),
+            &prepared_mounts.vfs_mounts,
+            &self.shared_posix_volumes,
+        ) {
+            Ok(bridge) => bridge,
+            Err(error) => {
+                let has_ublk = ublk_rootfs.is_some();
+                drop(ublk_rootfs.take());
+                let _ = self.storage.unpin_owner(id.as_str());
+                cleanup_rootfs(self, &writable_rootfs, has_ublk);
+                return Err(FirecrackerRuntimeError::Policy(error));
+            }
+        };
         let mut tap_attachment =
             match self.provision_sandbox_tap(&normalized_policy.network, sandbox_dir) {
                 Ok(att) => att,
@@ -7417,6 +7498,31 @@ impl FirecrackerRuntime {
                     let _ = sync_client.configure_defaults(&default_env, default_cwd.as_deref());
                 });
         }
+        let vfs_bridge = if let Some(prepared_bridge) = prepared_vfs_bridge {
+            let mut active = prepared_bridge.start_serving(vsock_path.clone());
+            if let Err(error) = active.wait_attached(Duration::from_secs(12)) {
+                active.shutdown();
+                Self::cleanup_failed_child(&mut child, &socket_path);
+                if let Some(cg) = cgroup_dir.as_deref() {
+                    crate::engine_kit::remove_sandbox_cgroup_v2(cg);
+                }
+                if let Some(mut proxy) = egress_proxy.take() {
+                    proxy.shutdown();
+                }
+                if let Some(att) = tap_attachment.take() {
+                    self.release_sandbox_tap(&att, sandbox_dir);
+                }
+                let has_ublk = ublk_rootfs.is_some();
+                drop(ublk_rootfs.take());
+                let _ = self.storage.unpin_owner(id.as_str());
+                let _ = fs::remove_file(&pid_path);
+                cleanup_rootfs(self, &writable_rootfs, has_ublk);
+                return Err(FirecrackerRuntimeError::Policy(error));
+            }
+            Some(active)
+        } else {
+            None
+        };
         let record = FirecrackerRecord {
             process: FirecrackerProcess::Spawned(child),
             session,
@@ -7446,6 +7552,7 @@ impl FirecrackerRuntime {
             cpu_pin_lease,
             cgroup_dir,
             vfs_pmem_slab: prepared_mounts.vfs_pmem_slab,
+            vfs_bridge,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
             pre_restored_slot_dir: None,
@@ -8191,6 +8298,7 @@ impl FirecrackerRuntime {
                 cpu_pin_lease: None,
                 cgroup_dir: manifest.cgroup_dir.clone(),
                 vfs_pmem_slab: None,
+                vfs_bridge: None,
                 lifecycle,
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                 pre_restored_slot_dir: None,
@@ -8223,6 +8331,10 @@ impl FirecrackerRuntime {
             let Some(mut record) = self.sandboxes.remove(&id) else {
                 continue;
             };
+            if let Some(mut bridge) = record.vfs_bridge.take() {
+                bridge.shutdown();
+            }
+            self.shared_posix_volumes.release_sandbox(id.as_str());
             if let Some(mut proxy) = record.egress_proxy.take() {
                 proxy.shutdown();
             }
@@ -8376,6 +8488,10 @@ impl FirecrackerRuntime {
                 view.lazy_stats(),
             );
         }
+        if let Some(mut bridge) = record.vfs_bridge.take() {
+            bridge.shutdown();
+        }
+        self.shared_posix_volumes.release_sandbox(id.as_str());
         if let Some(mut proxy) = record.egress_proxy.take() {
             emit_proxy_stats(id.as_str(), "evict_on_pause", proxy.stats());
             proxy.shutdown();
@@ -10145,6 +10261,10 @@ impl RuntimeControl for FirecrackerRuntime {
                 view.lazy_stats(),
             );
         }
+        if let Some(mut bridge) = record.vfs_bridge.take() {
+            bridge.shutdown();
+        }
+        self.shared_posix_volumes.release_sandbox(id.as_str());
         if let Some(mut proxy) = record.egress_proxy.take() {
             let stats = proxy.stats();
             destroy_proxy_egress = Some(stats.bytes_tx.saturating_add(stats.bytes_rx));
@@ -11177,6 +11297,7 @@ impl FirecrackerRuntime {
             cpu_pin_lease: slot.cpu_pin_lease,
             cgroup_dir: slot.cgroup_dir,
             vfs_pmem_slab: slot.vfs_pmem_slab,
+            vfs_bridge: None,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             admission,
             pre_restored_slot_dir,
@@ -15898,6 +16019,7 @@ mod tests {
                 cpu_pin_lease: None,
                 cgroup_dir: None,
                 vfs_pmem_slab: None,
+                vfs_bridge: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                 pre_restored_slot_dir: None,
@@ -16050,6 +16172,7 @@ mod tests {
                 cpu_pin_lease: None,
                 cgroup_dir: None,
                 vfs_pmem_slab: None,
+                vfs_bridge: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                 pre_restored_slot_dir: None,
@@ -16896,6 +17019,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 cpu_pin_lease: None,
                 cgroup_dir: None,
                 vfs_pmem_slab: None,
+                vfs_bridge: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                 pre_restored_slot_dir: None,
@@ -17078,6 +17202,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                     cpu_pin_lease: None,
                     cgroup_dir: None,
                     vfs_pmem_slab: None,
+                    vfs_bridge: None,
                     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                     admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                     pre_restored_slot_dir: None,
@@ -20250,6 +20375,7 @@ pub(crate) mod test_script_util {
                     cpu_pin_lease: None,
                     cgroup_dir: None,
                     vfs_pmem_slab: None,
+                    vfs_bridge: None,
                     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                     admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                     pre_restored_slot_dir: None,
@@ -20924,6 +21050,7 @@ pub(crate) mod test_script_util {
                 cpu_pin_lease: None,
                 cgroup_dir: None,
                 vfs_pmem_slab: None,
+                vfs_bridge: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
                 pre_restored_slot_dir: None,

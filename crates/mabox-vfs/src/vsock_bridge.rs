@@ -16,6 +16,7 @@ use crate::backend::VfsObjectStore;
 use crate::cache::TenantReadCache;
 use crate::engine::{MaboxVfsEngine, VfsEngineSnapshot};
 use crate::fuse_abi::{FUSE_OUT_HEADER_LEN, FuseInHeader, FuseSession, opcode};
+use crate::local_posix::{LocalPosixBackend, LocalPosixFuseSession};
 use crate::pmem_slab::HostPmemChunkSlab;
 
 /// Persisted `vfs_state.json` sidecar written alongside Firecracker snapshots
@@ -83,6 +84,7 @@ struct RegisteredVsockMount {
 pub struct HostVsockVfsBridge {
     sandbox_id: String,
     mounts: Mutex<HashMap<u32, RegisteredVsockMount>>,
+    local_posix_mounts: Mutex<HashMap<u32, Arc<LocalPosixFuseSession>>>,
     pmem_slab: Mutex<Option<Arc<HostPmemChunkSlab>>>,
 }
 
@@ -92,7 +94,12 @@ impl std::fmt::Debug for HostVsockVfsBridge {
             .mounts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .len();
+            .len()
+            + self
+                .local_posix_mounts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
         let has_pmem_slab = self
             .pmem_slab
             .lock()
@@ -113,6 +120,7 @@ impl HostVsockVfsBridge {
         Self {
             sandbox_id: sandbox_id.into(),
             mounts: Mutex::new(HashMap::new()),
+            local_posix_mounts: Mutex::new(HashMap::new()),
             pmem_slab: Mutex::new(None),
         }
     }
@@ -200,6 +208,17 @@ impl HostVsockVfsBridge {
         mount_id: u32,
         engine: Arc<MaboxVfsEngine>,
     ) -> Result<(), VfsError> {
+        if self
+            .local_posix_mounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&mount_id)
+        {
+            return Err(VfsError::AlreadyExists(format!(
+                "vsock mount_id {mount_id} already registered as local POSIX on {}",
+                self.sandbox_id
+            )));
+        }
         let mut guard = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.contains_key(&mount_id) {
             return Err(VfsError::AlreadyExists(format!(
@@ -212,8 +231,53 @@ impl HostVsockVfsBridge {
         Ok(())
     }
 
+    /// Registers a coherent multi-writer [`LocalPosixBackend`] (Issue #144
+    /// single-host `SharedPosix` workspace) under `mount_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::AlreadyExists`] if `mount_id` is already registered.
+    pub fn register_local_posix_mount(
+        &self,
+        mount_id: u32,
+        backend: Arc<LocalPosixBackend>,
+        read_only: bool,
+    ) -> Result<(), VfsError> {
+        if self
+            .mounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&mount_id)
+        {
+            return Err(VfsError::AlreadyExists(format!(
+                "vsock mount_id {mount_id} already registered on {}",
+                self.sandbox_id
+            )));
+        }
+        let mut guard = self
+            .local_posix_mounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.contains_key(&mount_id) {
+            return Err(VfsError::AlreadyExists(format!(
+                "vsock mount_id {mount_id} already registered as local POSIX on {}",
+                self.sandbox_id
+            )));
+        }
+        guard.insert(
+            mount_id,
+            Arc::new(LocalPosixFuseSession::new(backend, read_only)),
+        );
+        Ok(())
+    }
+
     /// Removes a mount from this bridge.
     pub fn unregister_mount(&self, mount_id: u32) -> Option<Arc<MaboxVfsEngine>> {
+        let _ = self
+            .local_posix_mounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&mount_id);
         self.mounts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -231,15 +295,36 @@ impl HostVsockVfsBridge {
             .keys()
             .copied()
             .collect();
+        ids.extend(
+            self.local_posix_mounts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .copied(),
+        );
         ids.sort_unstable();
         ids
     }
 
     /// Dispatches a single incoming [`VfsVsockFrame::FuseRequest`] through the
-    /// matching [`FuseSession`] and returns the corresponding [`VfsVsockFrame::FuseResponse`]
-    /// (`None` for fire-and-forget opcodes like `FUSE_FORGET`).
+    /// matching [`FuseSession`] or [`LocalPosixFuseSession`] and returns the
+    /// corresponding [`VfsVsockFrame::FuseResponse`] (`None` for fire-and-forget
+    /// opcodes like `FUSE_FORGET`).
     #[must_use]
     pub fn dispatch_fuse_request(&self, mount_id: u32, raw_fuse: &[u8]) -> Option<VfsVsockFrame> {
+        if let Some(local_session) = self
+            .local_posix_mounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&mount_id)
+            .cloned()
+        {
+            let resp = local_session.handle_request(raw_fuse)?;
+            return Some(VfsVsockFrame::FuseResponse {
+                mount_id,
+                raw_fuse: resp,
+            });
+        }
         let found = {
             let guard = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
             guard
@@ -301,6 +386,71 @@ impl HostVsockVfsBridge {
             mount_id,
             raw_fuse: resp,
         })
+    }
+
+    /// Runs the blocking `FUSE-over-vsock` request/response loop over any
+    /// bidirectional stream until EOF, offloading blocking `FUSE_SETLKW` lock
+    /// waits onto background worker threads so a contending guest never stalls
+    /// unlock, release, or concurrent I/O frames on the same microVM stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::Io`] on stream I/O failure.
+    pub fn serve_stream_concurrent<R: Read, W: Write + Send + 'static>(
+        self: &Arc<Self>,
+        reader: &mut R,
+        writer: W,
+    ) -> Result<(), VfsError> {
+        let shared_writer = Arc::new(Mutex::new(writer));
+        while let Some(frame) = read_vfs_vsock_frame_opt(reader)? {
+            match frame {
+                VfsVsockFrame::FuseRequest { mount_id, raw_fuse } => {
+                    let is_blocking_lock = FuseInHeader::decode(&raw_fuse)
+                        .is_some_and(|hdr| hdr.opcode == opcode::FUSE_SETLKW);
+                    if is_blocking_lock {
+                        let bridge = Arc::clone(self);
+                        let w = Arc::clone(&shared_writer);
+                        let _ = std::thread::Builder::new()
+                            .name("mabox-vfs-setlkw".to_owned())
+                            .spawn(move || {
+                                if let Some(reply) =
+                                    bridge.dispatch_fuse_request(mount_id, &raw_fuse)
+                                {
+                                    let mut guard =
+                                        w.lock().unwrap_or_else(PoisonError::into_inner);
+                                    let _ = write_vfs_vsock_frame(&mut *guard, &reply);
+                                }
+                            });
+                    } else if let Some(reply) = self.dispatch_fuse_request(mount_id, &raw_fuse) {
+                        let mut guard =
+                            shared_writer.lock().unwrap_or_else(PoisonError::into_inner);
+                        write_vfs_vsock_frame(&mut *guard, &reply)?;
+                    }
+                }
+                VfsVsockFrame::PmemSlabRelease {
+                    slot_id,
+                    slot_gen,
+                    slab_epoch,
+                } => {
+                    if let Some(slab) = self.pmem_slab() {
+                        let _ = slab.release_lease(slot_id, slot_gen, slab_epoch);
+                    }
+                }
+                VfsVsockFrame::MountAttachAck { .. }
+                | VfsVsockFrame::MountDetachAck { .. }
+                | VfsVsockFrame::QuiesceAck { .. }
+                | VfsVsockFrame::PostRestoreAck { .. }
+                | VfsVsockFrame::PmemSlabEnable { .. }
+                | VfsVsockFrame::PmemSlabEnableAck { .. }
+                | VfsVsockFrame::FuseReadSlabResponse { .. }
+                | VfsVsockFrame::FuseResponse { .. }
+                | VfsVsockFrame::MountAttach { .. }
+                | VfsVsockFrame::MountDetach { .. }
+                | VfsVsockFrame::QuiesceReq { .. }
+                | VfsVsockFrame::PostRestoreHandshake { .. } => {}
+            }
+        }
+        Ok(())
     }
 
     /// Runs the blocking `FUSE-over-vsock` request/response loop over any

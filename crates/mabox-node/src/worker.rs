@@ -157,6 +157,7 @@ pub struct WorkerPollResponse {
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
     pub volume_deletes: Vec<mabox_control::NodeVolumeDeleteDispatch>,
+    pub volume_forks: Vec<mabox_control::NodeVolumeForkDispatch>,
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
@@ -2276,6 +2277,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                         || !resp.template_builds.is_empty()
                         || !resp.checkpoint_deletes.is_empty()
                         || !resp.volume_deletes.is_empty()
+                        || !resp.volume_forks.is_empty()
                         || !resp.exec_signals.is_empty()
                         || !resp.data_rpcs.is_empty()
                         || !resp.artifact_prewarms.is_empty();
@@ -2816,6 +2818,57 @@ fn dispatch_batch<T: ControlTransport>(
                         node_id = %node_id,
                         error = %error,
                         "host volume delete task panicked"
+                    );
+                }
+            }
+        });
+    }
+
+    for vol_fork in response.volume_forks {
+        dispatched_new += 1;
+        let runtime_slot = Arc::clone(&shared.shards[0]);
+        let node_id = shared.node_id.clone();
+        tokio::spawn(async move {
+            let tenant = vol_fork.tenant;
+            let source_volume_id = vol_fork.source_volume_id;
+            let target_volume_id = vol_fork.target_volume_id;
+            let size_mib = vol_fork.size_mib;
+            let res = tokio::task::spawn_blocking(move || {
+                let guard = runtime_slot.blocking_lock();
+                guard.agent.runtime().fork_volume(
+                    &tenant,
+                    &source_volume_id,
+                    &target_volume_id,
+                    size_mib,
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(Some(report))) => {
+                    tracing::info!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        source = %report.source_volume_id,
+                        target = %report.target_volume_id,
+                        backend = ?report.backend_kind,
+                        "processed live shared_posix volume fork dispatch"
+                    );
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        error = %error,
+                        "host shared_posix volume fork dispatch failed"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        component = "mabox-node-agent",
+                        node_id = %node_id,
+                        error = %error,
+                        "host shared_posix volume fork task panicked"
                     );
                 }
             }

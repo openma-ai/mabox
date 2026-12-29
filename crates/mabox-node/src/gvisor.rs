@@ -3445,6 +3445,7 @@ pub struct GVisorRuntime {
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
     secret_resolver: crate::secret_resolver::SecretResolver,
+    shared_posix_volumes: Arc<crate::shared_posix::SharedPosixVolumeManager>,
 }
 
 impl GVisorRuntime {
@@ -3504,6 +3505,10 @@ impl GVisorRuntime {
             .shared_allocated_gpus
             .clone()
             .unwrap_or_else(|| Arc::new(Mutex::new(BTreeSet::new())));
+        let shared_posix_volumes = crate::shared_posix::SharedPosixVolumeManager::shared_for_root(
+            config.state_dir.join("shared-posix"),
+            "gvisor-node",
+        );
         Self {
             config,
             storage,
@@ -3520,7 +3525,54 @@ impl GVisorRuntime {
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
             secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
+            shared_posix_volumes,
         }
+    }
+
+    /// Overrides the node-wide [`crate::shared_posix::SharedPosixVolumeManager`]
+    /// so mixed-tier runtimes (`crun`, `gVisor`, `Firecracker`) share one
+    /// authoritative host-mounted `mabox-ublk` workspace manager (#144).
+    #[must_use]
+    pub fn with_shared_posix_volumes(
+        mut self,
+        manager: Arc<crate::shared_posix::SharedPosixVolumeManager>,
+    ) -> Self {
+        self.shared_posix_volumes = manager;
+        self
+    }
+
+    /// Returns a reference to the node-wide [`crate::shared_posix::SharedPosixVolumeManager`].
+    #[must_use]
+    pub fn shared_posix_volumes(&self) -> &Arc<crate::shared_posix::SharedPosixVolumeManager> {
+        &self.shared_posix_volumes
+    }
+
+    /// Removes a deleted co-located `SharedPosix` volume on this host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GVisorRuntimeError::InvalidBundle`] if active sandboxes remain attached.
+    pub fn remove_volume(&self, tenant: &str, volume_id: &str) -> Result<bool, GVisorRuntimeError> {
+        self.shared_posix_volumes
+            .delete_volume(tenant, volume_id)
+            .map_err(GVisorRuntimeError::InvalidBundle)
+    }
+
+    /// Executes a live `#88` `CoW` fork of an active co-located `SharedPosix` workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GVisorRuntimeError::InvalidBundle`] on validation or fork failure.
+    pub fn fork_volume(
+        &self,
+        tenant: &str,
+        source_volume_id: &str,
+        target_volume_id: &str,
+        size_mib: u64,
+    ) -> Result<crate::shared_posix::SharedPosixForkReport, GVisorRuntimeError> {
+        self.shared_posix_volumes
+            .fork_volume_live(tenant, source_volume_id, target_volume_id, size_mib)
+            .map_err(GVisorRuntimeError::InvalidBundle)
     }
 
     /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
@@ -3800,6 +3852,7 @@ impl GVisorRuntime {
         if let Some(vfs_mgr) = &self.config.vfs_manager {
             vfs_mgr.teardown_sandbox(id.as_str(), None);
         }
+        self.shared_posix_volumes.release_sandbox(id.as_str());
         if let Some(mut handle) = record.proxy_handle.take() {
             handle.shutdown();
         }
@@ -5099,6 +5152,22 @@ impl GVisorRuntime {
         bundle_dir: &Path,
         policy: &SandboxPolicy,
     ) -> Result<Vec<Value>, GVisorRuntimeError> {
+        let fallback_id = bundle_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("gvisor-sandbox");
+        let mut ignored_binds = Vec::new();
+        self.prepare_policy_mounts_for_sandbox(fallback_id, bundle_dir, policy, &mut ignored_binds)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare_policy_mounts_for_sandbox(
+        &self,
+        sandbox_id: &str,
+        bundle_dir: &Path,
+        policy: &SandboxPolicy,
+        extra_vfs_binds: &mut Vec<PreparedHostVfsBind>,
+    ) -> Result<Vec<Value>, GVisorRuntimeError> {
         let mut extra_mounts = Vec::new();
         for mount in &policy.mounts {
             let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
@@ -5145,10 +5214,56 @@ impl GVisorRuntime {
                         "options": ["rbind", rw_opt, "nosuid", "nodev"]
                     }));
                 }
-                MountKind::Block | MountKind::Volume => {
+                MountKind::Block => {
                     return Err(GVisorRuntimeError::Unsupported(
-                        "persistent block/volume mount requires a Firecracker microVM runtime",
+                        "persistent block mount requires a Firecracker microVM runtime",
                     ));
+                }
+                MountKind::Volume => {
+                    let Some(cfg) = mount.volume.as_ref() else {
+                        return Err(GVisorRuntimeError::InvalidBundle(format!(
+                            "volume mount {} is missing volume configuration",
+                            mount.name
+                        )));
+                    };
+                    if mabox_control::is_colocated_shared_posix_mount(cfg) {
+                        let tenant = policy
+                            .labels
+                            .get("mabox.tenant")
+                            .map_or("default", String::as_str);
+                        let subpath = cfg.shared_posix.as_ref().and_then(|c| c.subpath.as_deref());
+                        let acquired = self
+                            .shared_posix_volumes
+                            .acquire_mount(
+                                tenant,
+                                &cfg.volume_id,
+                                sandbox_id,
+                                cfg.size_mib,
+                                cfg.epoch,
+                                subpath,
+                                cfg.forked_from.as_deref(),
+                            )
+                            .map_err(GVisorRuntimeError::InvalidBundle)?;
+                        let ro = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                        extra_mounts.push(json!({
+                            "destination": mount.mount_path,
+                            "type": "bind",
+                            "source": acquired.host_path.display().to_string(),
+                            "options": ["rbind", rw_opt, "nosuid", "nodev"]
+                        }));
+                        // Attach `dev.gvisor.spec.mount.<name>.share=shared` so runsc
+                        // keeps `directfs`/gofer coherent with sibling co-located sandboxes (#144).
+                        extra_vfs_binds.push(PreparedHostVfsBind {
+                            mount_name: mount.name.clone(),
+                            host_dir: acquired.host_path,
+                            guest_mount_path: mount.mount_path.clone(),
+                            read_only: ro,
+                        });
+                    } else {
+                        return Err(GVisorRuntimeError::Unsupported(
+                            "persistent block/volume mount requires a Firecracker microVM runtime",
+                        ));
+                    }
                 }
                 MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
                     // Handled by host-managed `SandboxVfsManager` (ADR-015).
@@ -5726,9 +5841,15 @@ impl GVisorRuntime {
             }
         }
 
-        let mut extra_mounts = match self.prepare_policy_mounts(&bundle_dir, policy) {
+        let mut extra_mounts = match self.prepare_policy_mounts_for_sandbox(
+            id.as_str(),
+            &bundle_dir,
+            policy,
+            &mut extra_vfs_binds,
+        ) {
             Ok(m) => m,
             Err(err) => {
+                self.shared_posix_volumes.release_sandbox(id.as_str());
                 if let Some(vfs_mgr) = &self.config.vfs_manager {
                     vfs_mgr.teardown_sandbox(id.as_str(), None);
                 }
@@ -7332,6 +7453,7 @@ impl RuntimeControl for GVisorRuntime {
         if let Some(vfs_mgr) = &self.config.vfs_manager {
             vfs_mgr.teardown_sandbox(id.as_str(), None);
         }
+        self.shared_posix_volumes.release_sandbox(id.as_str());
         self.evicted_paused.remove(id);
         if let Some(mut record) = self.sandboxes.remove(id) {
             record.lifecycle.mark_destroyed();
@@ -12998,6 +13120,102 @@ esac
 
         crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_a);
         assert!(!bundle_a.join("pkg-cache").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gvisor_shared_posix_workspace_emits_shared_bind_hint_forks_and_rejects_block_volumes() {
+        let dir = std::env::temp_dir().join(format!("mabox-gvisor-sp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = GVisorRuntimeConfig::new("runsc", dir.join("bundles"), dir.join("state"))
+            .with_overlayfs(false);
+        let mgr = Arc::new(
+            crate::shared_posix::SharedPosixVolumeManager::new(
+                dir.join("shared-posix"),
+                "gvisor-test",
+            )
+            .with_kernel_mounts_enabled(false),
+        );
+        let rt = GVisorRuntime::new(cfg).with_shared_posix_volumes(Arc::clone(&mgr));
+        assert_eq!(rt.shared_posix_volumes().root_dir(), mgr.root_dir());
+
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "ws".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/workspace".to_owned(),
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "ws-gv-1".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 2,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        let bundle = dir.join("state/bundles/sb-gv-sp");
+        fs::create_dir_all(&bundle).expect("mkdir bundle");
+        let mut extra_vfs_binds = Vec::new();
+        let mounts = rt
+            .prepare_policy_mounts_for_sandbox("sb-gv-sp", &bundle, &pol, &mut extra_vfs_binds)
+            .expect("shared_posix gvisor bind");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0]["destination"], "/workspace");
+        assert_eq!(extra_vfs_binds.len(), 1);
+        assert_eq!(extra_vfs_binds[0].guest_mount_path, "/workspace");
+        assert!(!extra_vfs_binds[0].read_only);
+        assert_eq!(mgr.attached_sandbox_count("acme", "ws-gv-1"), 1);
+
+        // Verify `build_gvisor_oci_spec_json_with_options` emits `share=shared` annotation!
+        let spec = SandboxSpec {
+            image_ref: "rootfs://default".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let oci = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-sp",
+            &spec,
+            &pol,
+            &[],
+            GVisorNetworkMode::None,
+            512,
+            &GVisorSpecOverrides {
+                extra_mounts: mounts,
+                extra_vfs_binds,
+                ..GVisorSpecOverrides::default()
+            },
+        );
+        assert_eq!(
+            oci["annotations"]["dev.gvisor.spec.mount.ws.share"],
+            "shared"
+        );
+
+        let report = rt
+            .fork_volume("acme", "ws-gv-1", "ws-gv-branch", 64)
+            .expect("fork");
+        assert_eq!(report.target_volume_id, "ws-gv-branch");
+        assert!(rt.remove_volume("acme", "ws-gv-1").is_err());
+
+        mgr.release_sandbox("sb-gv-sp");
+        assert!(rt.remove_volume("acme", "ws-gv-1").expect("remove"));
+        assert!(
+            rt.remove_volume("acme", "ws-gv-branch")
+                .expect("remove branch")
+        );
+
+        pol.mounts[0].volume.as_mut().unwrap().driver = mabox_control::VolumeDriverKind::BlockUblk;
+        let mut ignored = Vec::new();
+        assert!(
+            rt.prepare_policy_mounts_for_sandbox("sb-gv-blk", &bundle, &pol, &mut ignored)
+                .is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1295,12 +1295,17 @@ pub struct AppleVzRuntime {
     evicted: HashMap<SandboxId, EvictedVzSandbox>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     secret_resolver: crate::secret_resolver::SecretResolver,
+    shared_posix_volumes: Arc<crate::shared_posix::SharedPosixVolumeManager>,
 }
 
 impl AppleVzRuntime {
     /// Creates a new Apple Virtualization.framework runtime.
     #[must_use]
     pub fn new(config: AppleVzRuntimeConfig) -> Self {
+        let shared_posix_volumes = crate::shared_posix::SharedPosixVolumeManager::shared_for_root(
+            config.work_dir.join("shared-posix"),
+            "vz-node",
+        );
         Self {
             config,
             resolved_helper_bin: None,
@@ -1308,7 +1313,40 @@ impl AppleVzRuntime {
             evicted: HashMap::new(),
             last_telemetry: HashMap::new(),
             secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
+            shared_posix_volumes,
         }
+    }
+
+    /// Removes a deleted co-located `SharedPosix` workspace on this host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::Policy`] if active sandboxes remain attached.
+    pub fn remove_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<bool, AppleVzRuntimeError> {
+        self.shared_posix_volumes
+            .delete_volume(tenant, volume_id)
+            .map_err(AppleVzRuntimeError::Policy)
+    }
+
+    /// Executes a live `CoW` fork of an active co-located `SharedPosix` workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::Policy`] on validation or fork failure.
+    pub fn fork_volume(
+        &self,
+        tenant: &str,
+        source_volume_id: &str,
+        target_volume_id: &str,
+        size_mib: u64,
+    ) -> Result<crate::shared_posix::SharedPosixForkReport, AppleVzRuntimeError> {
+        self.shared_posix_volumes
+            .fork_volume_live(tenant, source_volume_id, target_volume_id, size_mib)
+            .map_err(AppleVzRuntimeError::Policy)
     }
 
     /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
@@ -2472,7 +2510,10 @@ impl AppleVzRuntime {
         Ok((Some(handle), proxy_env, Some(ca_path)))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn prepare_host_shares(
+        &self,
+        sandbox_id: &str,
         sandbox_dir: &Path,
         policy: &SandboxPolicy,
     ) -> Result<PreparedVzMounts, AppleVzRuntimeError> {
@@ -2551,10 +2592,43 @@ impl AppleVzRuntime {
                     block_mounts.push((block_idx, mount.mount_path.clone(), read_only));
                 }
                 MountKind::Volume => {
-                    return Err(AppleVzRuntimeError::Policy(format!(
-                        "persistent volume mount {} is currently supported on Linux Firecracker microVMs",
-                        mount.name
-                    )));
+                    let Some(cfg) = mount.volume.as_ref() else {
+                        return Err(AppleVzRuntimeError::Policy(format!(
+                            "volume mount {} is missing volume configuration",
+                            mount.name
+                        )));
+                    };
+                    if mabox_control::is_colocated_shared_posix_mount(cfg) {
+                        let tenant = policy
+                            .labels
+                            .get("mabox.tenant")
+                            .map_or("default", String::as_str);
+                        let subpath = cfg.shared_posix.as_ref().and_then(|c| c.subpath.as_deref());
+                        let acquired = self
+                            .shared_posix_volumes
+                            .acquire_mount(
+                                tenant,
+                                &cfg.volume_id,
+                                sandbox_id,
+                                cfg.size_mib,
+                                cfg.epoch,
+                                subpath,
+                                cfg.forked_from.as_deref(),
+                            )
+                            .map_err(AppleVzRuntimeError::Policy)?;
+                        let read_only =
+                            mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                        shares.push(VzShareConfig {
+                            tag: format!("mabox_m{idx}"),
+                            host_path: acquired.host_path.display().to_string(),
+                            read_only,
+                        });
+                    } else {
+                        return Err(AppleVzRuntimeError::Policy(format!(
+                            "persistent volume mount {} is currently supported on Linux Firecracker microVMs",
+                            mount.name
+                        )));
+                    }
                 }
                 // Memory mounts are guest tmpfs; host-managed VFS mounts attach inside
                 // the Linux microVM over `GUEST_VFS_VSOCK_PORT` (`1028`, FUSE-over-vsock)
@@ -2766,7 +2840,7 @@ impl AppleVzRuntime {
                 data_disk_path: override_data_disk,
             }
         } else {
-            Self::prepare_host_shares(&sandbox_dir, policy)?
+            self.prepare_host_shares(id.as_str(), &sandbox_dir, policy)?
         };
 
         let attached_placeholder_vdb =
@@ -3965,6 +4039,7 @@ impl RuntimeControl for AppleVzRuntime {
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         self.config.macos_slot_coordinator.release_slot(id);
+        self.shared_posix_volumes.release_sandbox(id.as_str());
         if let Some(evicted) = self.evicted.remove(id) {
             remove_dir_async(&self.config.work_dir, &evicted.sandbox_dir);
             return Ok(());
@@ -4081,9 +4156,26 @@ fn build_guest_mount_script(
                     "mkdir -p {mp} && mount -t virtiofs {opts} {tag} {mp}"
                 ));
             }
+            MountKind::Volume => {
+                if mount
+                    .volume
+                    .as_ref()
+                    .is_some_and(mabox_control::is_colocated_shared_posix_mount)
+                {
+                    let mp = shell_single_quote(&mount.mount_path);
+                    let tag = format!("mabox_m{idx}");
+                    let opts = if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
+                        "-o ro"
+                    } else {
+                        ""
+                    };
+                    script_lines.push(format!(
+                        "mkdir -p {mp} && mount -t virtiofs {opts} {tag} {mp}"
+                    ));
+                }
+            }
             MountKind::Shadow
             | MountKind::Block
-            | MountKind::Volume
             | MountKind::ObjectStore
             | MountKind::OciImage
             | MountKind::VirtualFs => {}

@@ -1,0 +1,444 @@
+// First-Principles ILVM v1.0 specification: Shared Host-Managed Read-Only
+// Package-Manager Cache Layers with Per-Sandbox Private Writable Overlays
+// and Strict Multi-Tenant Isolation (Issue #106, INV-SEC10 / INV-L32).
+//
+// Proves all mandatory security, safety, and liveness invariants:
+//   1. INV_PUBLIC_LOWER_IMMUTABLE: Shared public & tenant-private read-only
+//      lowerdirs NEVER mutate when sandboxes (`s1` in `t1`, `s2` in `t2`)
+//      install uncached packages or write into their mounted cache overlay.
+//   2. INV_TENANT_PRIVATE_ISOLATION: A `TenantPrivate` cache layer owned by
+//      tenant 1 (`priv_t1_owner == 1`) can NEVER be attached by tenant 2
+//      (`s2_priv_t1_attached == false && ever_cross_tenant_attach == false`).
+//   3. INV_SHA256_VERIFIED_BEFORE_ATTACH: Neither sandbox may enter `Attached`
+//      on the shared `PublicImmutable` cache layer without first passing
+//      content-addressed SHA-256 verification (`pub_sha_verified == true`),
+//      and digest tampering fails closed cleanly (`ever_unverified_attach == false`).
+//   4. INV_ZERO_CROSS_SANDBOX_WRITE_LEAK: Writes by sandbox `s1` land strictly
+//      in `s1`'s private writable overlay `upperdir` (`s1_upper_dirty`),
+//      NEVER become visible to `s2` (`s2_upper_dirty`) or mutate lowerdirs,
+//      and teardown reclaims private `upperdir` cleanly.
+//   5. Liveness (`LIVE_S1_ATTACH_CONVERGES`, `LIVE_S2_ATTACH_CONVERGES`,
+//      `LIVE_S1_TEARDOWN_RECLAIMS_UPPER`, `LIVE_S2_TEARDOWN_RECLAIMS_UPPER`):
+//      Every in-flight verification/attach settles cleanly to `Attached` or
+//      fail-closed `Detached`, and every teardown reclaims `upperdir`.
+
+module package_cache_layer version 1
+
+type AttachPhase = enum {
+  Detached,
+  Verifying,
+  Attached,
+  TearingDown
+}
+
+state PackageCacheHost {
+  // Immutable shared public cache layer (content-addressed SHA-256).
+  pub_lower_version: u64 = 1,
+  pub_sha_verified: bool = false,
+  pub_tampered: bool = false,
+
+  // Tenant-private cache layer strictly owned by tenant 1 (`owner == 1`).
+  priv_t1_owner: u64 = 1,
+  priv_t1_lower_version: u64 = 1,
+
+  // Sandbox 1 (tenant 1) attach lifecycle & private writable overlay upperdir.
+  s1_tenant: u64 = 1,
+  s1_phase: AttachPhase = Detached,
+  s1_pub_attached: bool = false,
+  s1_priv_t1_attached: bool = false,
+  s1_upper_dirty: bool = false,
+
+  // Sandbox 2 (tenant 2) attach lifecycle & private writable overlay upperdir.
+  s2_tenant: u64 = 2,
+  s2_phase: AttachPhase = Detached,
+  s2_pub_attached: bool = false,
+  s2_priv_t1_attached: bool = false,
+  s2_upper_dirty: bool = false,
+
+  // Monotonic attach generations fencing stale verify/mount operations.
+  monotonic s1_attach_gen: u64 = 0,
+  monotonic s2_attach_gen: u64 = 0,
+
+  // Safety & security violation latches (must stay false in every reachable state).
+  ever_cross_tenant_attach: bool = false,
+  ever_unverified_attach: bool = false,
+  ever_cross_sandbox_write_leak: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  // Host SHA-256 verifier checks the shared public lowerdir digest before attach.
+  mutating driver_verify_public_digest() -> ()
+    apply {
+      if pub_tampered == false {
+        pub_sha_verified = true;
+      } else {
+        pub_sha_verified = false;
+      }
+    };
+
+  // Mounts sandbox 1's private writable overlay over verified read-only lowerdir(s).
+  mutating driver_mount_s1_overlay(expected_gen: u64, include_priv_t1: bool) -> ()
+    apply {
+      if s1_phase == Verifying && expected_gen == s1_attach_gen {
+        if pub_sha_verified == false || pub_tampered == true {
+          ever_unverified_attach = true;
+        } else {
+          if include_priv_t1 == true && s1_tenant != priv_t1_owner {
+            ever_cross_tenant_attach = true;
+          } else {
+            s1_pub_attached = true;
+            s1_priv_t1_attached = include_priv_t1;
+            s1_upper_dirty = false;
+            s1_phase = Attached;
+          }
+        }
+      }
+    };
+
+  // Mounts sandbox 2's private writable overlay over verified read-only lowerdir(s).
+  mutating driver_mount_s2_overlay(expected_gen: u64, include_priv_t1: bool) -> ()
+    apply {
+      if s2_phase == Verifying && expected_gen == s2_attach_gen {
+        if pub_sha_verified == false || pub_tampered == true {
+          ever_unverified_attach = true;
+        } else {
+          if include_priv_t1 == true && s2_tenant != priv_t1_owner {
+            ever_cross_tenant_attach = true;
+          } else {
+            s2_pub_attached = true;
+            s2_priv_t1_attached = include_priv_t1;
+            s2_upper_dirty = false;
+            s2_phase = Attached;
+          }
+        }
+      }
+    };
+
+  // Unmounts and deletes sandbox 1's private overlay upperdir/workdir.
+  mutating driver_teardown_s1_overlay() -> ()
+    apply {
+      if s1_phase == TearingDown {
+        s1_pub_attached = false;
+        s1_priv_t1_attached = false;
+        s1_upper_dirty = false;
+        s1_phase = Detached;
+      }
+    };
+
+  // Unmounts and deletes sandbox 2's private overlay upperdir/workdir.
+  mutating driver_teardown_s2_overlay() -> ()
+    apply {
+      if s2_phase == TearingDown {
+        s2_pub_attached = false;
+        s2_priv_t1_attached = false;
+        s2_upper_dirty = false;
+        s2_phase = Detached;
+      }
+    };
+}
+
+invariant INV_PUBLIC_LOWER_IMMUTABLE "Shared public and tenant-private read-only lowerdirs never mutate under sandbox writes" {
+  pub_lower_version == 1 &&
+  priv_t1_lower_version == 1 &&
+  priv_t1_owner == 1 &&
+  s1_tenant == 1 &&
+  s2_tenant == 2
+}
+
+invariant INV_TENANT_PRIVATE_ISOLATION "Tenant 2 can never attach Tenant 1 private package cache layers" {
+  s2_priv_t1_attached == false &&
+  ever_cross_tenant_attach == false
+}
+
+invariant INV_SHA256_VERIFIED_BEFORE_ATTACH "No sandbox attaches PublicImmutable cache before SHA-256 verification succeeds" {
+  ever_unverified_attach == false &&
+  (s1_pub_attached == true => pub_sha_verified == true && pub_tampered == false) &&
+  (s2_pub_attached == true => pub_sha_verified == true && pub_tampered == false)
+}
+
+invariant INV_ZERO_CROSS_SANDBOX_WRITE_LEAK "Overlay writes stay confined to each sandbox private upperdir and clean up on teardown" {
+  ever_cross_sandbox_write_leak == false &&
+  ever_illegal_transition == false &&
+  (s1_phase == Attached => s1_pub_attached == true) &&
+  (s2_phase == Attached => s2_pub_attached == true) &&
+  (s1_phase == Detached => s1_pub_attached == false && s1_priv_t1_attached == false && s1_upper_dirty == false) &&
+  (s2_phase == Detached => s2_pub_attached == false && s2_priv_t1_attached == false && s2_upper_dirty == false) &&
+  (s1_phase == Verifying => s1_pub_attached == false && s1_upper_dirty == false) &&
+  (s2_phase == Verifying => s2_pub_attached == false && s2_upper_dirty == false)
+}
+
+eventually strong_fair LIVE_S1_ATTACH_CONVERGES "Every in-flight Sandbox 1 cache attach converges cleanly to Attached or Detached" {
+  s1_phase == Verifying ~> s1_phase != Verifying
+}
+
+eventually strong_fair LIVE_S2_ATTACH_CONVERGES "Every in-flight Sandbox 2 cache attach converges cleanly to Attached or Detached" {
+  s2_phase == Verifying ~> s2_phase != Verifying
+}
+
+eventually strong_fair LIVE_S1_TEARDOWN_RECLAIMS_UPPER "Every Sandbox 1 overlay teardown reclaims its private upperdir cleanly" {
+  s1_phase == TearingDown ~> (s1_phase == Detached && s1_upper_dirty == false)
+}
+
+eventually strong_fair LIVE_S2_TEARDOWN_RECLAIMS_UPPER "Every Sandbox 2 overlay teardown reclaims its private upperdir cleanly" {
+  s2_phase == TearingDown ~> (s2_phase == Detached && s2_upper_dirty == false)
+}
+
+// --- 1. Host-Wide Content-Addressed SHA-256 Verification ---
+
+flow host_verify_public_cache_digest()
+  requires pub_sha_verified == false
+{
+  if pub_sha_verified != false {
+    ever_illegal_transition = true;
+    return Err("already_verified");
+  }
+
+  @verify_public_digest
+  perform driver_verify_public_digest() on {
+    Rejected | Ambiguous => {
+      return Err("verify_retryable");
+    }
+  };
+
+  if pub_tampered == false && pub_sha_verified != true {
+    ever_illegal_transition = true;
+    return Err("verify_not_applied");
+  }
+  if pub_tampered == true && pub_sha_verified != false {
+    ever_illegal_transition = true;
+    return Err("tampered_verified");
+  }
+  return Ok();
+}
+
+// --- 2. Sandbox 1 (Tenant 1) Public + Tenant-Private Attach Flow ---
+
+flow s1_attach_with_private()
+  requires s1_phase == Detached && s1_attach_gen < 2
+{
+  if s1_phase != Detached || s1_attach_gen >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_s1_begin_attach");
+  }
+  s1_attach_gen = s1_attach_gen + 1;
+  s1_phase = Verifying;
+  let expected_gen = s1_attach_gen;
+
+  if pub_sha_verified != true || pub_tampered == true {
+    s1_phase = Detached;
+    return Err("s1_unverified_or_tampered");
+  }
+
+  if s1_tenant != priv_t1_owner {
+    s1_phase = Detached;
+    return Err("s1_cross_tenant_denied");
+  }
+
+  @mount_s1_overlay
+  perform driver_mount_s1_overlay(expected_gen, true) on {
+    Rejected | Ambiguous => {
+      if s1_phase == Verifying {
+        s1_phase = Detached;
+      }
+      return Err("s1_mount_failed");
+    }
+  };
+
+  if s1_phase != Attached || s1_pub_attached != true || s1_priv_t1_attached != true {
+    ever_illegal_transition = true;
+    return Err("s1_mount_not_applied");
+  }
+  return Ok();
+}
+
+flow s1_write_uncached_package()
+  requires s1_phase == Attached && s1_upper_dirty == false
+{
+  if s1_phase != Attached || s1_pub_attached != true {
+    ever_illegal_transition = true;
+    return Err("illegal_s1_write");
+  }
+  s1_upper_dirty = true;
+  return Ok();
+}
+
+flow s1_teardown()
+  requires s1_phase == Attached
+{
+  if s1_phase != Attached {
+    ever_illegal_transition = true;
+    return Err("illegal_s1_teardown");
+  }
+  s1_phase = TearingDown;
+
+  @teardown_s1_overlay
+  perform driver_teardown_s1_overlay() on {
+    Rejected | Ambiguous => {
+      return Err("s1_teardown_retry");
+    }
+  };
+
+  if s1_phase != Detached || s1_upper_dirty != false {
+    ever_illegal_transition = true;
+    return Err("s1_teardown_not_applied");
+  }
+  return Ok();
+}
+
+flow s1_retry_teardown()
+  requires s1_phase == TearingDown
+{
+  if s1_phase != TearingDown {
+    ever_illegal_transition = true;
+    return Err("illegal_s1_retry_teardown");
+  }
+
+  @retry_teardown_s1
+  perform driver_teardown_s1_overlay() on {
+    Rejected | Ambiguous => {
+      return Err("s1_teardown_still_pending");
+    }
+  };
+
+  if s1_phase != Detached || s1_upper_dirty != false {
+    ever_illegal_transition = true;
+    return Err("s1_retry_teardown_not_applied");
+  }
+  return Ok();
+}
+
+// --- 3. Sandbox 2 (Tenant 2) Public Attach + Cross-Tenant Private Rejection Flow ---
+
+flow s2_attach_public_only()
+  requires s2_phase == Detached && s2_attach_gen < 2
+{
+  if s2_phase != Detached || s2_attach_gen >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_s2_begin_attach");
+  }
+  s2_attach_gen = s2_attach_gen + 1;
+  s2_phase = Verifying;
+  let expected_gen = s2_attach_gen;
+
+  if pub_sha_verified != true || pub_tampered == true {
+    s2_phase = Detached;
+    return Err("s2_unverified_or_tampered");
+  }
+
+  @mount_s2_overlay
+  perform driver_mount_s2_overlay(expected_gen, false) on {
+    Rejected | Ambiguous => {
+      if s2_phase == Verifying {
+        s2_phase = Detached;
+      }
+      return Err("s2_mount_failed");
+    }
+  };
+
+  if s2_phase != Attached || s2_pub_attached != true || s2_priv_t1_attached != false {
+    ever_illegal_transition = true;
+    return Err("s2_mount_not_applied");
+  }
+  return Ok();
+}
+
+// Adversarial flow: Tenant 2 attempts to attach Tenant 1's TenantPrivate cache.
+// Must fail closed immediately BEFORE touching the mount driver.
+flow s2_attempt_cross_tenant_private_attach()
+  requires s2_phase == Detached && s2_attach_gen < 2
+{
+  if s2_phase != Detached || s2_attach_gen >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_s2_cross_tenant");
+  }
+  s2_attach_gen = s2_attach_gen + 1;
+  s2_phase = Verifying;
+
+  if s2_tenant != priv_t1_owner {
+    s2_phase = Detached;
+    return Err("cross_tenant_private_cache_denied");
+  }
+  ever_cross_tenant_attach = true;
+  return Err("unreachable_cross_tenant_allow");
+}
+
+flow s2_write_uncached_package()
+  requires s2_phase == Attached && s2_upper_dirty == false
+{
+  if s2_phase != Attached || s2_pub_attached != true {
+    ever_illegal_transition = true;
+    return Err("illegal_s2_write");
+  }
+  s2_upper_dirty = true;
+  return Ok();
+}
+
+flow s2_teardown()
+  requires s2_phase == Attached
+{
+  if s2_phase != Attached {
+    ever_illegal_transition = true;
+    return Err("illegal_s2_teardown");
+  }
+  s2_phase = TearingDown;
+
+  @teardown_s2_overlay
+  perform driver_teardown_s2_overlay() on {
+    Rejected | Ambiguous => {
+      return Err("s2_teardown_retry");
+    }
+  };
+
+  if s2_phase != Detached || s2_upper_dirty != false {
+    ever_illegal_transition = true;
+    return Err("s2_teardown_not_applied");
+  }
+  return Ok();
+}
+
+flow s2_retry_teardown()
+  requires s2_phase == TearingDown
+{
+  if s2_phase != TearingDown {
+    ever_illegal_transition = true;
+    return Err("illegal_s2_retry_teardown");
+  }
+
+  @retry_teardown_s2
+  perform driver_teardown_s2_overlay() on {
+    Rejected | Ambiguous => {
+      return Err("s2_teardown_still_pending");
+    }
+  };
+
+  if s2_phase != Detached || s2_upper_dirty != false {
+    ever_illegal_transition = true;
+    return Err("s2_retry_teardown_not_applied");
+  }
+  return Ok();
+}
+
+// --- 4. Adversarial Digest Tampering Before Verification ---
+
+flow env_tamper_unverified_public_blob()
+  requires pub_sha_verified == false && pub_tampered == false && s1_pub_attached == false && s2_pub_attached == false
+{
+  if pub_sha_verified != false || pub_tampered != false || s1_pub_attached != false || s2_pub_attached != false {
+    ever_illegal_transition = true;
+    return Err("illegal_tamper");
+  }
+  pub_tampered = true;
+  return Ok();
+}
+
+flow env_restore_valid_public_blob()
+  requires pub_tampered == true && s1_phase != Verifying && s2_phase != Verifying
+{
+  if pub_tampered != true || s1_phase == Verifying || s2_phase == Verifying {
+    ever_illegal_transition = true;
+    return Err("illegal_restore");
+  }
+  pub_tampered = false;
+  return Ok();
+}

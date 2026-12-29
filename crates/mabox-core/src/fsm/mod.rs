@@ -24,6 +24,7 @@ pub mod guest_vfs;
 pub mod live_migration;
 pub mod mesh;
 pub mod node;
+pub mod package_cache;
 pub mod persistence;
 pub mod pg_notify;
 pub mod policy;

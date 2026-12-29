@@ -73,6 +73,7 @@ pub mod live_migration;
 mod local;
 pub mod metrics;
 pub mod otlp_receiver;
+pub mod package_cache;
 pub mod peer_server;
 pub mod preemption;
 pub mod private_mesh;
@@ -7180,12 +7181,16 @@ impl FirecrackerRuntime {
             }
         }
         let mut normalized_policy = policy.clone();
+        for layer in &normalized_policy.resolved_package_caches {
+            layer.apply_env_defaults(&mut normalized_policy.template_env);
+        }
         normalized_policy.ensure_secret_placeholders();
         let tenant = normalized_policy
             .labels
             .get("mabox.tenant")
             .map(String::as_str);
         let may_use_pmem = normalized_policy.resolved_harness.is_some()
+            || !normalized_policy.resolved_package_caches.is_empty()
             || normalized_policy.mounts.iter().any(|m| {
                 matches!(
                     m.kind,
@@ -10830,7 +10835,11 @@ impl FirecrackerRuntime {
         }) || normalized_policy
             .resolved_harness
             .as_ref()
-            .is_some_and(|h| h.artifact_ref.starts_with("oci://"));
+            .is_some_and(|h| h.artifact_ref.starts_with("oci://"))
+            || normalized_policy
+                .resolved_package_caches
+                .iter()
+                .any(|c| c.artifact_ref.starts_with("oci://"));
         let restored_vfs_pmem_slab =
             if has_vfs_mounts && self.supports_virtio_pmem_dax_for_kernel(&settings.kernel_image) {
                 let tenant = normalized_policy
@@ -10859,6 +10868,11 @@ impl FirecrackerRuntime {
                 {
                     prior_pmem += 1;
                 }
+                prior_pmem += normalized_policy
+                    .resolved_package_caches
+                    .iter()
+                    .filter(|c| !c.artifact_ref.starts_with("oci://"))
+                    .count();
                 let guest_dev = storage_mounts::virtio_pmem_device_name(prior_pmem);
                 storage_mounts::ensure_vfs_pmem_slab_file(&sandbox_dir, tenant, guest_dev).ok()
             } else {

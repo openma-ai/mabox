@@ -5016,6 +5016,11 @@ fn register_dispatch_peer_hints(
     if let Some(Ok(digest)) = mabox_storage::parse_cas_ref(&request.spec.image_ref) {
         hints.register_blob_peers(&digest, &request.peer_hints);
     }
+    for cache in &request.spec.policy.resolved_package_caches {
+        if let Some(Ok(digest)) = mabox_storage::parse_cas_ref(&cache.artifact_ref) {
+            hints.register_blob_peers(&digest, &request.peer_hints);
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]

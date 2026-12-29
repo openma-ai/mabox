@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "module": "package_cache_layer",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-29T09:30:00Z",
+  "updated_at_utc": "2026-12-29T09:30:00Z",
+  "spec_path": "formal/ilvm/package_cache_layer.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/package_cache.rs",
+  "paper_tracks": ["ilvm", "storage", "security"],
+  "issue": 106,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-SEC10 (INV_PUBLIC_LOWER_IMMUTABLE)",
+      "INV-SEC10 (INV_TENANT_PRIVATE_ISOLATION)",
+      "INV-SEC10 (INV_SHA256_VERIFIED_BEFORE_ATTACH)",
+      "INV-SEC10 (INV_ZERO_CROSS_SANDBOX_WRITE_LEAK)"
+    ],
+    "liveness": [
+      "INV-L32 (LIVE_S1_ATTACH_CONVERGES)",
+      "INV-L32 (LIVE_S2_ATTACH_CONVERGES)",
+      "INV-L32 (LIVE_S1_TEARDOWN_RECLAIMS_UPPER)",
+      "INV-L32 (LIVE_S2_TEARDOWN_RECLAIMS_UPPER)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 518,
+    "edges_explored": 2103,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "mount_s1_overlay",
+      "mount_s2_overlay",
+      "retry_teardown_s1",
+      "retry_teardown_s2",
+      "teardown_s1_overlay",
+      "teardown_s2_overlay",
+      "verify_public_digest"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 26,
+      "total": 26
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "BUG-106-ILVM-01",
+      "summary": "Inlining SHA-256 verification inside sandbox attach flows allowed optimistic Ambiguous/skip mutations to silently fall back to Detached without flagging unapplied driver effects; separating host_verify_public_cache_digest with explicit post-effect verification achieved 26/26 (100%) mutant kill.",
+      "caught_by": "INV_ZERO_CROSS_SANDBOX_WRITE_LEAK"
+    }
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/package_cache_layer.ilvm --mutate && cargo test -p mabox-core package_cache --locked && python3 scripts/check_fvdd.py"
+}

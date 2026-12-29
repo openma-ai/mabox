@@ -94,9 +94,11 @@ pub fn sanitize_policy_for_service_promotion(
         prod.isolation.min_class = source_min;
     }
 
-    // Strip development harness & host-local Shadow mounts unconditionally.
+    // Strip development harness, package caches & host-local Shadow mounts unconditionally.
     prod.harness = None;
     prod.resolved_harness = None;
+    prod.package_caches.clear();
+    prod.resolved_package_caches.clear();
     prod.mounts.retain(|m| m.kind != MountKind::Shadow);
     prod.ephemeral = false;
     prod.lazy_compute = false;
@@ -2798,9 +2800,19 @@ mod tests {
             .is_err()
         );
 
-        // 4. Policy sanitization strips dev harness & Shadow mounts and forbids silent downgrade.
+        // 4. Policy sanitization strips dev harness, package caches & Shadow mounts and forbids silent downgrade.
         let mut dev_policy = SandboxPolicy {
             harness: Some("codex@1.0".to_owned()),
+            package_caches: vec!["python-uv@1.0".to_owned()],
+            resolved_package_caches: vec![crate::ResolvedPackageCacheLayer {
+                cache_ref: "python-uv@1.0".to_owned(),
+                ecosystem: crate::PackageCacheEcosystem::Uv,
+                scope: crate::PackageCacheScope::PublicImmutable,
+                artifact_ref: format!("cas://{}", "a".repeat(64)),
+                sha256: Some("a".repeat(64)),
+                mount_path: "/.mabox/pkg-cache/uv".to_owned(),
+                env_defaults: BTreeMap::new(),
+            }],
             ephemeral: true,
             lazy_compute: true,
             ..SandboxPolicy::default()
@@ -2823,6 +2835,8 @@ mod tests {
             sanitize_policy_for_service_promotion(&dev_policy, None).expect("sanitize dev policy");
         assert!(sanitized.harness.is_none());
         assert!(sanitized.resolved_harness.is_none());
+        assert_eq!(sanitized.package_caches, Vec::<String>::new());
+        assert_eq!(sanitized.resolved_package_caches, Vec::new());
         assert_eq!(sanitized.mounts.len(), 0);
         assert!(!sanitized.ephemeral);
         assert!(!sanitized.lazy_compute);

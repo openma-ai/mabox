@@ -5016,6 +5016,11 @@ fn register_dispatch_peer_hints(
     if let Some(Ok(digest)) = mabox_storage::parse_cas_ref(&request.spec.image_ref) {
         hints.register_blob_peers(&digest, &request.peer_hints);
     }
+    for cache in &request.spec.policy.resolved_package_caches {
+        if let Some(Ok(digest)) = mabox_storage::parse_cas_ref(&cache.artifact_ref) {
+            hints.register_blob_peers(&digest, &request.peer_hints);
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -12989,5 +12994,53 @@ mod tests {
                 assert!(sub.try_recv().unwrap().is_none());
             }
         }
+    }
+
+    #[test]
+    fn register_dispatch_peer_hints_indexes_package_cache_cas_blobs() {
+        use mabox_control::{PackageCacheEcosystem, PackageCacheScope, ResolvedPackageCacheLayer};
+        use mabox_storage::{Digest, PeerHintDirectory, format_cas_ref};
+
+        let hints = PeerHintDirectory::default();
+        let digest = Digest::from_bytes(b"package-cache-tarball");
+        let mut policy = SandboxPolicy::default();
+        policy
+            .resolved_package_caches
+            .push(ResolvedPackageCacheLayer {
+                cache_ref: "python-uv@1.0.0".to_owned(),
+                ecosystem: PackageCacheEcosystem::Uv,
+                scope: PackageCacheScope::PublicImmutable,
+                artifact_ref: format_cas_ref(&digest),
+                sha256: Some(digest.as_str().to_owned()),
+                mount_path: "/.mabox/pkg-cache/uv".to_owned(),
+                env_defaults: std::collections::BTreeMap::new(),
+            });
+        let request = NodeApplyRequest {
+            command: NodeCommand {
+                operation_id: "op-pkg-hint".to_owned(),
+                sandbox: "sb-pkg-hint".to_owned(),
+                generation: 1,
+                fence_token: 1,
+                kind: NodeCommandKind::Start,
+            },
+            spec: NodeSpec {
+                image_ref: "/rootfs.ext4".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                disk_size_mib: None,
+                lease_ttl_ms: None,
+                hard_ttl_ms: None,
+                renewal_window_ms: 10_000,
+                policy,
+            },
+            peer_hints: vec!["http://10.0.0.9:9090".to_owned()],
+            local_only_checkpoint: false,
+            eager_peer_handoff: false,
+        };
+        super::register_dispatch_peer_hints(&hints, &request, &ProfileCatalog::default());
+        assert_eq!(
+            hints.peers_for_blob(&digest),
+            vec!["http://10.0.0.9:9090".to_owned()]
+        );
     }
 }

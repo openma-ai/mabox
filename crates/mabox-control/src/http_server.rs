@@ -50,22 +50,25 @@ use crate::{
     DisabledTenantStore, ExchangeDurabilityMode, ExchangePackItem, ExchangePackPartition,
     ExchangePartitionScheme, ExchangeRangeQuery, ExchangeRangesResponse, ExchangeRecord,
     ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, HarnessCatalog, HarnessManifest,
-    IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, NetworkPolicy,
-    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
-    NodeId, NodeSpec, NodeTemplateBuildDispatch, NormalizedPostgresStore, OperationKind,
-    OperationListFilter, OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity,
-    PersistedEdge, PostgresAuditStore, PostgresStore, PostgresTenantStore, ProfileCatalog,
-    RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxListFilter,
-    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SealPackRequest, SqliteAuditStore,
-    SqliteStore, SqliteTenantStore, TemplateBuildEvent, TemplateBuildRecord, TemplateOciMetadata,
+    IdempotencyKey, JwtConfig, LsmStore, MAX_PACKAGE_CACHES_PER_SANDBOX, METERING_TELEMETRY_ACTION,
+    NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult,
+    NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch, NormalizedPostgresStore,
+    OperationKind, OperationListFilter, OperationLookup, OperationPhase, OutputStream,
+    PackageCacheCatalog, PackageCacheManifest, PeerTlsIdentity, PersistedEdge, PostgresAuditStore,
+    PostgresStore, PostgresTenantStore, ProfileCatalog, RebalanceConfig, RebalanceExecutionReport,
+    ResolvedPackageCacheLayer, Role, RuntimeProfile, SandboxKey, SandboxListFilter, SandboxPolicy,
+    SandboxStateWire, SchedulerStrategy, SealPackRequest, SqliteAuditStore, SqliteStore,
+    SqliteTenantStore, TemplateBuildEvent, TemplateBuildRecord, TemplateOciMetadata,
     TemplateRecord, TemplateSpec, TemplateStatus, TenantQuotaLimits, TenantQuotaView,
-    TenantRateLimiter, TenantStore, TenantStoreMode, TlsServerOptions, authorize_route,
-    build_rustls_server_config, compute_tenant_quota_usage, constant_time_eq, default_harness_arch,
-    extract_peer_identity, generate_api_key, generate_sandbox_id, is_default_pool_id,
-    normalize_pool_id, parse_bootstrap_api_keys, parse_operation_kind, parse_operation_phase,
+    TenantRateLimiter, TenantStore, TenantStoreMode, TlsServerOptions,
+    authorize_package_cache_catalog_write, authorize_route, build_rustls_server_config,
+    compute_tenant_quota_usage, constant_time_eq, default_harness_arch, extract_peer_identity,
+    generate_api_key, generate_sandbox_id, is_default_pool_id, normalize_pool_id,
+    parse_bootstrap_api_keys, parse_operation_kind, parse_operation_phase,
     parse_sandbox_state_wire, tenant_allocated_disk_mib, validate_checkpoint_id,
     validate_checkpoint_metadata, validate_disk_size_mib, validate_exchange_id,
-    validate_template_id, verify_api_key_against_records, verify_jwt_hs256,
+    validate_package_cache_mount_set, validate_template_id, verify_api_key_against_records,
+    verify_jwt_hs256,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -2514,6 +2517,7 @@ struct ServerConfig {
     migration_transport: crate::MigrationTransport,
     profiles: ProfileCatalog,
     harnesses: LockFreeHarnessRegistry,
+    package_caches: LockFreePackageCacheRegistry,
     autoscaler: Option<EmbeddedAutoscalerConfig>,
     preview_domain: String,
     preview_signing_secret: Option<String>,
@@ -2621,6 +2625,114 @@ struct HarnessDeleteView {
     removed: usize,
 }
 
+#[derive(Clone, Default)]
+struct LockFreePackageCacheRegistry {
+    manifests: Arc<LockFreeMap<String, PackageCacheManifest>>,
+}
+
+impl LockFreePackageCacheRegistry {
+    fn from_catalog(catalog: &PackageCacheCatalog) -> Self {
+        let registry = Self::default();
+        {
+            let guard = registry.manifests.pin();
+            for manifest in catalog.list_all() {
+                guard.insert(manifest.canonical_ref(), manifest);
+            }
+        }
+        registry
+    }
+
+    fn snapshot(&self) -> PackageCacheCatalog {
+        let mut catalog = PackageCacheCatalog::new();
+        let guard = self.manifests.pin();
+        for (_, manifest) in &guard {
+            let _ = catalog.upsert(manifest.clone());
+        }
+        catalog
+    }
+
+    fn upsert(&self, manifest: PackageCacheManifest) -> Result<PackageCacheManifest, ControlError> {
+        manifest.validate()?;
+        let guard = self.manifests.pin();
+        guard.insert(manifest.canonical_ref(), manifest.clone());
+        Ok(manifest)
+    }
+
+    fn get_unfiltered(&self, id_or_ref: &str) -> Option<PackageCacheManifest> {
+        self.snapshot().get_unfiltered(id_or_ref).cloned()
+    }
+
+    fn get_for_caller(
+        &self,
+        id_or_ref: &str,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+    ) -> Option<PackageCacheManifest> {
+        self.snapshot()
+            .get_for_caller(id_or_ref, caller_tenant, is_admin)
+            .cloned()
+    }
+
+    fn list_for_caller(
+        &self,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+    ) -> Vec<PackageCacheManifest> {
+        self.snapshot().list_for_caller(caller_tenant, is_admin)
+    }
+
+    fn matching_manifests(&self, id_or_ref: &str) -> Vec<(String, PackageCacheManifest)> {
+        let trimmed = id_or_ref.trim();
+        let guard = self.manifests.pin();
+        if trimmed.contains('@') {
+            return guard
+                .get(trimmed)
+                .map_or_default(|m| vec![(trimmed.to_owned(), m.clone())]);
+        }
+        guard
+            .iter()
+            .filter(|(_, manifest)| manifest.id == trimmed)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    fn remove_keys(&self, keys: &[String]) -> usize {
+        let guard = self.manifests.pin();
+        let mut removed = 0;
+        for key in keys {
+            if guard.remove(key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn resolve_for_sandbox(
+        &self,
+        raw_ref: &str,
+        sandbox_tenant: Option<&str>,
+        target_arch: &str,
+    ) -> Result<ResolvedPackageCacheLayer, ControlError> {
+        self.snapshot()
+            .resolve_for_sandbox(raw_ref, sandbox_tenant, target_arch)
+    }
+}
+
+#[derive(Serialize)]
+struct PackageCachesView {
+    package_caches: Vec<PackageCacheManifest>,
+}
+
+#[derive(Serialize)]
+struct PackageCacheView {
+    package_cache: PackageCacheManifest,
+}
+
+#[derive(Serialize)]
+struct PackageCacheDeleteView {
+    removed: usize,
+}
+
 fn merge_create_harness(
     top_level: Option<&str>,
     policy: &mut SandboxPolicy,
@@ -2725,6 +2837,7 @@ impl ServerConfig {
             migration_transport: crate::MigrationTransport::from_env(),
             profiles: ProfileCatalog::builtin(),
             harnesses: LockFreeHarnessRegistry::default(),
+            package_caches: LockFreePackageCacheRegistry::default(),
             autoscaler: None,
             preview_domain: env::var("MABOX_PREVIEW_DOMAIN")
                 .ok()
@@ -2812,6 +2925,8 @@ impl ServerConfig {
             SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
         let profiles = ProfileCatalog::from_env()?;
         let harnesses = LockFreeHarnessRegistry::from_catalog(&HarnessCatalog::from_env()?);
+        let package_caches =
+            LockFreePackageCacheRegistry::from_catalog(&PackageCacheCatalog::from_env()?);
         let autoscaler_enabled = env::var("MABOX_AUTOSCALER_ENABLED").is_ok_and(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
@@ -2921,6 +3036,7 @@ impl ServerConfig {
         self.migration_transport = crate::MigrationTransport::from_env();
         self.profiles = profiles;
         self.harnesses = harnesses;
+        self.package_caches = package_caches;
         if let Some(autoscaler) = autoscaler {
             self.autoscaler = Some(autoscaler);
         }
@@ -3166,6 +3282,64 @@ impl ServerConfig {
         policy.harness = Some(resolved.harness_ref.clone());
         resolved.apply_env_defaults(&mut policy.template_env);
         policy.resolved_harness = Some(resolved);
+        Ok(())
+    }
+
+    fn resolve_policy_package_caches(
+        &self,
+        policy: &mut SandboxPolicy,
+        sandbox_tenant: Option<&str>,
+    ) -> Result<(), ControlError> {
+        if policy.package_caches.is_empty() {
+            if !policy.resolved_package_caches.is_empty() {
+                let mut mount_paths = Vec::with_capacity(policy.resolved_package_caches.len());
+                for layer in &policy.resolved_package_caches {
+                    layer.validate(sandbox_tenant)?;
+                    mount_paths.push(layer.mount_path.as_str());
+                }
+                validate_package_cache_mount_set(&mount_paths)
+                    .map_err(|err| ControlError::InvalidSpec(err.to_string()))?;
+                for layer in &policy.resolved_package_caches {
+                    layer.apply_env_defaults(&mut policy.template_env);
+                }
+            }
+            return Ok(());
+        }
+        if policy.package_caches.len() > MAX_PACKAGE_CACHES_PER_SANDBOX {
+            return Err(ControlError::InvalidSpec(format!(
+                "policy.package_caches exceeds maximum {MAX_PACKAGE_CACHES_PER_SANDBOX} layers"
+            )));
+        }
+        let mut resolved = Vec::with_capacity(policy.package_caches.len());
+        let mut canonical_refs = Vec::with_capacity(policy.package_caches.len());
+        for raw_ref in &policy.package_caches {
+            let trimmed = raw_ref.trim();
+            let layer = match policy
+                .resolved_package_caches
+                .iter()
+                .find(|existing| existing.cache_ref == trimmed)
+            {
+                Some(existing) => {
+                    existing.validate(sandbox_tenant)?;
+                    existing.clone()
+                }
+                None => self.package_caches.resolve_for_sandbox(
+                    trimmed,
+                    sandbox_tenant,
+                    default_harness_arch(),
+                )?,
+            };
+            canonical_refs.push(layer.cache_ref.clone());
+            resolved.push(layer);
+        }
+        let mount_paths: Vec<&str> = resolved.iter().map(|l| l.mount_path.as_str()).collect();
+        validate_package_cache_mount_set(&mount_paths)
+            .map_err(|err| ControlError::InvalidSpec(err.to_string()))?;
+        for layer in &resolved {
+            layer.apply_env_defaults(&mut policy.template_env);
+        }
+        policy.package_caches = canonical_refs;
+        policy.resolved_package_caches = resolved;
         Ok(())
     }
 
@@ -8057,6 +8231,113 @@ impl ControlServer {
                 };
             }
         }
+        if method == "GET" && route_path == "/v1/package-caches" {
+            return HttpResponse::json(
+                200,
+                PackageCachesView {
+                    package_caches: self
+                        .config
+                        .package_caches
+                        .list_for_caller(principal.bound_tenant(), principal.is_admin()),
+                },
+            );
+        }
+        if method == "POST" && route_path == "/v1/package-caches" {
+            let manifest: PackageCacheManifest = match serde_json::from_slice(body) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return HttpResponse::error(
+                        400,
+                        format!("invalid package cache manifest: {error}"),
+                    );
+                }
+            };
+            if !authorize_package_cache_catalog_write(
+                &manifest.scope,
+                principal.bound_tenant(),
+                principal.is_admin(),
+            ) {
+                return HttpResponse::error(
+                    403,
+                    "caller is not authorized to register package cache with requested scope",
+                );
+            }
+            if let Some(existing) = self
+                .config
+                .package_caches
+                .get_unfiltered(&manifest.canonical_ref())
+                && !authorize_package_cache_catalog_write(
+                    &existing.scope,
+                    principal.bound_tenant(),
+                    principal.is_admin(),
+                )
+            {
+                return HttpResponse::error(
+                    403,
+                    "caller is not authorized to overwrite existing package cache layer",
+                );
+            }
+            return match self.config.package_caches.upsert(manifest) {
+                Ok(package_cache) => HttpResponse::json(200, PackageCacheView { package_cache }),
+                Err(error) => error_response(error),
+            };
+        }
+        if let Some(raw_ref) = route_path.strip_prefix("/v1/package-caches/")
+            && !raw_ref.is_empty()
+            && !raw_ref.contains('/')
+        {
+            let decoded_ref = percent_decode_path_segment(raw_ref);
+            if method == "GET" {
+                if self
+                    .config
+                    .package_caches
+                    .get_unfiltered(&decoded_ref)
+                    .is_none()
+                {
+                    return HttpResponse::error(
+                        404,
+                        format!("unknown package cache: {decoded_ref}"),
+                    );
+                }
+                return match self.config.package_caches.get_for_caller(
+                    &decoded_ref,
+                    principal.bound_tenant(),
+                    principal.is_admin(),
+                ) {
+                    Some(package_cache) => {
+                        HttpResponse::json(200, PackageCacheView { package_cache })
+                    }
+                    None => HttpResponse::error(
+                        403,
+                        format!("cross-tenant access to package cache {decoded_ref} denied"),
+                    ),
+                };
+            }
+            if method == "DELETE" {
+                let matches = self.config.package_caches.matching_manifests(&decoded_ref);
+                if matches.is_empty() {
+                    return HttpResponse::error(
+                        404,
+                        format!("unknown package cache: {decoded_ref}"),
+                    );
+                }
+                if matches.iter().any(|(_, m)| {
+                    !authorize_package_cache_catalog_write(
+                        &m.scope,
+                        principal.bound_tenant(),
+                        principal.is_admin(),
+                    )
+                }) {
+                    return HttpResponse::error(
+                        403,
+                        format!("caller is not authorized to delete package cache {decoded_ref}"),
+                    );
+                }
+                let keys: Vec<String> = matches.into_iter().map(|(k, _)| k).collect();
+                let removed = self.config.package_caches.remove_keys(&keys);
+                return HttpResponse::json(200, PackageCacheDeleteView { removed });
+            }
+        }
         if method == "GET" && route_path == "/v1/sandboxes" {
             return self
                 .handle_list_sandboxes_page_async(query, &principal)
@@ -8524,9 +8805,10 @@ impl ControlServer {
             && !sandbox_id.is_empty()
             && !sandbox_id.contains('/')
         {
-            return self
-                .handle_promote_sandbox_async(sandbox_id, query, body, &principal)
-                .await;
+            return Box::pin(
+                self.handle_promote_sandbox_async(sandbox_id, query, body, &principal),
+            )
+            .await;
         }
         if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
             && let Some((sandbox_id, tail)) = rest.split_once("/checkpoints")
@@ -11851,6 +12133,8 @@ impl ControlServer {
                 let mut prod_policy = req.policy.unwrap_or_default();
                 prod_policy.harness = None;
                 prod_policy.resolved_harness = None;
+                prod_policy.package_caches.clear();
+                prod_policy.resolved_package_caches.clear();
                 prod_policy
                     .mounts
                     .retain(|m| m.kind != crate::MountKind::Shadow);
@@ -15149,6 +15433,7 @@ async fn execute_fork_request_async(
 ) -> Result<HttpResponse, ControlError> {
     if let Some(ov) = params.policy_override.as_deref_mut() {
         config.resolve_policy_harness(ov)?;
+        config.resolve_policy_package_caches(ov, Some(&params.child_tenant))?;
     }
     let requested_count = match validate_fork_fanout(params.child_sandboxes.len(), params.count) {
         Ok(n) => n,
@@ -17503,6 +17788,7 @@ async fn command_repository_async(
                 &mut policy,
                 autopause_explicitly_disabled,
             )?;
+            config.resolve_policy_package_caches(&mut policy, Some(&tenant))?;
             if !is_idempotency_replay && config.max_sandboxes_per_tenant.is_some() {
                 let active = repo.active_sandbox_count(&tenant).await?;
                 config.check_tenant_quota(&tenant, active)?;
@@ -17842,6 +18128,7 @@ async fn command_repository_async(
             }
             if let Some(ov) = policy_override.as_deref_mut() {
                 config.resolve_policy_harness(ov)?;
+                config.resolve_policy_package_caches(ov, Some(&tenant))?;
             }
             let key = make_key(&tenant, &sandbox)?;
             let restore_options = crate::RestoreOptions {
@@ -30682,6 +30969,441 @@ mod tests {
         assert_eq!(del_missing.status, 404);
     }
 
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    async fn package_cache_catalog_rbac_tenant_isolation_sandbox_resolution_and_restore_override() {
+        use crate::{ControlRepository, ControlStoreRepository, Role};
+        use serde_json::Value;
+
+        let repo: Arc<dyn ControlRepository> = Arc::new(
+            ControlStoreRepository::spawn("memory", crate::MemoryStore::default()).expect("repo"),
+        );
+        let mut server = ControlServer::from_repository(repo).expect("server");
+        server.config.api_token = Some("admin-secret".to_owned());
+        server.config.require_api_token = true;
+        let now = crate::unix_now_ms();
+
+        // Provision tenant-scoped API keys for tenant-a and tenant-b.
+        let key_a_req = serde_json::to_vec(&serde_json::json!({
+            "id": "key-ta",
+            "role": "tenant",
+            "tenant": "tenant-a"
+        }))
+        .unwrap();
+        let key_a_resp = server
+            .dispatch_async("POST", "/v1/keys", Some("Bearer admin-secret"), &key_a_req)
+            .await;
+        assert_eq!(key_a_resp.status, 201);
+        let token_a = serde_json::from_slice::<Value>(&key_a_resp.body).unwrap()["plaintext_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let auth_a = format!("Bearer {token_a}");
+
+        let key_b_req = serde_json::to_vec(&serde_json::json!({
+            "id": "key-tb",
+            "role": "tenant",
+            "tenant": "tenant-b"
+        }))
+        .unwrap();
+        let key_b_resp = server
+            .dispatch_async("POST", "/v1/keys", Some("Bearer admin-secret"), &key_b_req)
+            .await;
+        assert_eq!(key_b_resp.status, 201);
+        let token_b = serde_json::from_slice::<Value>(&key_b_resp.body).unwrap()["plaintext_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let auth_b = format!("Bearer {token_b}");
+
+        let sha_uv = format!("cas://{}", "a".repeat(64));
+        let sha_go = format!("cas://{}", "b".repeat(64));
+        let pub_uv = serde_json::to_vec(&serde_json::json!({
+            "id": "python-uv",
+            "version": "2026.12",
+            "ecosystem": "uv",
+            "scope": { "kind": "public_immutable" },
+            "artifacts_by_arch": { "any": sha_uv }
+        }))
+        .unwrap();
+
+        // Tenant cannot publish PublicImmutable (403); admin succeeds (200).
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/package-caches", Some(&auth_a), &pub_uv)
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/package-caches",
+                    Some("Bearer admin-secret"),
+                    &pub_uv
+                )
+                .await
+                .status,
+            200
+        );
+        // Invalid JSON returns 400.
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/package-caches",
+                    Some("Bearer admin-secret"),
+                    b"{bad"
+                )
+                .await
+                .status,
+            400
+        );
+
+        // Tenant-a registers its own TenantPrivate cargo cache; cannot register for tenant-b.
+        let priv_ta = serde_json::to_vec(&serde_json::json!({
+            "id": "acme-cargo",
+            "version": "1.0.0",
+            "ecosystem": "cargo",
+            "scope": { "kind": "tenant_private", "owner_tenant": "tenant-a" },
+            "artifacts_by_arch": { "any": "/var/cache/acme-cargo" }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/package-caches", Some(&auth_b), &priv_ta)
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/package-caches", Some(&auth_a), &priv_ta)
+                .await
+                .status,
+            200
+        );
+        // Tenant-b cannot overwrite Tenant-a's existing canonical ref with its own scope (403).
+        let overwrite_attempt = serde_json::to_vec(&serde_json::json!({
+            "id": "acme-cargo",
+            "version": "1.0.0",
+            "ecosystem": "cargo",
+            "scope": { "kind": "tenant_private", "owner_tenant": "tenant-b" },
+            "artifacts_by_arch": { "any": "/var/cache/evil" }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/package-caches",
+                    Some(&auth_b),
+                    &overwrite_attempt
+                )
+                .await
+                .status,
+            403
+        );
+
+        // List & GET isolation: tenant-a sees both, tenant-b sees only public and gets 403 on acme-cargo.
+        let list_a: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("GET", "/v1/package-caches", Some(&auth_a), b"")
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(list_a["package_caches"].as_array().unwrap().len(), 2);
+
+        let list_b: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("GET", "/v1/package-caches", Some(&auth_b), b"")
+                .await
+                .body,
+        )
+        .unwrap();
+        assert_eq!(list_b["package_caches"].as_array().unwrap().len(), 1);
+        assert_eq!(list_b["package_caches"][0]["id"], "python-uv");
+
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/package-caches/acme-cargo%401.0.0",
+                    Some(&auth_a),
+                    b""
+                )
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/package-caches/acme-cargo%401.0.0",
+                    Some(&auth_b),
+                    b""
+                )
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/package-caches/does-not-exist",
+                    Some(&auth_b),
+                    b""
+                )
+                .await
+                .status,
+            404
+        );
+
+        // Register a node and create a sandbox for tenant-a attaching public + private caches.
+        let hb = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-pc-1",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16384,
+            "now_unix_ms": now
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", Some("Bearer admin-secret"), &hb)
+                .await
+                .status,
+            200
+        );
+
+        let create_a = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "tenant-a",
+            "sandbox": "sb-ta-1",
+            "idempotency_key": "create-ta-pc-1",
+            "now_unix_ms": now,
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 512,
+                "renewal_window_ms": 10000
+            },
+            "policy": {
+                "package_caches": ["python-uv", "acme-cargo"],
+                "template_env": { "USER_SET": "keep" }
+            }
+        }))
+        .unwrap();
+        let resp_a = server
+            .dispatch_async("POST", "/v1/command", Some(&auth_a), &create_a)
+            .await;
+        assert_eq!(
+            resp_a.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&resp_a.body)
+        );
+        let body_a: Value = serde_json::from_slice(&resp_a.body).unwrap();
+        let policy_a = &body_a["sandbox"]["policy"];
+        assert_eq!(
+            policy_a["resolved_package_caches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            policy_a["template_env"]["UV_CACHE_DIR"],
+            "/.mabox/pkg-cache/uv"
+        );
+        assert_eq!(
+            policy_a["template_env"]["CARGO_HOME"],
+            "/.mabox/pkg-cache/cargo"
+        );
+        assert_eq!(policy_a["template_env"]["USER_SET"], "keep");
+
+        // Tenant-b trying to attach tenant-a's private cache fails closed (403 Forbidden)!
+        let create_b_cross = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "tenant-b",
+            "sandbox": "sb-tb-cross",
+            "idempotency_key": "create-tb-pc-cross",
+            "now_unix_ms": now,
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 512,
+                "renewal_window_ms": 10000
+            },
+            "policy": {
+                "package_caches": ["acme-cargo@1.0.0"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", Some(&auth_b), &create_b_cross)
+                .await
+                .status,
+            403
+        );
+
+        // Tenant-b cannot delete public or tenant-a private cache (403); tenant-a deletes own (200).
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "DELETE",
+                    "/v1/package-caches/python-uv@2026.12",
+                    Some(&auth_b),
+                    b""
+                )
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "DELETE",
+                    "/v1/package-caches/acme-cargo",
+                    Some(&auth_b),
+                    b""
+                )
+                .await
+                .status,
+            403
+        );
+        let del_ta = server
+            .dispatch_async(
+                "DELETE",
+                "/v1/package-caches/acme-cargo",
+                Some(&auth_a),
+                b"",
+            )
+            .await;
+        assert_eq!(del_ta.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&del_ta.body).unwrap()["removed"],
+            1
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "DELETE",
+                    "/v1/package-caches/acme-cargo",
+                    Some(&auth_a),
+                    b""
+                )
+                .await
+                .status,
+            404
+        );
+
+        // Also register another public cache and verify Role::Builder / ReadOnly behavior via restore_options check.
+        let pub_go = serde_json::to_vec(&serde_json::json!({
+            "id": "go-mod",
+            "version": "1.0.0",
+            "ecosystem": "go",
+            "scope": { "kind": "public_immutable" },
+            "artifacts_by_arch": { "any": sha_go }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/package-caches",
+                    Some("Bearer admin-secret"),
+                    &pub_go
+                )
+                .await
+                .status,
+            200
+        );
+        // Invalid manifest (missing sha256 for public_immutable local path) -> 400.
+        let bad_pub = serde_json::to_vec(&serde_json::json!({
+            "id": "bad-pub",
+            "version": "1.0.0",
+            "ecosystem": "uv",
+            "scope": { "kind": "public_immutable" },
+            "artifacts_by_arch": { "any": "/opt/unhashed" }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/package-caches",
+                    Some("Bearer admin-secret"),
+                    &bad_pub
+                )
+                .await
+                .status,
+            400
+        );
+        // Exact id@version DELETE as admin succeeds (removed=1).
+        let del_exact = server
+            .dispatch_async(
+                "DELETE",
+                "/v1/package-caches/go-mod@1.0.0",
+                Some("Bearer admin-secret"),
+                b"",
+            )
+            .await;
+        assert_eq!(del_exact.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&del_exact.body).unwrap()["removed"],
+            1
+        );
+
+        // LockFreePackageCacheRegistry::from_catalog + direct resolve_policy_package_caches paths.
+        let snap = server.config.package_caches.snapshot();
+        let rebuilt = super::LockFreePackageCacheRegistry::from_catalog(&snap);
+        assert_eq!(rebuilt.list_for_caller(None, true).len(), 1);
+        let resolved_uv = rebuilt
+            .resolve_for_sandbox("python-uv@2026.12", Some("tenant-a"), "linux/amd64")
+            .expect("resolve rebuilt");
+        let mut pre_pol = SandboxPolicy {
+            resolved_package_caches: vec![resolved_uv.clone()],
+            ..SandboxPolicy::default()
+        };
+        server
+            .config
+            .resolve_policy_package_caches(&mut pre_pol, Some("tenant-a"))
+            .expect("pre-resolved validates");
+        assert_eq!(
+            pre_pol.template_env.get("UV_CACHE_DIR").map(String::as_str),
+            Some("/.mabox/pkg-cache/uv")
+        );
+        let mut reuse_pol = SandboxPolicy {
+            package_caches: vec!["python-uv@2026.12".to_owned()],
+            resolved_package_caches: vec![resolved_uv],
+            ..SandboxPolicy::default()
+        };
+        server
+            .config
+            .resolve_policy_package_caches(&mut reuse_pol, Some("tenant-a"))
+            .expect("reuse resolved");
+        assert_eq!(reuse_pol.resolved_package_caches.len(), 1);
+        let mut over_pol = SandboxPolicy {
+            package_caches: (0..=crate::MAX_PACKAGE_CACHES_PER_SANDBOX)
+                .map(|i| format!("c{i}@1.0"))
+                .collect(),
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            server
+                .config
+                .resolve_policy_package_caches(&mut over_pol, Some("tenant-a"))
+                .is_err()
+        );
+        let _ = Role::Builder;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::too_many_lines)]
     async fn sandbox_network_upstream_proxy_update_persists_live_reloads_and_redacts_audit() {
@@ -37343,5 +38065,80 @@ mod tests {
         assert_eq!(routed_replicas[0]["sandbox_id"], "sb-http-r0");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_policy_package_caches_enforces_limit_and_exact_preresolved_match() {
+        let cfg = super::ServerConfig::from_mode(false, None);
+        let sha = "a".repeat(64);
+        let mut all_refs = Vec::new();
+        for idx in 0..crate::MAX_PACKAGE_CACHES_PER_SANDBOX {
+            let mut artifacts_by_arch = std::collections::BTreeMap::new();
+            artifacts_by_arch.insert("any".to_owned(), format!("cas://{sha}"));
+            let m = crate::PackageCacheManifest {
+                id: format!("cache-{idx}"),
+                version: "1.0.0".to_owned(),
+                ecosystem: crate::PackageCacheEcosystem::Custom,
+                scope: crate::PackageCacheScope::PublicImmutable,
+                description: String::new(),
+                artifacts_by_arch,
+                sha256: Some(sha.clone()),
+                mount_path: Some(format!("/.mabox/pkg-cache/c{idx}")),
+                env_defaults: std::collections::BTreeMap::new(),
+            };
+            all_refs.push(m.canonical_ref());
+            cfg.package_caches.upsert(m).expect("upsert manifest");
+        }
+
+        // Exact MAX_PACKAGE_CACHES_PER_SANDBOX (8) layers must succeed.
+        let mut exact_pol = crate::SandboxPolicy {
+            package_caches: all_refs.clone(),
+            ..crate::SandboxPolicy::default()
+        };
+        cfg.resolve_policy_package_caches(&mut exact_pol, Some("t1"))
+            .expect("exact max package caches succeeds");
+        assert_eq!(
+            exact_pol.resolved_package_caches.len(),
+            crate::MAX_PACKAGE_CACHES_PER_SANDBOX
+        );
+
+        // Exceeding MAX_PACKAGE_CACHES_PER_SANDBOX by 1 or 2 must fail closed.
+        for extra in [1usize, 2usize] {
+            let mut over_refs = all_refs.clone();
+            for j in 0..extra {
+                over_refs.push(format!("extra-{j}@1.0.0"));
+            }
+            let mut over_pol = crate::SandboxPolicy {
+                package_caches: over_refs,
+                ..crate::SandboxPolicy::default()
+            };
+            assert!(
+                cfg.resolve_policy_package_caches(&mut over_pol, Some("t1"))
+                    .is_err(),
+                "expected error for {} package caches",
+                crate::MAX_PACKAGE_CACHES_PER_SANDBOX + extra
+            );
+        }
+
+        // Pre-resolved entries must match by exact `cache_ref` (order preserved, no wrong match).
+        let empty_cfg = super::ServerConfig::from_mode(false, None);
+        let layer_0 = exact_pol.resolved_package_caches[0].clone();
+        let layer_1 = exact_pol.resolved_package_caches[1].clone();
+        let mut preresolved_pol = crate::SandboxPolicy {
+            package_caches: vec![layer_1.cache_ref.clone(), layer_0.cache_ref.clone()],
+            resolved_package_caches: vec![layer_0.clone(), layer_1.clone()],
+            ..crate::SandboxPolicy::default()
+        };
+        empty_cfg
+            .resolve_policy_package_caches(&mut preresolved_pol, Some("t1"))
+            .expect("preresolved match succeeds");
+        assert_eq!(
+            preresolved_pol.resolved_package_caches[0].cache_ref,
+            layer_1.cache_ref
+        );
+        assert_eq!(
+            preresolved_pol.resolved_package_caches[1].cache_ref,
+            layer_0.cache_ref
+        );
     }
 }

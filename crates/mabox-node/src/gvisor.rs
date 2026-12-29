@@ -1915,9 +1915,14 @@ pub fn build_gvisor_oci_spec_json_with_options(
             .entry("PORT".to_owned())
             .or_insert_with(|| service_port.clone());
     }
-    // 2) Policy / template ENV overrides
+    // 2) Policy / template ENV overrides (plus explicit package cache defaults)
     for (k, v) in &policy.template_env {
         env_map.insert(k.clone(), v.clone());
+    }
+    for cache in &policy.resolved_package_caches {
+        for (k, v) in &cache.env_defaults {
+            env_map.entry(k.clone()).or_insert_with(|| v.clone());
+        }
     }
     // 3) Built-in mabox-proxy ENV (HTTP_PROXY/HTTPS_PROXY/SSL_CERT_FILE/...)
     for (k, v) in &overrides.extra_env {
@@ -3811,6 +3816,7 @@ impl GVisorRuntime {
         if record.overlay_mounted {
             unmount_overlay_if_mounted(&record.rootfs_dir);
         }
+        crate::package_cache::cleanup_sandbox_package_cache_overlays(&record.bundle_dir);
         if record.owns_bundle {
             let _ = fs::remove_dir_all(&record.bundle_dir);
         }
@@ -4498,6 +4504,7 @@ impl GVisorRuntime {
                 self.platform.release_network(&att);
             }
             self.platform.remove_detached(&name);
+            crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_path);
             unmount_overlay_if_mounted(&bundle_path.join("rootfs"));
             let _ = fs::remove_dir_all(&bundle_path);
             cleaned += 1;
@@ -5173,6 +5180,25 @@ impl GVisorRuntime {
                 }
             }
         }
+        if !policy.resolved_package_caches.is_empty() {
+            let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
+            let overlays = crate::package_cache::prepare_sandbox_package_cache_overlays(
+                &self.storage,
+                bundle_dir,
+                &policy.resolved_package_caches,
+                tenant,
+                self.config.use_overlayfs,
+            )
+            .map_err(GVisorRuntimeError::InvalidBundle)?;
+            for ov in overlays {
+                extra_mounts.push(json!({
+                    "destination": ov.mount_path,
+                    "type": "bind",
+                    "source": ov.merged_dir.display().to_string(),
+                    "options": ["rbind", "rw", "nosuid", "nodev"]
+                }));
+            }
+        }
         Ok(extra_mounts)
     }
 
@@ -5730,6 +5756,7 @@ impl GVisorRuntime {
                 if let Some(vfs_mgr) = &self.config.vfs_manager {
                     vfs_mgr.teardown_sandbox(id.as_str(), None);
                 }
+                crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_dir);
                 if overlay_mounted {
                     unmount_overlay_if_mounted(&rootfs_dir);
                 }
@@ -5853,6 +5880,7 @@ impl GVisorRuntime {
                 if let Some(vfs_mgr) = &self.config.vfs_manager {
                     vfs_mgr.teardown_sandbox(id.as_str(), None);
                 }
+                crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_dir);
                 if overlay_mounted {
                     unmount_overlay_if_mounted(&rootfs_dir);
                 }
@@ -5872,6 +5900,7 @@ impl GVisorRuntime {
             if let Some(vfs_mgr) = &self.config.vfs_manager {
                 vfs_mgr.teardown_sandbox(id.as_str(), None);
             }
+            crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_dir);
             if overlay_mounted {
                 unmount_overlay_if_mounted(&rootfs_dir);
             }
@@ -6272,6 +6301,7 @@ impl RuntimeControl for GVisorRuntime {
             if prepared.overlay_mounted {
                 unmount_overlay_if_mounted(&prepared.rootfs_dir);
             }
+            crate::package_cache::cleanup_sandbox_package_cache_overlays(&prepared.bundle_dir);
             if prepared.owns_bundle {
                 let _ = fs::remove_dir_all(&prepared.bundle_dir);
             }
@@ -7325,6 +7355,7 @@ impl RuntimeControl for GVisorRuntime {
             if record.overlay_mounted {
                 unmount_overlay_if_mounted(&record.rootfs_dir);
             }
+            crate::package_cache::cleanup_sandbox_package_cache_overlays(&record.bundle_dir);
             if record.owns_bundle {
                 let _ = fs::remove_dir_all(&record.bundle_dir);
             }
@@ -7638,6 +7669,7 @@ impl GVisorRuntime {
         ) {
             Ok(res) => res,
             Err(err) => {
+                crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_dir);
                 if restored_overlay_mounted {
                     unmount_overlay_if_mounted(&rootfs_dir);
                 }
@@ -7810,6 +7842,7 @@ impl GVisorRuntime {
             if let Some(att) = &network {
                 self.platform.release_network(att);
             }
+            crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_dir);
             if restored_overlay_mounted {
                 unmount_overlay_if_mounted(&rootfs_dir);
             }
@@ -7887,6 +7920,7 @@ impl GVisorRuntime {
                     if let Some(att) = &network {
                         self.platform.release_network(att);
                     }
+                    crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_dir);
                     if restored_overlay_mounted {
                         unmount_overlay_if_mounted(&rootfs_dir);
                     }
@@ -12839,5 +12873,131 @@ esac
             resolve_surplus_spec_overrides(None, true, None),
             (None, None, None)
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gvisor_package_cache_mounts_overlay_injects_env_and_rejects_cross_tenant() {
+        use mabox_control::{
+            PackageCacheEcosystem, PackageCacheScope, ResolvedPackageCacheLayer,
+            build_package_cache_env,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("mabox-gvisor-pkg-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache_src = dir.join("pnpm-store");
+        let bundle_a = dir.join("bundles/sb-a");
+        let bundle_b = dir.join("bundles/sb-b");
+        fs::create_dir_all(&cache_src).expect("cache src");
+        fs::create_dir_all(&bundle_a).expect("bundle a");
+        fs::create_dir_all(&bundle_b).expect("bundle b");
+        fs::write(cache_src.join("pkg.tgz"), b"immutable-tarball").expect("tgz");
+        let dir_sha = crate::package_cache::compute_dir_sha256(&cache_src).expect("sha");
+
+        let cfg = GVisorRuntimeConfig::new("runsc", dir.join("bundles"), dir.join("state"))
+            .with_overlayfs(false);
+        let rt = GVisorRuntime::new(cfg);
+
+        let pub_pnpm = ResolvedPackageCacheLayer {
+            cache_ref: "pnpm-store@1.0".to_owned(),
+            ecosystem: PackageCacheEcosystem::Pnpm,
+            scope: PackageCacheScope::PublicImmutable,
+            artifact_ref: cache_src.display().to_string(),
+            sha256: Some(dir_sha),
+            mount_path: "/.mabox/pkg-cache/pnpm".to_owned(),
+            env_defaults: build_package_cache_env(
+                PackageCacheEcosystem::Pnpm,
+                "/.mabox/pkg-cache/pnpm",
+                &BTreeMap::new(),
+            ),
+        };
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "tenant-a".to_owned());
+        pol.resolved_package_caches = vec![pub_pnpm];
+
+        let mounts = rt
+            .prepare_policy_mounts(&bundle_a, &pol)
+            .expect("prepare gvisor pkg cache");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0]["destination"], "/.mabox/pkg-cache/pnpm");
+        let merged = PathBuf::from(mounts[0]["source"].as_str().expect("source str"));
+        assert_eq!(
+            fs::read(merged.join("pkg.tgz")).expect("read"),
+            b"immutable-tarball"
+        );
+        fs::write(merged.join("pkg.tgz"), b"mutated-in-gvisor").expect("mutate");
+        assert_eq!(
+            fs::read(cache_src.join("pkg.tgz")).expect("lower intact"),
+            b"immutable-tarball"
+        );
+
+        let spec = SandboxSpec {
+            image_ref: "oci://example/node:22".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            lease_ttl: None,
+            hard_ttl: None,
+            renewal_window: std::time::Duration::from_secs(30),
+        };
+        let oci = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-a",
+            &spec,
+            &pol,
+            &["0".to_owned()],
+            GVisorNetworkMode::None,
+            256,
+            &GVisorSpecOverrides {
+                extra_mounts: mounts,
+                ..GVisorSpecOverrides::default()
+            },
+        );
+        let envs = oci["process"]["env"].as_array().expect("env array");
+        assert!(
+            envs.iter()
+                .any(|v| v.as_str() == Some("PNPM_STORE_DIR=/.mabox/pkg-cache/pnpm"))
+        );
+
+        let mut cross = SandboxPolicy::default();
+        cross
+            .labels
+            .insert("mabox.tenant".to_owned(), "tenant-b".to_owned());
+        cross.resolved_package_caches = vec![ResolvedPackageCacheLayer {
+            cache_ref: "acme-go@1.0".to_owned(),
+            ecosystem: PackageCacheEcosystem::Go,
+            scope: PackageCacheScope::TenantPrivate {
+                owner_tenant: "tenant-a".to_owned(),
+            },
+            artifact_ref: cache_src.display().to_string(),
+            sha256: None,
+            mount_path: "/.mabox/pkg-cache/go".to_owned(),
+            env_defaults: BTreeMap::new(),
+        }];
+        assert!(rt.prepare_policy_mounts(&bundle_b, &cross).is_err());
+
+        // Orphan cleanup reaps unskipped gVisor bundles (including package cache overlays).
+        let state_bundles = dir.join("state/bundles");
+        let orphan_a = state_bundles.join("sb-gv-orphan");
+        let orphan_keep = state_bundles.join("sb-gv-keep");
+        fs::create_dir_all(orphan_a.join("pkg-cache/0/merged")).expect("mkdir orphan a");
+        fs::create_dir_all(&orphan_keep).expect("mkdir orphan keep");
+        let skip = HashSet::from(["sb-gv-keep".to_owned()]);
+        let cleaned = rt
+            .cleanup_orphaned_sandboxes_skipping(&skip)
+            .expect("cleanup gvisor orphans");
+        assert_eq!(cleaned, 1);
+        assert!(!orphan_a.exists());
+        assert!(orphan_keep.exists());
+        assert_eq!(
+            rt.cleanup_orphaned_sandboxes_skipping(&HashSet::new())
+                .expect("cleanup remaining gvisor orphan"),
+            1
+        );
+        assert!(!orphan_keep.exists());
+
+        crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_a);
+        assert!(!bundle_a.join("pkg-cache").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

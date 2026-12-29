@@ -80,6 +80,7 @@ use crate::engine_kit::{
 };
 pub(crate) use crate::engine_kit::{is_dynamically_linked_linux_elf, unmount_overlay_if_mounted};
 use crate::gvisor::{resolve_confined_rootfs_path, stream_child_output};
+use crate::package_cache::cleanup_sandbox_package_cache_overlays as cleanup_pkg_caches;
 use crate::template_builder::{self, TemplateBuildOutcome};
 use crate::{
     ActiveExecProcess, CheckpointRef, ExecRequest, ExecSignal, GuestArchiveStats, GuestDirEntry,
@@ -1659,9 +1660,14 @@ pub fn build_crun_oci_spec_json_with_options(
             .entry("PORT".to_owned())
             .or_insert_with(|| service_port.clone());
     }
-    // 2) Policy / template ENV overrides
+    // 2) Policy / template ENV overrides (plus explicit package cache defaults)
     for (k, v) in &policy.template_env {
         env_map.insert(k.clone(), v.clone());
+    }
+    for cache in &policy.resolved_package_caches {
+        for (k, v) in &cache.env_defaults {
+            env_map.entry(k.clone()).or_insert_with(|| v.clone());
+        }
     }
     // 3) Proxy ENV (HTTP_PROXY/HTTPS_PROXY/SSL_CERT_FILE/...)
     for (k, v) in &overrides.extra_env {
@@ -3637,6 +3643,7 @@ impl CrunRuntime {
                 self.platform.release_network(&att);
             }
             self.platform.remove_detached(&name);
+            crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_path);
             unmount_overlay_if_mounted(&bundle_path.join("rootfs"));
             if fs::remove_dir_all(&bundle_path).is_ok() {
                 cleaned = cleaned.saturating_add(1);
@@ -4408,6 +4415,7 @@ impl CrunRuntime {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn prepare_policy_mounts(
         &self,
         bundle_dir: &Path,
@@ -4493,6 +4501,25 @@ impl CrunRuntime {
                         }
                     }
                 }
+            }
+        }
+        if !policy.resolved_package_caches.is_empty() {
+            let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
+            let overlays = crate::package_cache::prepare_sandbox_package_cache_overlays(
+                &self.config.storage,
+                bundle_dir,
+                &policy.resolved_package_caches,
+                tenant,
+                self.config.use_overlayfs,
+            )
+            .map_err(CrunRuntimeError::Config)?;
+            for ov in overlays {
+                extra_mounts.push(json!({
+                    "destination": ov.mount_path,
+                    "type": "bind",
+                    "source": ov.merged_dir.display().to_string(),
+                    "options": ["rbind", "rw", "nosuid", "nodev"]
+                }));
             }
         }
         Ok(extra_mounts)
@@ -4794,6 +4821,7 @@ impl CrunRuntime {
                             if let Some(vfs_mgr) = &self.config.vfs_manager {
                                 vfs_mgr.teardown_sandbox(&id_str, None);
                             }
+                            cleanup_pkg_caches(&bundle_dir);
                             if overlay_mounted {
                                 unmount_overlay_if_mounted(&rootfs_dir);
                             }
@@ -4825,6 +4853,7 @@ impl CrunRuntime {
                             if let Some(vfs_mgr) = &self.config.vfs_manager {
                                 vfs_mgr.teardown_sandbox(&id_str, None);
                             }
+                            cleanup_pkg_caches(&bundle_dir);
                             if overlay_mounted {
                                 unmount_overlay_if_mounted(&rootfs_dir);
                             }
@@ -4866,6 +4895,9 @@ impl CrunRuntime {
                                 if let Some(vfs_mgr) = &self.config.vfs_manager {
                                     vfs_mgr.teardown_sandbox(&id_str, None);
                                 }
+                                crate::package_cache::cleanup_sandbox_package_cache_overlays(
+                                    &bundle_dir,
+                                );
                                 if overlay_mounted {
                                     unmount_overlay_if_mounted(&rootfs_dir);
                                 }
@@ -4899,6 +4931,7 @@ impl CrunRuntime {
                     if let Some(vfs_mgr) = &self.config.vfs_manager {
                         vfs_mgr.teardown_sandbox(&id_str, None);
                     }
+                    crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_dir);
                     if overlay_mounted {
                         unmount_overlay_if_mounted(&rootfs_dir);
                     }
@@ -5048,6 +5081,7 @@ impl CrunRuntime {
             if let Some(vfs_mgr) = &self.config.vfs_manager {
                 vfs_mgr.teardown_sandbox(&id_str, None);
             }
+            crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_dir);
             if overlay_mounted {
                 unmount_overlay_if_mounted(&rootfs_dir);
             }
@@ -5460,6 +5494,7 @@ impl RuntimeControl for CrunRuntime {
         self.platform.remove_detached(id_str);
         self.release_crun_gpus(&entry.allocated_gpus, entry.gpu_vram_mib);
         drop(entry.pinned_cpus.take());
+        crate::package_cache::cleanup_sandbox_package_cache_overlays(&entry.bundle_dir);
         if entry.overlay_mounted {
             unmount_overlay_if_mounted(&entry.rootfs_dir);
         }
@@ -8752,5 +8787,125 @@ relative:x:1001:1001::relative/path:/bin/sh
                 .expect("restore perms");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn crun_package_cache_mounts_overlay_injects_env_and_rejects_cross_tenant() {
+        use mabox_control::{
+            PackageCacheEcosystem, PackageCacheScope, ResolvedPackageCacheLayer,
+            build_package_cache_env,
+        };
+
+        let dir = std::env::temp_dir().join(format!("mabox-crun-pkg-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rootfs = dir.join("rootfs");
+        let cache_src = dir.join("uv-cache");
+        let bundle_a = dir.join("bundles/sb-a");
+        let bundle_b = dir.join("bundles/sb-b");
+        fs::create_dir_all(&rootfs).expect("rootfs");
+        fs::create_dir_all(&cache_src).expect("cache src");
+        fs::create_dir_all(&bundle_a).expect("bundle a");
+        fs::create_dir_all(&bundle_b).expect("bundle b");
+        fs::write(cache_src.join("wheel.whl"), b"immutable-wheel").expect("wheel");
+        let dir_sha = crate::package_cache::compute_dir_sha256(&cache_src).expect("sha");
+
+        let cfg = CrunRuntimeConfig::new(&dir, &rootfs).with_overlayfs(false);
+        let rt = CrunRuntime::new(cfg.clone()).expect("crun rt");
+
+        let pub_uv = ResolvedPackageCacheLayer {
+            cache_ref: "python-uv@1.0".to_owned(),
+            ecosystem: PackageCacheEcosystem::Uv,
+            scope: PackageCacheScope::PublicImmutable,
+            artifact_ref: cache_src.display().to_string(),
+            sha256: Some(dir_sha),
+            mount_path: "/.mabox/pkg-cache/uv".to_owned(),
+            env_defaults: build_package_cache_env(
+                PackageCacheEcosystem::Uv,
+                "/.mabox/pkg-cache/uv",
+                &BTreeMap::new(),
+            ),
+        };
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "tenant-a".to_owned());
+        pol.resolved_package_caches = vec![pub_uv];
+
+        let mounts = rt
+            .prepare_policy_mounts(&bundle_a, &pol)
+            .expect("prepare crun pkg cache");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0]["destination"], "/.mabox/pkg-cache/uv");
+        let merged = PathBuf::from(mounts[0]["source"].as_str().expect("source str"));
+        assert_eq!(
+            fs::read(merged.join("wheel.whl")).expect("read"),
+            b"immutable-wheel"
+        );
+
+        // Writing inside Sandbox A's merged dir never mutates shared host lowerdir.
+        fs::write(merged.join("wheel.whl"), b"mutated-in-a").expect("mutate");
+        assert_eq!(
+            fs::read(cache_src.join("wheel.whl")).expect("lower intact"),
+            b"immutable-wheel"
+        );
+
+        let spec = SandboxSpec {
+            image_ref: "oci://example/python:3.12".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            lease_ttl: None,
+            hard_ttl: None,
+            renewal_window: std::time::Duration::from_secs(30),
+        };
+        let oci = build_crun_oci_spec_json_with_options(
+            "sb-a",
+            &spec,
+            &pol,
+            &cfg,
+            None,
+            &CrunSpecOverrides {
+                extra_mounts: mounts,
+                ..CrunSpecOverrides::default()
+            },
+        );
+        let envs = oci["process"]["env"].as_array().expect("env array");
+        assert!(
+            envs.iter()
+                .any(|v| v.as_str() == Some("UV_CACHE_DIR=/.mabox/pkg-cache/uv"))
+        );
+
+        // Cross-tenant private cache fails closed in prepare_policy_mounts.
+        let mut cross = SandboxPolicy::default();
+        cross
+            .labels
+            .insert("mabox.tenant".to_owned(), "tenant-b".to_owned());
+        cross.resolved_package_caches = vec![ResolvedPackageCacheLayer {
+            cache_ref: "acme-cargo@1.0".to_owned(),
+            ecosystem: PackageCacheEcosystem::Cargo,
+            scope: PackageCacheScope::TenantPrivate {
+                owner_tenant: "tenant-a".to_owned(),
+            },
+            artifact_ref: cache_src.display().to_string(),
+            sha256: None,
+            mount_path: "/.mabox/pkg-cache/cargo".to_owned(),
+            env_defaults: BTreeMap::new(),
+        }];
+        assert!(rt.prepare_policy_mounts(&bundle_b, &cross).is_err());
+
+        // Orphan cleanup reaps unskipped bundles (including their package cache overlays).
+        let skip = HashSet::from(["sb-b".to_owned()]);
+        let cleaned = rt
+            .cleanup_orphaned_sandboxes_skipping(&skip)
+            .expect("cleanup orphaned bundles");
+        assert_eq!(cleaned, 1);
+        assert!(!bundle_a.exists());
+        assert!(bundle_b.exists());
+        assert_eq!(
+            rt.cleanup_orphaned_sandboxes_skipping(&HashSet::new())
+                .expect("cleanup remaining orphan"),
+            1
+        );
+        assert!(!bundle_b.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

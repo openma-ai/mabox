@@ -733,7 +733,9 @@ pub fn authorize_route(
                 && (route_path == "/v1/profiles"
                     || route_path == "/v1/quotas"
                     || route_path == "/v1/harnesses"
-                    || route_path.starts_with("/v1/harnesses/")))
+                    || route_path.starts_with("/v1/harnesses/")
+                    || route_path == "/v1/package-caches"
+                    || route_path.starts_with("/v1/package-caches/")))
                 || route_path == "/v1/templates"
                 || route_path.starts_with("/v1/templates/");
             if allowed {
@@ -954,6 +956,18 @@ mod tests {
         assert!(authorize_route(&builder, "GET", "/v1/harnesses", None).is_ok());
         assert!(authorize_route(&builder, "GET", "/v1/harnesses/codex@0.48.0", None).is_ok());
         assert!(authorize_route(&readonly, "GET", "/v1/harnesses", None).is_ok());
+        // Package cache catalog: reads allowed for all roles; POST/DELETE allowed for admin & tenant (scope-checked in handler), denied for builder/read_only.
+        assert!(authorize_route(&admin, "POST", "/v1/package-caches", None).is_ok());
+        assert!(authorize_route(&admin, "DELETE", "/v1/package-caches/uv@1.0", None).is_ok());
+        assert!(authorize_route(&tenant, "POST", "/v1/package-caches", None).is_ok());
+        assert!(authorize_route(&tenant, "DELETE", "/v1/package-caches/acme@1.0", None).is_ok());
+        assert!(authorize_route(&builder, "POST", "/v1/package-caches", None).is_err());
+        assert!(authorize_route(&builder, "DELETE", "/v1/package-caches/uv@1.0", None).is_err());
+        assert!(authorize_route(&readonly, "POST", "/v1/package-caches", None).is_err());
+        assert!(authorize_route(&tenant, "GET", "/v1/package-caches", None).is_ok());
+        assert!(authorize_route(&builder, "GET", "/v1/package-caches", None).is_ok());
+        assert!(authorize_route(&builder, "GET", "/v1/package-caches/uv@1.0", None).is_ok());
+        assert!(authorize_route(&readonly, "GET", "/v1/package-caches", None).is_ok());
         // Tenants and read_only may still read their own scoped audit log via GET /v1/audit.
         assert!(authorize_route(&tenant, "GET", "/v1/audit", None).is_ok());
         assert!(authorize_route(&readonly, "GET", "/v1/audit", None).is_ok());

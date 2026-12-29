@@ -1411,6 +1411,7 @@ pub fn normalize_http_route(raw_path: &str) -> String {
         ["v1", "volumes", _, sub] => format!("/v1/volumes/:id/{sub}"),
         ["v1", "harnesses"] => "/v1/harnesses".to_owned(),
         ["v1", "harnesses", _] => "/v1/harnesses/:id".to_owned(),
+        ["v1", "package-caches", _] => "/v1/package-caches/:id".to_owned(),
         ["v1", "ingress", "route", _] => "/v1/ingress/route/:id".to_owned(),
         ["v1", "auth", "keys"] => "/v1/auth/keys".to_owned(),
         ["v1", "auth", "keys", _] => "/v1/auth/keys/:id".to_owned(),
@@ -2459,5 +2460,13 @@ mod tests {
         let otlp = metrics.otlp_metrics_json_payload("mabox-control", "host-1");
         assert!(otlp.contains("mabox_control_orphan_reaps_issued_total"));
         assert!(otlp.contains("mabox_control_orphan_reaps_confirmed_total"));
+        assert_eq!(
+            normalize_http_route("/v1/package-caches"),
+            "/v1/package-caches"
+        );
+        assert_eq!(
+            normalize_http_route("/v1/package-caches/uv@1.0"),
+            "/v1/package-caches/:id"
+        );
     }
 }

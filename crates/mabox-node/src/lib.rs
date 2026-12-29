@@ -73,6 +73,7 @@ pub mod live_migration;
 mod local;
 pub mod metrics;
 pub mod otlp_receiver;
+pub mod package_cache;
 pub mod peer_server;
 pub mod preemption;
 pub mod private_mesh;
@@ -7180,21 +7181,15 @@ impl FirecrackerRuntime {
             }
         }
         let mut normalized_policy = policy.clone();
+        for layer in &normalized_policy.resolved_package_caches {
+            layer.apply_env_defaults(&mut normalized_policy.template_env);
+        }
         normalized_policy.ensure_secret_placeholders();
         let tenant = normalized_policy
             .labels
             .get("mabox.tenant")
             .map(String::as_str);
-        let may_use_pmem = normalized_policy.resolved_harness.is_some()
-            || normalized_policy.mounts.iter().any(|m| {
-                matches!(
-                    m.kind,
-                    mabox_control::MountKind::Shadow
-                        | mabox_control::MountKind::ObjectStore
-                        | mabox_control::MountKind::OciImage
-                        | mabox_control::MountKind::VirtualFs
-                )
-            });
+        let may_use_pmem = storage_mounts::policy_may_use_pmem(&normalized_policy);
         let enable_pmem_dax =
             may_use_pmem && self.supports_virtio_pmem_dax_for_kernel(&settings.kernel_image);
         let mount_opts = storage_mounts::PrepareMountsOptions {
@@ -10820,17 +10815,7 @@ impl FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
-        let has_vfs_mounts = normalized_policy.mounts.iter().any(|m| {
-            matches!(
-                m.kind,
-                mabox_control::MountKind::ObjectStore
-                    | mabox_control::MountKind::OciImage
-                    | mabox_control::MountKind::VirtualFs
-            )
-        }) || normalized_policy
-            .resolved_harness
-            .as_ref()
-            .is_some_and(|h| h.artifact_ref.starts_with("oci://"));
+        let has_vfs_mounts = storage_mounts::policy_has_vfs_mounts(normalized_policy);
         let restored_vfs_pmem_slab =
             if has_vfs_mounts && self.supports_virtio_pmem_dax_for_kernel(&settings.kernel_image) {
                 let tenant = normalized_policy
@@ -10839,26 +10824,7 @@ impl FirecrackerRuntime {
                     .map(String::as_str);
                 // Count Route A read-only/ephemeral pmem devices attached ahead of `vfs_slab`
                 // so the guest `/dev/pmemN` index matches launch order deterministically.
-                let mut prior_pmem = normalized_policy
-                    .mounts
-                    .iter()
-                    .filter(|m| {
-                        m.kind == mabox_control::MountKind::Shadow
-                            && (m.read_only
-                                || matches!(
-                                    m.write_mode,
-                                    mabox_control::MountWriteMode::ReadOnly
-                                        | mabox_control::MountWriteMode::Ephemeral
-                                ))
-                    })
-                    .count();
-                if normalized_policy
-                    .resolved_harness
-                    .as_ref()
-                    .is_some_and(|h| !h.artifact_ref.starts_with("oci://"))
-                {
-                    prior_pmem += 1;
-                }
+                let prior_pmem = storage_mounts::count_prior_pmem_devices(normalized_policy);
                 let guest_dev = storage_mounts::virtio_pmem_device_name(prior_pmem);
                 storage_mounts::ensure_vfs_pmem_slab_file(&sandbox_dir, tenant, guest_dev).ok()
             } else {

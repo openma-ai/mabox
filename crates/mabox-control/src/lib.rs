@@ -53,6 +53,7 @@ mod normalized_ops;
 mod normalized_postgres;
 mod normalized_services;
 pub mod observability;
+pub mod package_cache;
 pub mod pg_notify;
 pub mod postgres_ha;
 pub mod prewarm;
@@ -145,6 +146,14 @@ pub use networks::{
     validate_private_dns_label, validate_private_l4_rule, validate_private_network_id,
 };
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
+pub use package_cache::{
+    DEFAULT_PACKAGE_CACHE_ROOT, MAX_PACKAGE_CACHE_ENV_ENTRIES, MAX_PACKAGE_CACHES_PER_SANDBOX,
+    PackageCacheCatalog, PackageCacheEcosystem, PackageCacheManifest, PackageCacheScope,
+    ResolvedPackageCacheLayer, apply_package_cache_env, authorize_package_cache_catalog_read,
+    authorize_package_cache_catalog_write, authorize_package_cache_for_sandbox,
+    build_package_cache_env, validate_package_cache_id, validate_package_cache_mount_path,
+    validate_package_cache_mount_set, validate_package_cache_ref, validate_package_cache_version,
+};
 pub use pg_notify::{
     DEFAULT_RECONNECT_BASE_MS, DEFAULT_RECONNECT_MAX_MS, DecodedPgNotifyBatch,
     MAX_PG_NOTIFY_PAYLOAD_BYTES, MAX_RECONNECT_BACKOFF_ATTEMPT, PG_NOTIFY_CHANNEL_CKPT,
@@ -971,6 +980,8 @@ impl RestoreOptions {
         };
         override_policy.harness != policy.harness
             || override_policy.resolved_harness != policy.resolved_harness
+            || override_policy.package_caches != policy.package_caches
+            || override_policy.resolved_package_caches != policy.resolved_package_caches
             || override_policy.mounts != policy.mounts
             || (self.disk_size_mib.is_none()
                 && override_policy.disk_size_mib.is_some()
@@ -1065,6 +1076,13 @@ impl RestoreOptions {
                         }
                     }
                 }
+                for prev_cache in &policy.resolved_package_caches {
+                    for (key, prev_val) in &prev_cache.env_defaults {
+                        if carried.get(key) == Some(prev_val) {
+                            carried.remove(key);
+                        }
+                    }
+                }
                 for (key, value) in merged.template_env {
                     carried.insert(key, value);
                 }
@@ -1072,6 +1090,9 @@ impl RestoreOptions {
             }
             if let Some(resolved) = merged.resolved_harness.clone() {
                 resolved.apply_env_defaults(&mut merged.template_env);
+            }
+            for resolved_cache in &merged.resolved_package_caches {
+                resolved_cache.apply_env_defaults(&mut merged.template_env);
             }
             merged.ensure_secret_placeholders();
             *policy = merged;
@@ -1409,6 +1430,15 @@ pub struct SandboxPolicy {
     /// plane at admission/restore time (ADR-020).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_harness: Option<ResolvedHarnessSpec>,
+    /// Optional opt-in list of shared or tenant-private read-only package cache
+    /// layer selectors (`id` or `id@version`) resolved against [`PackageCacheCatalog`]
+    /// and mounted beneath per-sandbox private writable overlays (Issue #106).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_caches: Vec<String>,
+    /// Concrete worker-ready read-only package cache layers resolved at
+    /// admission/restore time (`INV-SEC10`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_package_caches: Vec<ResolvedPackageCacheLayer>,
     /// Target worker pool co-locating KVM hosts with their same-region object
     /// storage bucket and edge ingress proxy (default `"default"`).
     #[serde(
@@ -1824,6 +1854,8 @@ impl Default for SandboxPolicy {
             profile: None,
             harness: None,
             resolved_harness: None,
+            package_caches: Vec::new(),
+            resolved_package_caches: Vec::new(),
             pool: default_pool_id(),
             fallback_pools: Vec::new(),
             autopause: AutopausePolicy::default(),
@@ -2037,6 +2069,27 @@ impl SandboxPolicy {
         }
         if let Some(resolved_harness) = &self.resolved_harness {
             resolved_harness.validate()?;
+        }
+        if self.package_caches.len() > MAX_PACKAGE_CACHES_PER_SANDBOX {
+            return Err(ControlError::InvalidSpec(format!(
+                "policy.package_caches exceeds maximum {MAX_PACKAGE_CACHES_PER_SANDBOX} layers"
+            )));
+        }
+        for raw_cache in &self.package_caches {
+            validate_package_cache_ref(raw_cache)?;
+        }
+        if !self.resolved_package_caches.is_empty() {
+            let sandbox_tenant = self.labels.get("mabox.tenant").map(String::as_str);
+            for layer in &self.resolved_package_caches {
+                layer.validate(sandbox_tenant)?;
+            }
+            let mount_paths: Vec<&str> = self
+                .resolved_package_caches
+                .iter()
+                .map(|l| l.mount_path.as_str())
+                .collect();
+            validate_package_cache_mount_set(&mount_paths)
+                .map_err(|err| ControlError::InvalidSpec(err.to_string()))?;
         }
         if let Some(template) = &self.template {
             validate_template_id(template)?;
@@ -6308,6 +6361,11 @@ pub fn sandbox_preferred_artifacts(
     {
         push_unique(cas_key);
     }
+    for cache in &sandbox.policy.resolved_package_caches {
+        if let Some(cas_key) = format_cas_affinity_key(&cache.artifact_ref) {
+            push_unique(cas_key);
+        }
+    }
 
     if let Some(tmpl_name) = sandbox.policy.template.as_deref()
         && !tmpl_name.trim().is_empty()
@@ -8525,6 +8583,11 @@ pub fn resolve_start_peer_hints_from_nodes(
             && let Some(cas_key) = format_cas_affinity_key(&harness.artifact_ref)
         {
             push_key(cas_key);
+        }
+        for cache in &policy.resolved_package_caches {
+            if let Some(cas_key) = format_cas_affinity_key(&cache.artifact_ref) {
+                push_key(cas_key);
+            }
         }
         if let Some(tmpl_name) = policy.template.as_deref()
             && !tmpl_name.trim().is_empty()

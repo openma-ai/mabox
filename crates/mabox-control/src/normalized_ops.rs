@@ -204,6 +204,8 @@ pub(crate) async fn op_record_audit(
     })
 }
 
+// Requires live PostgreSQL `deadpool_postgres::Client` (covered by fvdd-deep Postgres TCK).
+#[cfg_attr(mutants, mutants::skip)]
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn op_heartbeat(
     client: &Client,

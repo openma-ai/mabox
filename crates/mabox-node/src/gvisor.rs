@@ -1746,6 +1746,24 @@ pub fn build_runsc_base_args_with_nvproxy_options(
 }
 
 /// Extra runtime-resolved OCI overrides fed into [`build_gvisor_oci_spec_json_with_options`].
+fn resolve_surplus_spec_overrides(
+    surplus_partition: Option<&mabox_core::fsm::node::HostResourcePartition>,
+    allocated_gpus_empty: bool,
+    pinned_cpuset: Option<String>,
+) -> (Option<String>, Option<u32>, Option<u32>) {
+    let surplus_fence = if allocated_gpus_empty {
+        surplus_partition
+    } else {
+        None
+    };
+    let cpuset_cpus = surplus_fence
+        .map(|p| p.surplus_cpuset.clone())
+        .or(pinned_cpuset);
+    let cpu_weight = surplus_fence.map(|p| p.surplus_cpu_weight);
+    let io_weight = surplus_fence.map(|p| p.surplus_io_weight);
+    (cpuset_cpus, cpu_weight, io_weight)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GVisorSpecOverrides {
     /// OCI image metadata (`ENTRYPOINT`, `CMD`, `ENV`, `WORKDIR`, `USER`).
@@ -5782,11 +5800,12 @@ impl GVisorRuntime {
             Path::new("/dev/nvidia-uvm"),
             &bundle_dir,
         );
-        let surplus_fence = if allocated_gpus.is_empty() {
-            self.config.surplus_partition.as_ref()
-        } else {
-            None
-        };
+        let (surplus_cpuset, surplus_cpu_weight, surplus_io_weight) =
+            resolve_surplus_spec_overrides(
+                self.config.surplus_partition.as_ref(),
+                allocated_gpus.is_empty(),
+                pinned_cpus.as_ref().map(|p| p.cpuset_cpus().to_owned()),
+            );
         let overrides = GVisorSpecOverrides {
             oci_metadata: resolved_oci_metadata,
             rootfs_dir: erofs_attachment.is_none().then(|| rootfs_dir.clone()),
@@ -5798,14 +5817,12 @@ impl GVisorRuntime {
             read_only_rootfs: self.config.read_only_rootfs,
             extra_vfs_binds,
             extra_lisafs_mounts: extra_lisafs_mounts.clone(),
-            cpuset_cpus: surplus_fence
-                .map(|p| p.surplus_cpuset.clone())
-                .or_else(|| pinned_cpus.as_ref().map(|p| p.cpuset_cpus().to_owned())),
+            cpuset_cpus: surplus_cpuset,
             cpuset_mems: pinned_cpus
                 .as_ref()
                 .and_then(|p| p.cpuset_mems().map(str::to_owned)),
-            cpu_weight: surplus_fence.map(|p| p.surplus_cpu_weight),
-            io_weight: surplus_fence.map(|p| p.surplus_io_weight),
+            cpu_weight: surplus_cpu_weight,
+            io_weight: surplus_io_weight,
             memory_high_bytes,
             erofs_rootfs_image: erofs_attachment.as_ref().map(|a| a.image_path.clone()),
             erofs_overlay_mode,
@@ -7684,11 +7701,12 @@ impl GVisorRuntime {
             Path::new("/dev/nvidia-uvm"),
             &bundle_dir,
         );
-        let surplus_fence = if allocated_gpus.is_empty() {
-            self.config.surplus_partition.as_ref()
-        } else {
-            None
-        };
+        let (surplus_cpuset, surplus_cpu_weight, surplus_io_weight) =
+            resolve_surplus_spec_overrides(
+                self.config.surplus_partition.as_ref(),
+                allocated_gpus.is_empty(),
+                pinned_cpus.as_ref().map(|p| p.cpuset_cpus().to_owned()),
+            );
         let overrides = GVisorSpecOverrides {
             oci_metadata,
             rootfs_dir: restored_erofs.is_none().then(|| rootfs_dir.clone()),
@@ -7700,14 +7718,12 @@ impl GVisorRuntime {
             read_only_rootfs: self.config.read_only_rootfs,
             extra_vfs_binds: Vec::new(),
             extra_lisafs_mounts: Vec::new(),
-            cpuset_cpus: surplus_fence
-                .map(|p| p.surplus_cpuset.clone())
-                .or_else(|| pinned_cpus.as_ref().map(|p| p.cpuset_cpus().to_owned())),
+            cpuset_cpus: surplus_cpuset,
             cpuset_mems: pinned_cpus
                 .as_ref()
                 .and_then(|p| p.cpuset_mems().map(str::to_owned)),
-            cpu_weight: surplus_fence.map(|p| p.surplus_cpu_weight),
-            io_weight: surplus_fence.map(|p| p.surplus_io_weight),
+            cpu_weight: surplus_cpu_weight,
+            io_weight: surplus_io_weight,
             memory_high_bytes,
             erofs_rootfs_image: restored_erofs.as_ref().map(|e| e.image_path.clone()),
             erofs_overlay_mode,
@@ -12801,6 +12817,27 @@ esac
         assert_eq!(
             doc["linux"]["resources"]["unified"]["io.weight"],
             "default 50"
+        );
+
+        let partition = mabox_core::fsm::node::derive_host_resource_partition(
+            8, 16_384, 4_096, 512, None, None, None,
+        )
+        .expect("partition");
+        assert_eq!(
+            resolve_surplus_spec_overrides(Some(&partition), true, Some("0-1".to_owned())),
+            (Some("2-7".to_owned()), Some(100), Some(50))
+        );
+        assert_eq!(
+            resolve_surplus_spec_overrides(Some(&partition), false, Some("0-1".to_owned())),
+            (Some("0-1".to_owned()), None, None)
+        );
+        assert_eq!(
+            resolve_surplus_spec_overrides(None, true, Some("0-1".to_owned())),
+            (Some("0-1".to_owned()), None, None)
+        );
+        assert_eq!(
+            resolve_surplus_spec_overrides(None, true, None),
+            (None, None, None)
         );
     }
 }

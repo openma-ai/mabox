@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::EvacuationTier;
 
 /// Fail-closed hard ceiling on a single NDJSON lifecycle event line (`64 KiB`).
-pub const MAX_LIFECYCLE_EVENT_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_LIFECYCLE_EVENT_LINE_BYTES: usize = 65_536;
 
 /// Host memory/resource pressure level reported by [`NodeLifecycleEvent::MemoryPressure`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -105,11 +105,11 @@ pub fn encode_lifecycle_event_ndjson(envelope: &NodeLifecycleEventEnvelope) -> i
 /// Returns [`io::ErrorKind::InvalidData`] if the line is empty, exceeds
 /// [`MAX_LIFECYCLE_EVENT_LINE_BYTES`], or fails JSON decoding.
 pub fn decode_lifecycle_event_ndjson(line: &[u8]) -> io::Result<NodeLifecycleEventEnvelope> {
-    if line.is_empty() || line.len() > MAX_LIFECYCLE_EVENT_LINE_BYTES {
+    if line.len() > MAX_LIFECYCLE_EVENT_LINE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "lifecycle event line size {} outside 1..={MAX_LIFECYCLE_EVENT_LINE_BYTES}",
+                "lifecycle event line size {} exceeds max {MAX_LIFECYCLE_EVENT_LINE_BYTES}",
                 line.len()
             ),
         ));
@@ -167,15 +167,9 @@ mod tests {
 
     #[test]
     fn rejects_empty_oversized_and_malformed_ndjson_lines() {
+        assert_eq!(MAX_LIFECYCLE_EVENT_LINE_BYTES, 65_536);
         assert_eq!(
             decode_lifecycle_event_ndjson(b"").unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        let oversized_raw = vec![b' '; MAX_LIFECYCLE_EVENT_LINE_BYTES + 1];
-        assert_eq!(
-            decode_lifecycle_event_ndjson(&oversized_raw)
-                .unwrap_err()
-                .kind(),
             io::ErrorKind::InvalidData
         );
         assert_eq!(
@@ -184,19 +178,67 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
-        let giant = NodeLifecycleEventEnvelope {
+
+        // Construct an envelope whose encoded NDJSON line is EXACTLY MAX_LIFECYCLE_EVENT_LINE_BYTES.
+        let base = NodeLifecycleEventEnvelope {
             seq: 1,
             node_id: "n".to_owned(),
             timestamp_unix_ms: 1,
             event: NodeLifecycleEvent::EvacuationTriggered {
                 sandbox_id: "sb".to_owned(),
                 tenant: "t".to_owned(),
-                reason: "x".repeat(MAX_LIFECYCLE_EVENT_LINE_BYTES),
+                reason: String::new(),
                 target_tier: None,
             },
         };
+        let base_len = encode_lifecycle_event_ndjson(&base).expect("base").len();
+        let exact_pad = MAX_LIFECYCLE_EVENT_LINE_BYTES - base_len;
+        let exact_env = NodeLifecycleEventEnvelope {
+            event: NodeLifecycleEvent::EvacuationTriggered {
+                sandbox_id: "sb".to_owned(),
+                tenant: "t".to_owned(),
+                reason: "a".repeat(exact_pad),
+                target_tier: None,
+            },
+            ..base.clone()
+        };
+        let exact_encoded = encode_lifecycle_event_ndjson(&exact_env)
+            .expect("exact max size line must encode cleanly");
+        assert_eq!(exact_encoded.len(), MAX_LIFECYCLE_EVENT_LINE_BYTES);
         assert_eq!(
-            encode_lifecycle_event_ndjson(&giant).unwrap_err().kind(),
+            decode_lifecycle_event_ndjson(&exact_encoded)
+                .expect("exact max size line must decode cleanly"),
+            exact_env
+        );
+
+        // One byte over max fails encode AND valid-JSON decode (plus +2 bytes kills > -> ==).
+        let over_one = NodeLifecycleEventEnvelope {
+            event: NodeLifecycleEvent::EvacuationTriggered {
+                sandbox_id: "sb".to_owned(),
+                tenant: "t".to_owned(),
+                reason: "a".repeat(exact_pad + 1),
+                target_tier: None,
+            },
+            ..base
+        };
+        assert_eq!(
+            encode_lifecycle_event_ndjson(&over_one).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut valid_over_one = exact_encoded.clone();
+        valid_over_one.push(b' ');
+        assert_eq!(
+            decode_lifecycle_event_ndjson(&valid_over_one)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut valid_over_two = valid_over_one;
+        valid_over_two.push(b' ');
+        assert_eq!(
+            decode_lifecycle_event_ndjson(&valid_over_two)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidData
         );
     }

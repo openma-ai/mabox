@@ -732,6 +732,122 @@ pub(crate) fn classify_memory_pressure_level(
     }
 }
 
+pub(crate) fn maybe_publish_pressure_transition(
+    last_level: &mut mabox_protocol::MemoryPressureLevel,
+    current_level: mabox_protocol::MemoryPressureLevel,
+    bus: Option<&crate::lifecycle_events::NodeLifecycleEventBus>,
+    host_memory_used_pct: u8,
+    host_cpu_used_pct: u8,
+    active_surplus_sandboxes: u32,
+) -> bool {
+    if current_level == *last_level {
+        return false;
+    }
+    *last_level = current_level;
+    if let Some(bus) = bus {
+        bus.publish(mabox_protocol::NodeLifecycleEvent::MemoryPressure {
+            host_memory_used_pct,
+            host_cpu_used_pct,
+            level: current_level,
+            active_surplus_sandboxes,
+        });
+    }
+    true
+}
+
+fn publish_drain_evacuation_events(
+    bus: Option<&crate::lifecycle_events::NodeLifecycleEventBus>,
+    strategy: mabox_control::DrainStrategy,
+    active_fences: &HashMap<String, ActiveSandboxFence>,
+    detached_for_reattach: &HashSet<String>,
+) {
+    let Some(bus) = bus else {
+        return;
+    };
+    let target_tier = match strategy {
+        mabox_control::DrainStrategy::Peer => Some(mabox_protocol::EvacuationTier::Tier1Ram),
+        mabox_control::DrainStrategy::Remote => Some(mabox_protocol::EvacuationTier::Tier3Oss),
+        mabox_control::DrainStrategy::Destroy => None,
+    };
+    for (sb_id, fence) in active_fences {
+        if !detached_for_reattach.contains(sb_id) {
+            bus.publish(mabox_protocol::NodeLifecycleEvent::EvacuationTriggered {
+                sandbox_id: sb_id.clone(),
+                tenant: fence.tenant.clone(),
+                reason: "node_preemption_drain".to_owned(),
+                target_tier,
+            });
+        }
+    }
+}
+
+fn publish_direct_exec_lifecycle_event(
+    bus: Option<&crate::lifecycle_events::NodeLifecycleEventBus>,
+    result: &DataRpcResultPayload,
+    sandbox_name: &str,
+    tenant: &str,
+    operation_id: &str,
+    duration_ms: u64,
+) {
+    if let Some(bus) = bus
+        && let DataRpcResultPayload::Exec {
+            exit_code: Some(code),
+            error: None,
+            ..
+        } = result
+    {
+        bus.publish(mabox_protocol::NodeLifecycleEvent::ExecExited {
+            sandbox_id: sandbox_name.to_owned(),
+            tenant: tenant.to_owned(),
+            operation_id: operation_id.to_owned(),
+            exit_code: *code,
+            duration_ms,
+        });
+    }
+}
+
+fn publish_command_lifecycle_event(
+    bus: Option<&crate::lifecycle_events::NodeLifecycleEventBus>,
+    command_kind: &NodeCommandKind,
+    event: &NodeEvent,
+    sandbox_name: &str,
+    tenant: &str,
+    isolation_class: &str,
+    policy_local_only: bool,
+) {
+    let Some(bus) = bus else {
+        return;
+    };
+    if event.error.is_some() {
+        return;
+    }
+    if event.observed == SandboxStateWire::Running
+        && matches!(
+            command_kind,
+            NodeCommandKind::Start | NodeCommandKind::Restore { .. }
+        )
+    {
+        bus.publish(mabox_protocol::NodeLifecycleEvent::SandboxStarted {
+            sandbox_id: sandbox_name.to_owned(),
+            tenant: tenant.to_owned(),
+            isolation_class: isolation_class.to_owned(),
+            generation: event.generation,
+        });
+    } else if matches!(command_kind, NodeCommandKind::Pause) {
+        let target_tier = if policy_local_only {
+            Some(mabox_protocol::EvacuationTier::Tier2Nvme)
+        } else {
+            Some(mabox_protocol::EvacuationTier::Tier3Oss)
+        };
+        bus.publish(mabox_protocol::NodeLifecycleEvent::EvacuationTriggered {
+            sandbox_id: sandbox_name.to_owned(),
+            tenant: tenant.to_owned(),
+            reason: "sandbox_pause_evacuate".to_owned(),
+            target_tier,
+        });
+    }
+}
+
 #[must_use]
 fn compute_effective_poll_capacities(
     capacity_cpu: u32,
@@ -1630,21 +1746,18 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 pressure_hysteresis.is_soft_reclaim_active(),
                 latest_surplus_telemetry.map(|t| t.posture),
             );
-            if current_pressure_level != last_pressure_event_level {
-                last_pressure_event_level = current_pressure_level;
-                if let Some(bus) = &shared.lifecycle_events {
-                    let active_surplus = shared
-                        .active_fences
-                        .lock()
-                        .map_or(0, |f| u32::try_from(f.len()).unwrap_or(u32::MAX));
-                    bus.publish(mabox_protocol::NodeLifecycleEvent::MemoryPressure {
-                        host_memory_used_pct,
-                        host_cpu_used_pct,
-                        level: current_pressure_level,
-                        active_surplus_sandboxes: active_surplus,
-                    });
-                }
-            }
+            let active_surplus = shared
+                .active_fences
+                .lock()
+                .map_or(0, |f| u32::try_from(f.len()).unwrap_or(u32::MAX));
+            let _ = maybe_publish_pressure_transition(
+                &mut last_pressure_event_level,
+                current_pressure_level,
+                shared.lifecycle_events.as_deref(),
+                host_memory_used_pct,
+                host_cpu_used_pct,
+                active_surplus,
+            );
             match pressure_action {
                 mabox_core::fsm::node::HostPressureAction::ReclaimSoft => {
                     reclaim_across_shards(&shared.shards, config.log_prefix).await;
@@ -2327,28 +2440,13 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         has_non_detached,
     );
     let drain_report = if shutdown_plan.run_evacuation_drain {
-        if let Some(bus) = &shared.lifecycle_events
-            && let Ok(fences) = shared.active_fences.lock()
-        {
-            let target_tier = match effective_drain_strategy {
-                mabox_control::DrainStrategy::Peer => {
-                    Some(mabox_protocol::EvacuationTier::Tier1Ram)
-                }
-                mabox_control::DrainStrategy::Remote => {
-                    Some(mabox_protocol::EvacuationTier::Tier3Oss)
-                }
-                mabox_control::DrainStrategy::Destroy => None,
-            };
-            for (sb_id, fence) in fences.iter() {
-                if !detached_for_reattach.contains(sb_id) {
-                    bus.publish(mabox_protocol::NodeLifecycleEvent::EvacuationTriggered {
-                        sandbox_id: sb_id.clone(),
-                        tenant: fence.tenant.clone(),
-                        reason: "node_preemption_drain".to_owned(),
-                        target_tier,
-                    });
-                }
-            }
+        if let Ok(fences) = shared.active_fences.lock() {
+            publish_drain_evacuation_events(
+                shared.lifecycle_events.as_deref(),
+                effective_drain_strategy,
+                &fences,
+                &detached_for_reattach,
+            );
         }
         drain_all_shards_with_reporting(
             &shared.shards,
@@ -3705,27 +3803,20 @@ async fn execute_direct_exec_rpc<T: ControlTransport>(
         let succeeded = matches!(&result, DataRpcResultPayload::Exec { error: None, .. });
         metrics.record_exec(succeeded, exec_started.elapsed());
     }
-    if let Some(bus) = &ctx.lifecycle_events
-        && let DataRpcResultPayload::Exec {
-            exit_code: Some(code),
-            error: None,
-            ..
-        } = &result
-    {
-        let tenant_id = ctx
-            .sandbox_tenants
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&sandbox_name).cloned())
-            .unwrap_or_default();
-        bus.publish(mabox_protocol::NodeLifecycleEvent::ExecExited {
-            sandbox_id: sandbox_name.clone(),
-            tenant: tenant_id,
-            operation_id: operation_id.clone(),
-            exit_code: *code,
-            duration_ms: u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        });
-    }
+    let tenant_id = ctx
+        .sandbox_tenants
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&sandbox_name).cloned())
+        .unwrap_or_default();
+    publish_direct_exec_lifecycle_event(
+        ctx.lifecycle_events.as_deref(),
+        &result,
+        &sandbox_name,
+        &tenant_id,
+        &operation_id,
+        u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    );
 
     if let Err(error) = ctx.transport.complete_data_rpc(rpc_id, result).await {
         tracing::warn!(
@@ -5759,35 +5850,15 @@ async fn execute_command_dispatch<T: ControlTransport>(
             command_input_checkpoint_id.as_deref(),
         );
     }
-    if let Some(bus) = &ctx.lifecycle_events
-        && event.error.is_none()
-    {
-        if event.observed == SandboxStateWire::Running
-            && matches!(
-                command.kind,
-                NodeCommandKind::Start | NodeCommandKind::Restore { .. }
-            )
-        {
-            bus.publish(mabox_protocol::NodeLifecycleEvent::SandboxStarted {
-                sandbox_id: sandbox_name.clone(),
-                tenant: tenant.clone(),
-                isolation_class: backend_isolation_class.clone(),
-                generation: event.generation,
-            });
-        } else if matches!(command.kind, NodeCommandKind::Pause) {
-            let target_tier = if policy_local_only {
-                Some(mabox_protocol::EvacuationTier::Tier2Nvme)
-            } else {
-                Some(mabox_protocol::EvacuationTier::Tier3Oss)
-            };
-            bus.publish(mabox_protocol::NodeLifecycleEvent::EvacuationTriggered {
-                sandbox_id: sandbox_name.clone(),
-                tenant: tenant.clone(),
-                reason: "sandbox_pause_evacuate".to_owned(),
-                target_tier,
-            });
-        }
-    }
+    publish_command_lifecycle_event(
+        ctx.lifecycle_events.as_deref(),
+        &command.kind,
+        &event,
+        &sandbox_name,
+        &tenant,
+        &backend_isolation_class,
+        policy_local_only,
+    );
     if event.error.is_none()
         && let Some(cp) = event.checkpoint.as_ref()
         && let Some(signer) = &ctx.attestation_signer
@@ -12620,5 +12691,219 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), worker_task).await;
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn worker_lifecycle_event_helpers_cover_pressure_drain_direct_exec_and_pause_tiers() {
+        use mabox_protocol::{EvacuationTier, MemoryPressureLevel, NodeLifecycleEvent};
+
+        let bus = crate::lifecycle_events::NodeLifecycleEventBus::with_default_capacity("node-h");
+        let mut sub = bus.subscribe();
+
+        // 1. Pressure transitions emit only on level change.
+        let mut last = MemoryPressureLevel::Normal;
+        assert!(!super::maybe_publish_pressure_transition(
+            &mut last,
+            MemoryPressureLevel::Normal,
+            Some(&bus),
+            40,
+            20,
+            2
+        ));
+        assert!(sub.try_recv().unwrap().is_none());
+        assert!(super::maybe_publish_pressure_transition(
+            &mut last,
+            MemoryPressureLevel::SurplusOverflow,
+            Some(&bus),
+            85,
+            60,
+            3
+        ));
+        assert_eq!(last, MemoryPressureLevel::SurplusOverflow);
+        assert_eq!(
+            sub.try_recv().unwrap().unwrap().event,
+            NodeLifecycleEvent::MemoryPressure {
+                host_memory_used_pct: 85,
+                host_cpu_used_pct: 60,
+                level: MemoryPressureLevel::SurplusOverflow,
+                active_surplus_sandboxes: 3,
+            }
+        );
+        assert!(!super::maybe_publish_pressure_transition(
+            &mut last,
+            MemoryPressureLevel::SurplusOverflow,
+            Some(&bus),
+            86,
+            61,
+            3
+        ));
+        assert!(sub.try_recv().unwrap().is_none());
+
+        // 2. Drain evacuation skips detached sandboxes and maps all 3 DrainStrategy tiers.
+        let mut fences = std::collections::HashMap::new();
+        fences.insert(
+            "sb-evac".to_owned(),
+            super::ActiveSandboxFence {
+                tenant: "acme".to_owned(),
+                generation: 1,
+                fence_token: 1,
+                compat_class_id: None,
+                checkpoint_on_shutdown: true,
+            },
+        );
+        fences.insert(
+            "sb-detached".to_owned(),
+            super::ActiveSandboxFence {
+                tenant: "acme".to_owned(),
+                generation: 1,
+                fence_token: 1,
+                compat_class_id: None,
+                checkpoint_on_shutdown: false,
+            },
+        );
+        let detached: std::collections::HashSet<String> =
+            std::collections::HashSet::from(["sb-detached".to_owned()]);
+        for (strategy, expected_tier) in [
+            (
+                mabox_control::DrainStrategy::Peer,
+                Some(EvacuationTier::Tier1Ram),
+            ),
+            (
+                mabox_control::DrainStrategy::Remote,
+                Some(EvacuationTier::Tier3Oss),
+            ),
+            (mabox_control::DrainStrategy::Destroy, None),
+        ] {
+            super::publish_drain_evacuation_events(Some(&bus), strategy, &fences, &detached);
+            let env = sub.try_recv().unwrap().expect("drain event");
+            assert_eq!(
+                env.event,
+                NodeLifecycleEvent::EvacuationTriggered {
+                    sandbox_id: "sb-evac".to_owned(),
+                    tenant: "acme".to_owned(),
+                    reason: "node_preemption_drain".to_owned(),
+                    target_tier: expected_tier,
+                }
+            );
+            assert!(sub.try_recv().unwrap().is_none());
+        }
+
+        // 3. DirectExec RPC helper emits only on error: None with exit_code: Some(_).
+        super::publish_direct_exec_lifecycle_event(
+            Some(&bus),
+            &DataRpcResultPayload::Exec {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                exit_code: Some(7),
+                error: None,
+                attestation: None,
+            },
+            "sb-1",
+            "acme",
+            "op-dir-1",
+            12,
+        );
+        assert_eq!(
+            sub.try_recv().unwrap().unwrap().event,
+            NodeLifecycleEvent::ExecExited {
+                sandbox_id: "sb-1".to_owned(),
+                tenant: "acme".to_owned(),
+                operation_id: "op-dir-1".to_owned(),
+                exit_code: 7,
+                duration_ms: 12,
+            }
+        );
+        super::publish_direct_exec_lifecycle_event(
+            Some(&bus),
+            &DataRpcResultPayload::Exec {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                exit_code: Some(1),
+                error: Some("failed".to_owned()),
+                attestation: None,
+            },
+            "sb-1",
+            "acme",
+            "op-dir-2",
+            5,
+        );
+        assert!(sub.try_recv().unwrap().is_none());
+
+        // 4. Command lifecycle helper covers Start/Restore, Pause local vs remote tier, and error skip.
+        let ok_running = NodeEvent {
+            operation_id: "op-1".to_owned(),
+            sandbox: "sb-1".to_owned(),
+            generation: 2,
+            fence_token: 1,
+            observed: SandboxStateWire::Running,
+            checkpoint: None,
+            error: None,
+            attestation: None,
+        };
+        super::publish_command_lifecycle_event(
+            Some(&bus),
+            &NodeCommandKind::Start,
+            &ok_running,
+            "sb-1",
+            "acme",
+            "micro_vm",
+            false,
+        );
+        assert!(matches!(
+            sub.try_recv().unwrap().unwrap().event,
+            NodeLifecycleEvent::SandboxStarted { generation: 2, .. }
+        ));
+        super::publish_command_lifecycle_event(
+            Some(&bus),
+            &NodeCommandKind::Pause,
+            &NodeEvent {
+                observed: SandboxStateWire::Paused,
+                ..ok_running.clone()
+            },
+            "sb-1",
+            "acme",
+            "micro_vm",
+            true,
+        );
+        assert!(matches!(
+            sub.try_recv().unwrap().unwrap().event,
+            NodeLifecycleEvent::EvacuationTriggered {
+                target_tier: Some(EvacuationTier::Tier2Nvme),
+                ..
+            }
+        ));
+        super::publish_command_lifecycle_event(
+            Some(&bus),
+            &NodeCommandKind::Pause,
+            &NodeEvent {
+                observed: SandboxStateWire::Paused,
+                ..ok_running.clone()
+            },
+            "sb-1",
+            "acme",
+            "micro_vm",
+            false,
+        );
+        assert!(matches!(
+            sub.try_recv().unwrap().unwrap().event,
+            NodeLifecycleEvent::EvacuationTriggered {
+                target_tier: Some(EvacuationTier::Tier3Oss),
+                ..
+            }
+        ));
+        super::publish_command_lifecycle_event(
+            Some(&bus),
+            &NodeCommandKind::Start,
+            &NodeEvent {
+                error: Some("boom".to_owned()),
+                ..ok_running
+            },
+            "sb-1",
+            "acme",
+            "micro_vm",
+            false,
+        );
+        assert!(sub.try_recv().unwrap().is_none());
     }
 }

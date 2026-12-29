@@ -17924,40 +17924,8 @@ async fn record_builder_template_affinity_async(
     if normalized == existing.cached_artifacts {
         return;
     }
-    let metrics = NodeHeartbeatMetrics {
-        capacity_cpu: existing.capacity_cpu,
-        capacity_memory_mib: existing.capacity_memory_mib,
-        physical_cpu: existing.physical_cpu,
-        physical_memory_mib: existing.physical_memory_mib,
-        host_memory_used_pct: existing.host_memory_used_pct,
-        host_cpu_used_pct: existing.host_cpu_used_pct,
-        preempting: existing.preempting,
-        pool: existing.pool.clone(),
-        availability_zone: existing.availability_zone.clone(),
-        role: existing.role,
-        active_ingress_sandboxes: existing.active_ingress_sandboxes.clone(),
-        recent_activity_sandboxes: Vec::new(),
-        cached_artifacts: normalized,
-        peer_advertise_addr: existing.peer_advertise_addr.clone(),
-        mesh_advertise_addr: existing.mesh_advertise_addr.clone(),
-        release_id: existing.release_id.clone(),
-        agent_version: existing.agent_version.clone(),
-        supported_compat_classes: existing.supported_compat_classes.clone(),
-        reattach_capable: existing.reattach_capable,
-        isolation_classes: existing.isolation_classes.clone(),
-        capabilities: existing.capabilities.clone(),
-        capacity_cpu_millicores: existing.capacity_cpu_millicores,
-        capacity_gpus: existing.capacity_gpus,
-        gpu_model: existing.gpu_model.clone(),
-        gpu_vram_mib: existing.gpu_vram_mib,
-        cuda_driver_version: existing.cuda_driver_version.clone(),
-        gpu_arch: existing.gpu_arch.clone(),
-        cuda_checkpoint_available: existing.cuda_checkpoint_available,
-        trusted_tenant_scope: existing.trusted_tenant_scope.clone(),
-        host_zram: existing.host_zram.clone(),
-        surplus_telemetry: existing.surplus_telemetry,
-        attestation_public_key: existing.attestation_public_key.clone(),
-    };
+    let mut metrics = persisted_node_to_metrics(&existing);
+    metrics.cached_artifacts = normalized;
     let ts = existing
         .last_heartbeat_unix_ms
         .max(template.updated_unix_ms);
@@ -36257,5 +36225,87 @@ mod tests {
         assert!(
             super::parse_rebalance_request(b"{not-json", crate::MigrationTransport::Auto).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn persisted_node_to_metrics_and_builder_affinity_preserve_surplus_telemetry_issue_235() {
+        use super::TypedNodePoll;
+
+        let dir =
+            std::env::temp_dir().join(format!("mabox-surplus-affinity-235-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = ControlServer::new(dir.join("control.json"));
+        let telemetry = crate::HostSurplusTelemetry {
+            posture: crate::HostSurplusPosture::Open,
+            reserved_cpus: 24,
+            surplus_cpus: 168,
+            reserved_pinned_ram_mib: 65_536,
+            surplus_memory_mib: 196_096,
+            surplus_high_watermark_pct: 80,
+        };
+        let _ = server
+            .poll_node_all_typed(TypedNodePoll {
+                node_id: "builder-gpu-1".to_owned(),
+                capacity_cpu: 192,
+                capacity_memory_mib: 262_144,
+                physical_cpu: 192,
+                physical_memory_mib: 262_144,
+                capacity_gpus: 8,
+                surplus_telemetry: Some(telemetry),
+                now_unix_ms: 1_000,
+                ..TypedNodePoll::default()
+            })
+            .await
+            .expect("register builder node");
+
+        let persisted = server
+            .repo
+            .get_node("builder-gpu-1")
+            .await
+            .expect("get node")
+            .expect("node exists");
+        let metrics = super::persisted_node_to_metrics(&persisted);
+        assert_eq!(metrics.capacity_cpu, 192);
+        assert_eq!(metrics.capacity_gpus, 8);
+        assert_eq!(metrics.surplus_telemetry, Some(telemetry));
+
+        let template: crate::TemplateRecord = serde_json::from_value(serde_json::json!({
+            "tenant": "acme",
+            "template_id": "tpl-affinity",
+            "version": 1,
+            "status": "ready",
+            "spec": { "base_image": "alpine:3.20" },
+            "rootfs_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "assigned_builder_node": "builder-gpu-1",
+            "created_unix_ms": 1000,
+            "updated_unix_ms": 1020
+        }))
+        .expect("template record");
+        super::record_builder_template_affinity_async(
+            server.repo.as_ref(),
+            &server.runtime,
+            &template,
+        )
+        .await;
+
+        let after = server
+            .repo
+            .get_node("builder-gpu-1")
+            .await
+            .expect("get node after")
+            .expect("node exists after");
+        assert!(
+            after
+                .cached_artifacts
+                .iter()
+                .any(|k| k.contains("0123456789abcdef")),
+            "builder node should record template CAS affinity key"
+        );
+        assert_eq!(
+            after.surplus_telemetry,
+            Some(telemetry),
+            "builder affinity update must preserve surplus_telemetry"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

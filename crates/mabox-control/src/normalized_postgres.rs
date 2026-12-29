@@ -2995,40 +2995,12 @@ impl NormalizedPostgresStore {
             let per_gpu_vram = node_vram_by_id.get(&node_id).copied().unwrap_or(0);
             let entry = usage.entry(node_id).or_default();
             if active_resources {
-                let effective_millicores = u64::from(
-                    policy
-                        .0
-                        .cpu_millicores
-                        .unwrap_or_else(|| u32::from(spec.0.vcpu_count).saturating_mul(1_000)),
+                entry.record_active_sandbox(
+                    spec.0.vcpu_count,
+                    spec.0.memory_mib,
+                    &policy.0,
+                    per_gpu_vram,
                 );
-                let mem_mib = u64::from(spec.0.memory_mib);
-                entry.allocated_cpu = entry
-                    .allocated_cpu
-                    .saturating_add(u32::from(spec.0.vcpu_count));
-                entry.allocated_cpu_millicores = entry
-                    .allocated_cpu_millicores
-                    .saturating_add(effective_millicores);
-                entry.allocated_memory_mib = entry.allocated_memory_mib.saturating_add(mem_mib);
-                if policy.0.gpu_count == 0 {
-                    entry.allocated_surplus_cpu_millicores = entry
-                        .allocated_surplus_cpu_millicores
-                        .saturating_add(effective_millicores);
-                    entry.allocated_surplus_memory_mib =
-                        entry.allocated_surplus_memory_mib.saturating_add(mem_mib);
-                }
-                if policy.0.gpu_vram_mib.is_none() {
-                    entry.allocated_gpus = entry
-                        .allocated_gpus
-                        .saturating_add(u32::from(policy.0.gpu_count));
-                }
-                entry.allocated_gpu_vram_mib = entry.allocated_gpu_vram_mib.saturating_add(
-                    mabox_core::fsm::node::effective_sandbox_gpu_vram_mib(
-                        policy.0.gpu_count,
-                        policy.0.gpu_vram_mib,
-                        per_gpu_vram,
-                    ),
-                );
-                entry.active_sandboxes = entry.active_sandboxes.saturating_add(1);
             }
             if blocks_drain {
                 entry.drain_blocking_sandboxes = entry.drain_blocking_sandboxes.saturating_add(1);
@@ -6610,6 +6582,8 @@ async fn sync_sequences(tx: &Transaction<'_>, state: &ControlState) -> Result<()
     Ok(())
 }
 
+// Requires live PostgreSQL `Transaction<'_>` (covered by fvdd-deep Postgres TCK).
+#[cfg_attr(mutants, mutants::skip)]
 #[allow(clippy::too_many_lines)]
 async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState, StoreError> {
     let meta = tx
@@ -7205,6 +7179,8 @@ async fn apply_idempotency_delta(
     Ok(())
 }
 
+// Requires live PostgreSQL `Transaction<'_>` (covered by fvdd-deep Postgres TCK).
+#[cfg_attr(mutants, mutants::skip)]
 #[allow(clippy::too_many_lines)]
 async fn apply_node_delta(
     tx: &Transaction<'_>,
@@ -7988,6 +7964,14 @@ mod tests {
             .build()
             .expect("tokio rt");
         assert!(rt.block_on(invalid.node_capacities_async()).is_err());
+        assert!(rt.block_on(invalid.list_nodes_async()).is_err());
+        assert!(rt.block_on(invalid.get_node_async("node-1")).is_err());
+        assert!(
+            rt.block_on(
+                invalid.list_healthy_cache_nodes_async("default", None, None, 1_000, 30_000)
+            )
+            .is_err()
+        );
     }
 
     #[test]

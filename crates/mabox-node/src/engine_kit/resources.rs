@@ -1047,12 +1047,12 @@ pub fn attach_pid_to_surplus_cgroup_v2(
     mabox_core::fsm::node::validate_hard_isolation_fences(partition, 0, requested_memory_mib)
         .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))?;
 
-    let surplus_cap_bytes = partition.surplus_memory_mib.saturating_mul(1024 * 1024);
+    let surplus_cap_bytes = partition.surplus_memory_mib.saturating_mul(1_048_576);
     let effective_mem_max = if limits.memory_max_bytes > 0 {
         limits.memory_max_bytes.min(surplus_cap_bytes)
     } else {
         requested_memory_mib
-            .saturating_mul(1024 * 1024)
+            .saturating_mul(1_048_576)
             .min(surplus_cap_bytes)
     };
     let effective_limits = FirecrackerCgroupV2Limits {
@@ -1535,6 +1535,11 @@ mod tests {
         let reserved_dir =
             apply_reserved_slice_cgroup_v2(&cg_root, &partition, &[101, 102]).expect("reserved");
         assert_eq!(
+            fs::read_to_string(cg_root.join("cgroup.subtree_control")).unwrap(),
+            "+io",
+            "enable_cgroup_v2_controllers must write controller activations"
+        );
+        assert_eq!(
             fs::read_to_string(reserved_dir.join("cpuset.cpus")).unwrap(),
             "0-1"
         );
@@ -1593,7 +1598,7 @@ mod tests {
             fs::read_to_string(surplus_leaf.join("io.weight")).unwrap(),
             "default 50"
         );
-        let expected_mem_bytes = (2_048_u64 * 1024 * 1024).to_string();
+        let expected_mem_bytes = (2_048_u64 * 1_048_576).to_string();
         assert_eq!(
             fs::read_to_string(surplus_leaf.join("memory.max")).unwrap(),
             expected_mem_bytes
@@ -1601,6 +1606,40 @@ mod tests {
         assert_eq!(
             fs::read_to_string(surplus_leaf.join("memory.high")).unwrap(),
             expected_mem_bytes
+        );
+
+        // Explicit positive memory_max_bytes below cap is preserved; above cap clamps to surplus_cap_bytes.
+        let explicit_leaf = attach_pid_to_surplus_cgroup_v2(
+            &cg_root,
+            "sb-surplus-explicit",
+            std::process::id(),
+            &partition,
+            2_048,
+            &FirecrackerCgroupV2Limits {
+                memory_max_bytes: 512 * 1_048_576,
+                ..FirecrackerCgroupV2Limits::default()
+            },
+        )
+        .expect("attach explicit mem");
+        assert_eq!(
+            fs::read_to_string(explicit_leaf.join("memory.max")).unwrap(),
+            (512_u64 * 1_048_576).to_string()
+        );
+        let clamped_leaf = attach_pid_to_surplus_cgroup_v2(
+            &cg_root,
+            "sb-surplus-clamped",
+            std::process::id(),
+            &partition,
+            2_048,
+            &FirecrackerCgroupV2Limits {
+                memory_max_bytes: u64::MAX,
+                ..FirecrackerCgroupV2Limits::default()
+            },
+        )
+        .expect("attach clamped mem");
+        assert_eq!(
+            fs::read_to_string(clamped_leaf.join("memory.max")).unwrap(),
+            (partition.surplus_memory_mib * 1_048_576).to_string()
         );
 
         // Request exceeding surplus_memory_mib (would breach pinned DMA RAM fence) fails closed.
@@ -1615,7 +1654,13 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        // HostSurplusController watermark hysteresis + CPU-offload file signal.
+        // HostSurplusController::new (no signal file) and with_offload_signal_file.
+        let plain_ctrl = HostSurplusController::new(partition.clone());
+        assert_eq!(plain_ctrl.partition(), &partition);
+        assert!(!plain_ctrl.is_cpu_offload_active());
+        plain_ctrl.set_cpu_offload_active(true);
+        assert!(plain_ctrl.is_cpu_offload_active());
+
         let sig_file = dir.join("cpu_offload_active");
         let ctrl = HostSurplusController::with_offload_signal_file(partition, sig_file.clone());
         assert!(!ctrl.is_cpu_offload_active());

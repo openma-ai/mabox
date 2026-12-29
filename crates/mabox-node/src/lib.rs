@@ -20979,4 +20979,65 @@ pub(crate) mod test_script_util {
         rt.sandboxes.remove(&id);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn firecracker_attach_cgroup_routes_to_surplus_slice_when_partitioned_issue_235() {
+        use crate::{FirecrackerRuntime, FirecrackerRuntimeConfig};
+        use std::path::PathBuf;
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fc-surplus-cg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let cg_root = root.join("cgroup");
+        std::fs::create_dir_all(&cg_root).unwrap();
+        let partition = mabox_core::fsm::node::derive_host_resource_partition(
+            8, 16_384, 4_096, 512, None, None, None,
+        )
+        .expect("partition");
+        let id = mabox_core::SandboxId::new("sb-fc-surplus").expect("id");
+
+        let mut cfg = FirecrackerRuntimeConfig::new(
+            root.join("runtime"),
+            PathBuf::from("/usr/bin/true"),
+            PathBuf::from("/dev/null"),
+        );
+        cfg.cgroup_v2_root = Some(cg_root.clone());
+        cfg.surplus_partition = Some(partition);
+        let rt = FirecrackerRuntime::new(cfg);
+        let surplus_leaf = rt
+            .attach_firecracker_cgroup(&id, std::process::id(), 1_024, None)
+            .expect("surplus cgroup attached");
+        assert!(surplus_leaf.starts_with(cg_root.join("mabox-surplus.slice")));
+        assert_eq!(
+            std::fs::read_to_string(surplus_leaf.join("cpuset.cpus")).unwrap(),
+            "2-7"
+        );
+        assert_eq!(
+            std::fs::read_to_string(surplus_leaf.join("cpu.weight")).unwrap(),
+            "100"
+        );
+        assert_eq!(
+            std::fs::read_to_string(surplus_leaf.join("io.weight")).unwrap(),
+            "default 50"
+        );
+
+        let mut plain_cfg = FirecrackerRuntimeConfig::new(
+            root.join("runtime-plain"),
+            PathBuf::from("/usr/bin/true"),
+            PathBuf::from("/dev/null"),
+        );
+        plain_cfg.cgroup_v2_root = Some(cg_root.clone());
+        let plain_rt = FirecrackerRuntime::new(plain_cfg);
+        let plain_leaf = plain_rt
+            .attach_firecracker_cgroup(&id, std::process::id(), 1_024, None)
+            .expect("default cgroup attached");
+        assert!(plain_leaf.starts_with(cg_root.join("mabox.slice")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

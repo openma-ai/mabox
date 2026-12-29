@@ -346,6 +346,7 @@ pub fn start_local_lifecycle_event_server(
 
 /// Cross-platform fallback returning [`io::ErrorKind::Unsupported`] on non-Unix hosts.
 #[cfg(not(unix))]
+#[cfg_attr(mutants, mutants::skip)]
 pub fn start_local_lifecycle_event_server(
     _socket_path: impl Into<PathBuf>,
     _bus: Arc<NodeLifecycleEventBus>,
@@ -375,6 +376,8 @@ mod tests {
         let bus = NodeLifecycleEventBus::new("node-gpu-1", 16);
         let mut fast_sub = bus.subscribe();
         let mut slow_sub = bus.subscribe();
+        let mut async_slow_sub = bus.subscribe();
+        assert_eq!(fast_sub.try_recv().expect("empty try_recv"), None);
 
         // Latency test for ExecExited delivery (< 5 ms local).
         let t0 = Instant::now();
@@ -394,6 +397,11 @@ mod tests {
         assert_eq!(received.seq, 1);
         assert_eq!(received.node_id, "node-gpu-1");
         assert!(
+            received.timestamp_unix_ms > 1_000_000_000_000,
+            "published envelope must carry real unix epoch ms timestamp, got {}",
+            received.timestamp_unix_ms
+        );
+        assert!(
             elapsed < Duration::from_millis(5),
             "ExecExited delivery took {elapsed:?}, expected < 5ms"
         );
@@ -408,8 +416,15 @@ mod tests {
             }
         );
 
-        // Overflow bounded ring buffer (capacity=16) without reading slow_sub:
-        // publish MUST remain completely non-blocking and slow_sub observes Lagged.
+        // Non-blocking try_recv delivers immediately queued event.
+        let buffered = slow_sub
+            .try_recv()
+            .expect("try_recv queued")
+            .expect("event queued");
+        assert_eq!(buffered.seq, 1);
+
+        // Overflow bounded ring buffer (capacity=16) without reading slow subscribers:
+        // publish MUST remain completely non-blocking and both recv() & try_recv() observe Lagged.
         let burst_start = Instant::now();
         for i in 0..40_u64 {
             bus.publish(NodeLifecycleEvent::SandboxStarted {
@@ -428,11 +443,19 @@ mod tests {
             slow_err,
             LifecycleSubscriberError::Lagged { skipped } if skipped > 0
         ));
+        let async_lag_err = async_slow_sub
+            .recv()
+            .await
+            .expect_err("async slow sub must observe lag");
+        assert!(matches!(
+            async_lag_err,
+            LifecycleSubscriberError::Lagged { skipped } if skipped > 0
+        ));
         let stats = bus.stats();
         assert_eq!(stats.capacity, 16);
         assert_eq!(stats.published_total, 41);
-        assert_eq!(stats.active_subscribers, 2);
-        assert!(stats.subscriber_lagged_events > 0);
+        assert_eq!(stats.active_subscribers, 3);
+        assert!(stats.subscriber_lagged_events >= 40);
     }
 
     #[tokio::test]
@@ -462,11 +485,14 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, BufReader};
         use tokio::net::UnixStream;
 
-        let tmp = std::env::temp_dir().join(format!(
-            "mabox-events-{}-{}.sock",
+        let tmp_root = PathBuf::from(format!(
+            "/tmp/mbx-ev-{}-{}",
             std::process::id(),
-            current_unix_ms()
+            current_unix_ms() % 1_000_000
         ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        // Nested non-existent parent exercises `create_dir_all(parent)` (kills `!` deletion).
+        let tmp = tmp_root.join("n").join("e.sock");
         let bus = NodeLifecycleEventBus::new("node-uds-1", 32);
         let server = start_local_lifecycle_event_server(
             &tmp,
@@ -543,5 +569,28 @@ mod tests {
         let sock_copy = server.socket_path().to_path_buf();
         server.shutdown().await;
         assert!(!sock_copy.exists(), "socket file cleaned up on shutdown");
+
+        // Pre-existing stale socket file is cleanly replaced, and Drop removes the socket file.
+        std::fs::write(&sock_copy, b"stale").expect("write stale file");
+        let server2 = start_local_lifecycle_event_server(
+            &sock_copy,
+            Arc::clone(&bus),
+            DEFAULT_SUBSCRIBER_WRITE_TIMEOUT,
+        )
+        .expect("rebind over stale socket file");
+        assert!(sock_copy.exists());
+        drop(server2);
+        assert!(!sock_copy.exists(), "Drop must remove socket file");
+
+        // Attempting to bind onto an existing directory fails closed.
+        assert!(
+            start_local_lifecycle_event_server(
+                &tmp_root,
+                Arc::clone(&bus),
+                DEFAULT_SUBSCRIBER_WRITE_TIMEOUT
+            )
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

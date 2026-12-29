@@ -818,97 +818,120 @@ mod tests {
         assert!(report.states_explored >= 16);
         assert!(!report.truncated);
 
-        // Negative anti-vacuity counterexamples proving every invariant guard fires.
+        // Negative anti-vacuity counterexamples proving every invariant guard fires
+        // through BOTH the inherent method and PureStateMachine::check_invariants.
+        let bad_cases = [
+            (
+                HostSurplusOversubState {
+                    max_surplus_sandboxes: 0,
+                    ..initial
+                },
+                "MaxSurplusPositive",
+            ),
+            (
+                HostSurplusOversubState {
+                    active_surplus: 3,
+                    ..initial
+                },
+                "ActiveSurplusWithinCapacity",
+            ),
+            (
+                HostSurplusOversubState {
+                    active_surplus: 1,
+                    preemptible_surplus: 2,
+                    ..initial
+                },
+                "PreemptibleBoundedByActive",
+            ),
+            (
+                HostSurplusOversubState {
+                    active_surplus: 1,
+                    preemptible_surplus: 0,
+                    evacuating_surplus: 1,
+                    ..initial
+                },
+                "EvacuatingBoundedByPreemptible",
+            ),
+            (
+                HostSurplusOversubState {
+                    active_surplus: 2,
+                    preemptible_surplus: 2,
+                    evacuating_surplus: 2,
+                    ..initial
+                },
+                "EvacuatingBoundedByPreemptible",
+            ),
+            (
+                HostSurplusOversubState {
+                    phase: SurplusOversubPhase::Open,
+                    watermark_high: true,
+                    ..initial
+                },
+                "PressureOrOffloadCannotBeOpen",
+            ),
+            (
+                HostSurplusOversubState {
+                    phase: SurplusOversubPhase::Open,
+                    cpu_offload_active: true,
+                    ..initial
+                },
+                "PressureOrOffloadCannotBeOpen",
+            ),
+            (
+                HostSurplusOversubState {
+                    phase: SurplusOversubPhase::Overflowing,
+                    ..initial
+                },
+                "ClearPostureMustBeOpen",
+            ),
+            (
+                HostSurplusOversubState {
+                    phase: SurplusOversubPhase::Shedding,
+                    watermark_high: true,
+                    evacuating_surplus: 0,
+                    ..initial
+                },
+                "SheddingRequiresActiveEvacuation",
+            ),
+            (
+                HostSurplusOversubState {
+                    phase: SurplusOversubPhase::Overflowing,
+                    watermark_high: true,
+                    active_surplus: 1,
+                    preemptible_surplus: 1,
+                    evacuating_surplus: 1,
+                    ..initial
+                },
+                "NonSheddingHasZeroEvacuating",
+            ),
+            (
+                HostSurplusOversubState {
+                    fence_epoch: 0,
+                    ..initial
+                },
+                "FenceEpochPositive",
+            ),
+        ];
+        for (bad, expected_err) in bad_cases {
+            assert_eq!(bad.check_invariants(), Err(expected_err));
+            assert_eq!(
+                <HostSurplusOversubFsm as PureStateMachine>::check_invariants(&bad),
+                Err(expected_err)
+            );
+        }
+        // Valid shedding state after watermark/offload clear still upholds invariants.
+        let valid_clear_shedding = HostSurplusOversubState {
+            phase: SurplusOversubPhase::Shedding,
+            active_surplus: 1,
+            preemptible_surplus: 1,
+            evacuating_surplus: 1,
+            watermark_high: false,
+            cpu_offload_active: false,
+            ..initial
+        };
         assert_eq!(
-            HostSurplusOversubState {
-                max_surplus_sandboxes: 0,
-                ..initial
-            }
-            .check_invariants(),
-            Err("MaxSurplusPositive")
-        );
-        assert_eq!(
-            HostSurplusOversubState {
-                active_surplus: 3,
-                ..initial
-            }
-            .check_invariants(),
-            Err("ActiveSurplusWithinCapacity")
-        );
-        assert_eq!(
-            HostSurplusOversubState {
-                active_surplus: 1,
-                preemptible_surplus: 2,
-                ..initial
-            }
-            .check_invariants(),
-            Err("PreemptibleBoundedByActive")
-        );
-        assert_eq!(
-            HostSurplusOversubState {
-                active_surplus: 1,
-                preemptible_surplus: 1,
-                evacuating_surplus: 2,
-                ..initial
-            }
-            .check_invariants(),
-            Err("EvacuatingBoundedByPreemptible")
-        );
-        assert_eq!(
-            HostSurplusOversubState {
-                phase: SurplusOversubPhase::Open,
-                watermark_high: true,
-                ..initial
-            }
-            .check_invariants(),
-            Err("PressureOrOffloadCannotBeOpen")
-        );
-        assert_eq!(
-            HostSurplusOversubState {
-                phase: SurplusOversubPhase::Open,
-                cpu_offload_active: true,
-                ..initial
-            }
-            .check_invariants(),
-            Err("PressureOrOffloadCannotBeOpen")
-        );
-        assert_eq!(
-            HostSurplusOversubState {
-                phase: SurplusOversubPhase::Overflowing,
-                ..initial
-            }
-            .check_invariants(),
-            Err("ClearPostureMustBeOpen")
-        );
-        assert_eq!(
-            HostSurplusOversubState {
-                phase: SurplusOversubPhase::Shedding,
-                watermark_high: true,
-                evacuating_surplus: 0,
-                ..initial
-            }
-            .check_invariants(),
-            Err("SheddingRequiresActiveEvacuation")
-        );
-        assert_eq!(
-            HostSurplusOversubState {
-                phase: SurplusOversubPhase::Overflowing,
-                watermark_high: true,
-                active_surplus: 1,
-                preemptible_surplus: 1,
-                evacuating_surplus: 1,
-                ..initial
-            }
-            .check_invariants(),
-            Err("NonSheddingHasZeroEvacuating")
-        );
-        assert_eq!(
-            HostSurplusOversubState {
-                fence_epoch: 0,
-                ..initial
-            }
-            .check_invariants(),
-            Err("FenceEpochPositive")
+            <HostSurplusOversubFsm as PureStateMachine>::check_invariants(&valid_clear_shedding),
+            Ok(())
         );
     }
 
@@ -921,6 +944,7 @@ mod tests {
             parse_cpu_range_list("0-2,5-6").unwrap(),
             vec![0, 1, 2, 5, 6]
         );
+        assert_eq!(parse_cpu_range_list("3-3").unwrap(), vec![3]);
         assert_eq!(parse_cpu_range_list("7").unwrap(), vec![7]);
         assert!(parse_cpu_range_list("").is_err());
         assert!(parse_cpu_range_list("0,,2").is_err());
@@ -980,6 +1004,20 @@ mod tests {
         assert_eq!(tele.surplus_memory_mib, gpu_host.surplus_memory_mib);
         assert_eq!(tele.surplus_high_watermark_pct, 80);
 
+        // Kernel reserve clamps strictly to total_memory_mib / 2 (kills / -> * or % mutants).
+        let clamped_kernel =
+            derive_host_resource_partition(8, 1024, 256, 800, None, None, None).unwrap();
+        assert_eq!(clamped_kernel.host_kernel_reserve_mib, 512);
+        assert_eq!(clamped_kernel.surplus_memory_mib, 256);
+        assert!(clamped_kernel.has_surplus_capacity());
+
+        // Non-empty surplus CPUs with zero surplus RAM must report has_surplus_capacity() == false.
+        let zero_surplus_ram =
+            derive_host_resource_partition(8, 1024, 512, 512, None, None, None).unwrap();
+        assert_eq!(zero_surplus_ram.surplus_cpus.len(), 6);
+        assert_eq!(zero_surplus_ram.surplus_memory_mib, 0);
+        assert!(!zero_surplus_ram.has_surplus_capacity());
+
         // Single-CPU host has zero surplus capacity.
         let tiny = derive_host_resource_partition(1, 1024, 128, 256, None, None, None).unwrap();
         assert!(!tiny.has_surplus_capacity());
@@ -997,7 +1035,7 @@ mod tests {
         assert!(derive_host_resource_partition(8, 1024, 128, 0, None, Some(99), Some(26)).is_err());
         assert!(derive_host_resource_partition(8, 1024, 128, 0, None, Some(20), Some(20)).is_err());
 
-        // Hard isolation fence checks.
+        // Hard isolation fence checks (assert exact reason for empty reserved vs empty surplus).
         assert!(validate_hard_isolation_fences(&gpu_host, 0, 1024).is_ok());
         assert!(validate_hard_isolation_fences(&gpu_host, 0, gpu_host.surplus_memory_mib).is_ok());
         assert!(validate_hard_isolation_fences(&gpu_host, 1, 1024).is_err());
@@ -1005,11 +1043,23 @@ mod tests {
         assert!(
             validate_hard_isolation_fences(&gpu_host, 0, gpu_host.surplus_memory_mib + 1).is_err()
         );
-        assert!(validate_hard_isolation_fences(&tiny, 0, 64).is_err());
+        assert_eq!(
+            validate_hard_isolation_fences(&tiny, 0, 64),
+            Err("host partition lacks non-empty disjoint reserved and surplus cpusets")
+        );
+        let mut empty_reserved = gpu_host.clone();
+        empty_reserved.reserved_cpus.clear();
+        assert_eq!(
+            validate_hard_isolation_fences(&empty_reserved, 0, 64),
+            Err("host partition lacks non-empty disjoint reserved and surplus cpusets")
+        );
 
         let mut overlap = gpu_host.clone();
         overlap.surplus_cpuset = "23-191".to_owned();
-        assert!(validate_hard_isolation_fences(&overlap, 0, 64).is_err());
+        assert_eq!(
+            validate_hard_isolation_fences(&overlap, 0, 64),
+            Err("reserved and surplus cpuset.cpus overlap")
+        );
 
         let mut bad_cpu_w = gpu_host.clone();
         bad_cpu_w.reserved_cpu_weight = bad_cpu_w.surplus_cpu_weight;
@@ -1129,6 +1179,45 @@ mod tests {
                 SurplusOverflowReason::InsufficientSurplusCapacity
             )
         );
+        // Zero-sized requests still fail closed when either surplus CPU or surplus RAM is 0.
+        assert_eq!(
+            evaluate_gpu_host_surplus_admission(
+                1,
+                Some(&HostSurplusTelemetry {
+                    surplus_cpus: 0,
+                    ..open_tele
+                }),
+                0,
+                0,
+                0,
+                0,
+                0
+            ),
+            SurplusPlacementDecision::OverflowToCpuOnlyPool(
+                SurplusOverflowReason::InsufficientSurplusCapacity
+            )
+        );
+        assert_eq!(
+            evaluate_gpu_host_surplus_admission(
+                1,
+                Some(&HostSurplusTelemetry {
+                    surplus_memory_mib: 0,
+                    ..open_tele
+                }),
+                0,
+                0,
+                0,
+                0,
+                0
+            ),
+            SurplusPlacementDecision::OverflowToCpuOnlyPool(
+                SurplusOverflowReason::InsufficientSurplusCapacity
+            )
+        );
+        assert_eq!(
+            evaluate_gpu_host_surplus_admission(1, Some(&open_tele), 0, 0, 0, 0, 0),
+            SurplusPlacementDecision::AdmitLocalSurplus
+        );
         assert_eq!(
             evaluate_gpu_host_surplus_admission(
                 1,
@@ -1217,6 +1306,92 @@ mod tests {
             shed_start.effects,
             vec![HostSurplusOversubEffect::EvacuatePreemptibleSurplus { epoch: 1 }]
         );
+        // Release is rejected while shedding is in flight.
+        assert!(
+            HostSurplusOversubFsm::step(
+                &shed_start.state,
+                &HostSurplusOversubEvent::ReleaseSurplus { preemptible: true }
+            )
+            .is_err()
+        );
+        // Clearing offload while shedding keeps phase == Shedding, advertises Overflowing,
+        // and still blocks new admissions with WatermarkExceeded.
+        let shed_offload_cleared = HostSurplusOversubFsm::step(
+            &shed_start.state,
+            &HostSurplusOversubEvent::CpuOffloadStop,
+        )
+        .unwrap()
+        .state;
+        assert_eq!(shed_offload_cleared.phase, SurplusOversubPhase::Shedding);
+        assert_eq!(
+            shed_offload_cleared.advertised_posture(),
+            HostSurplusPosture::Overflowing
+        );
+        assert_eq!(
+            HostSurplusOversubFsm::step(
+                &shed_offload_cleared,
+                &HostSurplusOversubEvent::AdmitSurplus { preemptible: true }
+            )
+            .unwrap()
+            .effects,
+            vec![HostSurplusOversubEffect::OverflowToCpuOnlyPool(
+                SurplusOverflowReason::WatermarkExceeded
+            )]
+        );
+        // Completing or aborting shed when both pressure flags are clear returns to Open.
+        let aborted_to_open = HostSurplusOversubFsm::step(
+            &shed_offload_cleared,
+            &HostSurplusOversubEvent::AbortPreemptiveShed,
+        )
+        .unwrap()
+        .state;
+        assert_eq!(aborted_to_open.phase, SurplusOversubPhase::Open);
+        let done_to_open = HostSurplusOversubFsm::step(
+            &shed_offload_cleared,
+            &HostSurplusOversubEvent::CompletePreemptiveShed { epoch: 1 },
+        )
+        .unwrap()
+        .state;
+        assert_eq!(done_to_open.phase, SurplusOversubPhase::Open);
+        assert_eq!(done_to_open.active_surplus, 0);
+
+        // Watermark + offload simultaneous interaction: clearing only one stays Overflowing.
+        let both_active =
+            HostSurplusOversubFsm::step(&st2, &HostSurplusOversubEvent::WatermarkHigh)
+                .unwrap()
+                .state;
+        let only_offload =
+            HostSurplusOversubFsm::step(&both_active, &HostSurplusOversubEvent::WatermarkClear)
+                .unwrap()
+                .state;
+        assert_eq!(only_offload.phase, SurplusOversubPhase::Overflowing);
+        let only_wm =
+            HostSurplusOversubFsm::step(&both_active, &HostSurplusOversubEvent::CpuOffloadStop)
+                .unwrap()
+                .state;
+        assert_eq!(only_wm.phase, SurplusOversubPhase::Overflowing);
+        let shed_from_wm =
+            HostSurplusOversubFsm::step(&only_wm, &HostSurplusOversubEvent::BeginPreemptiveShed)
+                .unwrap()
+                .state;
+        let shed_wm_cleared =
+            HostSurplusOversubFsm::step(&shed_from_wm, &HostSurplusOversubEvent::WatermarkClear)
+                .unwrap()
+                .state;
+        assert_eq!(shed_wm_cleared.phase, SurplusOversubPhase::Shedding);
+        let shed_wm_reasserted =
+            HostSurplusOversubFsm::step(&shed_wm_cleared, &HostSurplusOversubEvent::WatermarkHigh)
+                .unwrap()
+                .state;
+        assert_eq!(shed_wm_reasserted.phase, SurplusOversubPhase::Shedding);
+        let shed_offload_reasserted = HostSurplusOversubFsm::step(
+            &shed_wm_cleared,
+            &HostSurplusOversubEvent::CpuOffloadStart,
+        )
+        .unwrap()
+        .state;
+        assert_eq!(shed_offload_reasserted.phase, SurplusOversubPhase::Shedding);
+
         // Stale epoch rejected.
         assert!(
             HostSurplusOversubFsm::step(
@@ -1280,6 +1455,13 @@ mod tests {
             HostSurplusOversubFsm::step(&wm_clr, &HostSurplusOversubEvent::AbortPreemptiveShed)
                 .is_err()
         );
+        assert!(
+            HostSurplusOversubFsm::step(
+                &wm_clr,
+                &HostSurplusOversubEvent::ReleaseSurplus { preemptible: false }
+            )
+            .is_err()
+        );
         // Non-preemptible admit & release guards.
         let np = HostSurplusOversubFsm::step(
             &wm_clr,
@@ -1322,5 +1504,159 @@ mod tests {
         .unwrap()
         .state;
         assert_eq!(pr_done.active_surplus, 0);
+
+        // Direct single-condition defensive-guard mutation tests on malformed states.
+        let base_shed_ready = HostSurplusOversubState {
+            phase: SurplusOversubPhase::Overflowing,
+            max_surplus_sandboxes: 2,
+            active_surplus: 1,
+            preemptible_surplus: 1,
+            evacuating_surplus: 0,
+            watermark_high: true,
+            cpu_offload_active: false,
+            fence_epoch: 1,
+            evac_epoch: 0,
+        };
+        assert_eq!(
+            HostSurplusOversubState {
+                phase: SurplusOversubPhase::Open,
+                watermark_high: true,
+                ..base_shed_ready
+            }
+            .advertised_posture(),
+            HostSurplusPosture::Overflowing
+        );
+        assert_eq!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    phase: SurplusOversubPhase::Open,
+                    watermark_high: true,
+                    ..base_shed_ready
+                },
+                &HostSurplusOversubEvent::AdmitSurplus { preemptible: true }
+            )
+            .unwrap()
+            .effects,
+            vec![HostSurplusOversubEffect::OverflowToCpuOnlyPool(
+                SurplusOverflowReason::WatermarkExceeded
+            )]
+        );
+        // BeginPreemptiveShed single-condition guards:
+        assert!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    phase: SurplusOversubPhase::Open,
+                    ..base_shed_ready
+                },
+                &HostSurplusOversubEvent::BeginPreemptiveShed
+            )
+            .is_err()
+        );
+        assert!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    watermark_high: false,
+                    cpu_offload_active: false,
+                    ..base_shed_ready
+                },
+                &HostSurplusOversubEvent::BeginPreemptiveShed
+            )
+            .is_err()
+        );
+        assert!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    preemptible_surplus: 0,
+                    ..base_shed_ready
+                },
+                &HostSurplusOversubEvent::BeginPreemptiveShed
+            )
+            .is_err()
+        );
+        assert!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    evacuating_surplus: 1,
+                    ..base_shed_ready
+                },
+                &HostSurplusOversubEvent::BeginPreemptiveShed
+            )
+            .is_err()
+        );
+        // CompletePreemptiveShed single-condition guards:
+        let base_shedding = HostSurplusOversubState {
+            phase: SurplusOversubPhase::Shedding,
+            max_surplus_sandboxes: 2,
+            active_surplus: 1,
+            preemptible_surplus: 1,
+            evacuating_surplus: 1,
+            watermark_high: true,
+            cpu_offload_active: false,
+            fence_epoch: 1,
+            evac_epoch: 1,
+        };
+        assert!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    phase: SurplusOversubPhase::Overflowing,
+                    ..base_shedding
+                },
+                &HostSurplusOversubEvent::CompletePreemptiveShed { epoch: 1 }
+            )
+            .is_err()
+        );
+        assert!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    evacuating_surplus: 0,
+                    ..base_shedding
+                },
+                &HostSurplusOversubEvent::CompletePreemptiveShed { epoch: 1 }
+            )
+            .is_err()
+        );
+        assert!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    fence_epoch: 1,
+                    evac_epoch: 2,
+                    ..base_shedding
+                },
+                &HostSurplusOversubEvent::CompletePreemptiveShed { epoch: 2 }
+            )
+            .is_err()
+        );
+        assert!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    fence_epoch: 1,
+                    evac_epoch: 2,
+                    ..base_shedding
+                },
+                &HostSurplusOversubEvent::CompletePreemptiveShed { epoch: 1 }
+            )
+            .is_err()
+        );
+        // AbortPreemptiveShed single-condition guards:
+        assert!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    phase: SurplusOversubPhase::Overflowing,
+                    ..base_shedding
+                },
+                &HostSurplusOversubEvent::AbortPreemptiveShed
+            )
+            .is_err()
+        );
+        assert!(
+            HostSurplusOversubFsm::step(
+                &HostSurplusOversubState {
+                    evacuating_surplus: 0,
+                    ..base_shedding
+                },
+                &HostSurplusOversubEvent::AbortPreemptiveShed
+            )
+            .is_err()
+        );
     }
 }

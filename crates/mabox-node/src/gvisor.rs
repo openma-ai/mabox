@@ -12876,6 +12876,7 @@ esac
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn gvisor_package_cache_mounts_overlay_injects_env_and_rejects_cross_tenant() {
         use mabox_control::{
             PackageCacheEcosystem, PackageCacheScope, ResolvedPackageCacheLayer,
@@ -12974,6 +12975,26 @@ esac
             env_defaults: BTreeMap::new(),
         }];
         assert!(rt.prepare_policy_mounts(&bundle_b, &cross).is_err());
+
+        // Orphan cleanup reaps unskipped gVisor bundles (including package cache overlays).
+        let state_bundles = dir.join("state/bundles");
+        let orphan_a = state_bundles.join("sb-gv-orphan");
+        let orphan_keep = state_bundles.join("sb-gv-keep");
+        fs::create_dir_all(orphan_a.join("pkg-cache/0/merged")).expect("mkdir orphan a");
+        fs::create_dir_all(&orphan_keep).expect("mkdir orphan keep");
+        let skip = HashSet::from(["sb-gv-keep".to_owned()]);
+        let cleaned = rt
+            .cleanup_orphaned_sandboxes_skipping(&skip)
+            .expect("cleanup gvisor orphans");
+        assert_eq!(cleaned, 1);
+        assert!(!orphan_a.exists());
+        assert!(orphan_keep.exists());
+        assert_eq!(
+            rt.cleanup_orphaned_sandboxes_skipping(&HashSet::new())
+                .expect("cleanup remaining gvisor orphan"),
+            1
+        );
+        assert!(!orphan_keep.exists());
 
         crate::package_cache::cleanup_sandbox_package_cache_overlays(&bundle_a);
         assert!(!bundle_a.join("pkg-cache").exists());

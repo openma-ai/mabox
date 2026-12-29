@@ -21134,4 +21134,56 @@ pub(crate) mod test_script_util {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn firecracker_runtime_shared_posix_and_block_volume_remove_and_fork() {
+        use crate::{FirecrackerRuntime, FirecrackerRuntimeConfig, shared_posix};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("mabox-fc-vol-sp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let cfg = FirecrackerRuntimeConfig::new(
+            PathBuf::from("/usr/bin/true"),
+            root.join("vmlinux"),
+            root.join("state"),
+        );
+        let sp_mgr = Arc::new(
+            shared_posix::SharedPosixVolumeManager::new(root.join("shared-posix"), "fc-test")
+                .with_kernel_mounts_enabled(false),
+        );
+        let rt = FirecrackerRuntime::new(cfg).with_shared_posix_volumes(Arc::clone(&sp_mgr));
+        assert_eq!(rt.shared_posix_volumes().root_dir(), sp_mgr.root_dir());
+
+        // 1. Neither BlockUblk nor SharedPosix exists -> Ok(false).
+        assert!(!rt.remove_volume("acme", "vol-none").expect("none"));
+
+        // 2. Only SharedPosix exists -> fork succeeds, remove returns Ok(true).
+        let m = sp_mgr
+            .acquire_mount("acme", "vol-sp", "sb-fc-v", 64, 1, None, None)
+            .expect("acquire");
+        std::fs::write(m.host_path.join("k.txt"), b"v").expect("write");
+        let rep = rt
+            .fork_volume("acme", "vol-sp", "vol-sp-b", 64)
+            .expect("fork");
+        assert_eq!(rep.target_volume_id, "vol-sp-b");
+        sp_mgr.release_sandbox("sb-fc-v");
+        assert!(rt.remove_volume("acme", "vol-sp").expect("rm sp"));
+        assert!(rt.remove_volume("acme", "vol-sp-b").expect("rm sp-b"));
+
+        // 3. Only BlockUblk image exists -> remove returns Ok(true) (guards `removed_blk || removed_shared`).
+        let blk_path = rt
+            .storage
+            .root()
+            .join("volumes")
+            .join("acme")
+            .join("vol-blk.img");
+        std::fs::create_dir_all(blk_path.parent().expect("parent")).expect("mkdir blk");
+        std::fs::write(&blk_path, b"blk").expect("write blk");
+        assert!(rt.remove_volume("acme", "vol-blk").expect("rm blk"));
+        assert!(!blk_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

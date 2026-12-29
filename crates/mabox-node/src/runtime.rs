@@ -4725,6 +4725,7 @@ Pages occupied by compressor:                 200000.
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn managed_runtime_deflate_balloon_and_shared_platform_issue_145() {
         let dir = std::env::temp_dir().join(format!(
             "mabox-runtime-deflate-shared-{}",
@@ -4754,6 +4755,124 @@ Pages occupied by compressor:                 200000.
         gv_cfg.network_backend = crate::GVisorNetworkBackend::DryRun;
         let gv_rt = ManagedRuntime::GVisor(Box::new(crate::GVisorRuntime::new(gv_cfg)));
         assert!(gv_rt.shared_engine_platform().is_some());
+
+        // Exercise ManagedRuntime::fork_volume & remove_volume across Firecracker, Crun, GVisor, AppleVz, InMemory (#144).
+        let sp_mgr = std::sync::Arc::new(
+            crate::shared_posix::SharedPosixVolumeManager::new(dir.join("shared-posix"), "rt-node")
+                .with_kernel_mounts_enabled(false),
+        );
+        let m_seed = sp_mgr
+            .acquire_mount("acme", "ws-rt-src", "sb-seed", 64, 1, None, None)
+            .expect("seed ws");
+        std::fs::write(m_seed.host_path.join("seed.txt"), b"rt-seed").expect("write seed");
+
+        assert_eq!(
+            in_mem
+                .fork_volume("acme", "ws-rt-src", "ws-rt-inmem", 64)
+                .expect("inmem fork"),
+            None
+        );
+
+        let crun_mgr_rt = ManagedRuntime::Crun(Box::new(
+            crate::CrunRuntime::new(
+                crate::CrunRuntimeConfig::new(&dir, dir.join("crun-sp-state"))
+                    .with_overlayfs(false),
+            )
+            .expect("crun sp")
+            .with_shared_posix_volumes(std::sync::Arc::clone(&sp_mgr)),
+        ));
+        let crun_fork = crun_mgr_rt
+            .fork_volume("acme", "ws-rt-src", "ws-rt-crun-b", 64)
+            .expect("crun fork")
+            .expect("some crun fork");
+        assert_eq!(crun_fork.target_volume_id, "ws-rt-crun-b");
+        assert!(
+            crun_mgr_rt
+                .remove_volume("acme", "ws-rt-crun-b")
+                .expect("crun rm")
+        );
+
+        let gv_mgr_rt = ManagedRuntime::GVisor(Box::new(
+            crate::GVisorRuntime::new(
+                crate::GVisorRuntimeConfig::new(
+                    dir.join("missing-runsc"),
+                    &dir,
+                    dir.join("gv-sp-state"),
+                )
+                .with_overlayfs(false),
+            )
+            .with_shared_posix_volumes(std::sync::Arc::clone(&sp_mgr)),
+        ));
+        let gv_fork = gv_mgr_rt
+            .fork_volume("acme", "ws-rt-src", "ws-rt-gv-b", 64)
+            .expect("gv fork")
+            .expect("some gv fork");
+        assert_eq!(gv_fork.target_volume_id, "ws-rt-gv-b");
+        assert!(
+            gv_mgr_rt
+                .remove_volume("acme", "ws-rt-gv-b")
+                .expect("gv rm")
+        );
+
+        let vz_state = dir.join("vz-sp-state");
+        let vz_sp_mgr = crate::shared_posix::SharedPosixVolumeManager::shared_for_root(
+            vz_state.join("shared-posix"),
+            "vz-node",
+        );
+        let vz_src = vz_sp_mgr
+            .acquire_mount("acme", "ws-vz-src", "sb-vz-seed", 64, 1, None, None)
+            .expect("vz seed");
+        std::fs::write(vz_src.host_path.join("seed.txt"), b"vz").expect("write vz seed");
+        vz_sp_mgr.release_sandbox("sb-vz-seed");
+        let vz_mgr_rt = ManagedRuntime::AppleVz(Box::new(crate::AppleVzRuntime::new(
+            crate::AppleVzRuntimeConfig::new(vz_state, dir.join("kernel"), dir.join("initrd")),
+        )));
+        let vz_fork = vz_mgr_rt
+            .fork_volume("acme", "ws-vz-src", "ws-rt-vz-b", 64)
+            .expect("vz fork")
+            .expect("some vz fork");
+        assert_eq!(vz_fork.target_volume_id, "ws-rt-vz-b");
+        assert!(
+            vz_mgr_rt
+                .remove_volume("acme", "ws-rt-vz-b")
+                .expect("vz rm")
+        );
+        assert!(
+            vz_mgr_rt
+                .remove_volume("acme", "ws-vz-src")
+                .expect("vz rm src")
+        );
+
+        let fc_mgr_rt = ManagedRuntime::Firecracker(Box::new(
+            crate::FirecrackerRuntime::new(crate::FirecrackerRuntimeConfig::new(
+                dir.join("firecracker"),
+                dir.join("kernel"),
+                dir.join("fc-sp-state"),
+            ))
+            .with_shared_posix_volumes(std::sync::Arc::clone(&sp_mgr)),
+        ));
+        let fc_fork = fc_mgr_rt
+            .fork_volume("acme", "ws-rt-src", "ws-rt-fc-b", 64)
+            .expect("fc fork")
+            .expect("some fc fork");
+        assert_eq!(fc_fork.target_volume_id, "ws-rt-fc-b");
+        assert!(
+            fc_mgr_rt
+                .remove_volume("acme", "ws-rt-fc-b")
+                .expect("fc rm")
+        );
+        assert!(
+            !fc_mgr_rt
+                .remove_volume("acme", "ws-rt-missing")
+                .expect("fc rm missing")
+        );
+
+        sp_mgr.release_sandbox("sb-seed");
+        assert!(
+            fc_mgr_rt
+                .remove_volume("acme", "ws-rt-src")
+                .expect("rm src")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

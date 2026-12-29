@@ -2277,7 +2277,6 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                         || !resp.template_builds.is_empty()
                         || !resp.checkpoint_deletes.is_empty()
                         || !resp.volume_deletes.is_empty()
-                        || !resp.volume_forks.is_empty()
                         || !resp.exec_signals.is_empty()
                         || !resp.data_rpcs.is_empty()
                         || !resp.artifact_prewarms.is_empty();

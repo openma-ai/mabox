@@ -5799,4 +5799,97 @@ testWatchdogMain()
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn apple_vz_shared_posix_shares_guest_script_fork_and_remove_volume() {
+        let dir = std::env::temp_dir().join(format!("mabox-vz-sp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cfg =
+            AppleVzRuntimeConfig::new(dir.join("state"), dir.join("kernel"), dir.join("initrd"));
+        let mut rt = AppleVzRuntime::new(cfg);
+        let mgr = Arc::new(
+            crate::shared_posix::SharedPosixVolumeManager::new(dir.join("shared-posix"), "vz-test")
+                .with_kernel_mounts_enabled(false),
+        );
+        rt.shared_posix_volumes = Arc::clone(&mgr);
+        assert!(!rt.remove_volume("acme", "ws-vz-missing").expect("missing"));
+
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "rw".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/ws-rw".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "ws-vz-1".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "ro-mode".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/ws-ro".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadOnly,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "ws-vz-2".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+
+        let sb_dir = dir.join("sb-vz-sp");
+        fs::create_dir_all(&sb_dir).expect("mkdir sb");
+        let prepared = rt
+            .prepare_host_shares("sb-vz-sp", &sb_dir, &pol)
+            .expect("prepare shares");
+        assert_eq!(prepared.shares.len(), 3); // stage share + 2 SharedPosix shares
+        assert!(
+            !prepared.shares[1].read_only,
+            "RW SharedPosix share must be writable"
+        );
+        assert!(
+            prepared.shares[2].read_only,
+            "MountWriteMode::ReadOnly SharedPosix share must be read-only"
+        );
+        let script = build_guest_mount_script(&pol, &prepared.shadow_copies, false, &[], false)
+            .expect("mount script");
+        assert!(script.contains("mount -t virtiofs  mabox_m0 '/ws-rw'"));
+        assert!(script.contains("mount -t virtiofs -o ro mabox_m1 '/ws-ro'"));
+
+        // Live fork while mounted succeeds; remove while mounted fails closed.
+        let report = rt
+            .fork_volume("acme", "ws-vz-1", "ws-vz-branch", 64)
+            .expect("fork");
+        assert_eq!(report.target_volume_id, "ws-vz-branch");
+        assert!(rt.remove_volume("acme", "ws-vz-1").is_err());
+
+        mgr.release_sandbox("sb-vz-sp");
+        assert!(rt.remove_volume("acme", "ws-vz-1").expect("remove 1"));
+        assert!(rt.remove_volume("acme", "ws-vz-2").expect("remove 2"));
+        assert!(
+            rt.remove_volume("acme", "ws-vz-branch")
+                .expect("remove branch")
+        );
+        assert!(
+            !rt.remove_volume("acme", "ws-vz-1")
+                .expect("already removed")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

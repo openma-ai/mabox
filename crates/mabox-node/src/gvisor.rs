@@ -13124,6 +13124,7 @@ esac
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn gvisor_shared_posix_workspace_emits_shared_bind_hint_forks_and_rejects_block_volumes() {
         let dir = std::env::temp_dir().join(format!("mabox-gvisor-sp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -13203,7 +13204,46 @@ esac
         assert_eq!(report.target_volume_id, "ws-gv-branch");
         assert!(rt.remove_volume("acme", "ws-gv-1").is_err());
 
+        // Exercise both `read_only: true` and `write_mode: ReadOnly` independently (kills `||`/`==` mutants).
+        let mut ro_flag_pol = pol.clone();
+        ro_flag_pol.mounts[0].read_only = true;
+        ro_flag_pol.mounts[0].write_mode = MountWriteMode::ReadWrite;
+        let mut ro_flag_binds = Vec::new();
+        rt.prepare_policy_mounts_for_sandbox(
+            "sb-gv-ro1",
+            &bundle,
+            &ro_flag_pol,
+            &mut ro_flag_binds,
+        )
+        .expect("ro flag");
+        assert!(ro_flag_binds[0].read_only);
+
+        let mut ro_mode_pol = pol.clone();
+        ro_mode_pol.mounts[0].read_only = false;
+        ro_mode_pol.mounts[0].write_mode = MountWriteMode::ReadOnly;
+        let mut ro_mode_binds = Vec::new();
+        rt.prepare_policy_mounts_for_sandbox(
+            "sb-gv-ro2",
+            &bundle,
+            &ro_mode_pol,
+            &mut ro_mode_binds,
+        )
+        .expect("ro mode");
+        assert!(ro_mode_binds[0].read_only);
+
+        // Missing volume config fails closed.
+        let mut bad_pol = pol.clone();
+        bad_pol.mounts[0].volume = None;
+        let mut bad_binds = Vec::new();
+        assert!(
+            rt.prepare_policy_mounts_for_sandbox("sb-gv-none", &bundle, &bad_pol, &mut bad_binds)
+                .is_err()
+        );
+
         mgr.release_sandbox("sb-gv-sp");
+        mgr.release_sandbox("sb-gv-ro1");
+        mgr.release_sandbox("sb-gv-ro2");
+        assert!(!rt.remove_volume("acme", "ws-gv-missing").expect("missing"));
         assert!(rt.remove_volume("acme", "ws-gv-1").expect("remove"));
         assert!(
             rt.remove_volume("acme", "ws-gv-branch")

@@ -9072,10 +9072,22 @@ relative:x:1001:1001::relative/path:/bin/sh
         assert!(rt.remove_volume("acme", "ws-crun-1").is_err());
 
         mgr.release_sandbox("sb-crun-sp");
+        assert!(
+            !rt.remove_volume("acme", "ws-crun-missing")
+                .expect("missing")
+        );
         assert!(rt.remove_volume("acme", "ws-crun-1").expect("remove"));
         assert!(
             rt.remove_volume("acme", "ws-crun-branch")
                 .expect("remove branch")
+        );
+
+        // Missing volume config on MountKind::Volume fails closed.
+        let mut bad_pol = pol.clone();
+        bad_pol.mounts[0].volume = None;
+        assert!(
+            rt.prepare_policy_mounts_for_sandbox("sb-crun-none", &bundle, &bad_pol)
+                .is_err()
         );
 
         // BlockUblk still rejected on crun.

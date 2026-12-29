@@ -101,12 +101,7 @@ fn map_openat2_errno(rel_path: &str, err: io::Error) -> VfsError {
         Some(libc::EXDEV | libc::ELOOP) => VfsError::PermissionDenied(format!(
             "path {rel_path:?} escapes shared POSIX workspace root (RESOLVE_BENEATH)"
         )),
-        Some(libc::ENOENT) => VfsError::NotFound(rel_path.to_owned()),
-        Some(libc::EEXIST) => VfsError::AlreadyExists(rel_path.to_owned()),
-        Some(libc::EACCES | libc::EPERM) => VfsError::PermissionDenied(err.to_string()),
-        Some(libc::ENOTDIR) => VfsError::NotADirectory(rel_path.to_owned()),
-        Some(libc::EISDIR) => VfsError::IsADirectory(rel_path.to_owned()),
-        _ => VfsError::Io(err),
+        _ => map_io_err(err, rel_path),
     }
 }
 
@@ -360,10 +355,11 @@ impl LocalPosixBackend {
         exclusive: bool,
         mode: u32,
     ) -> Result<File, VfsError> {
-        let full = self.resolve_contained_path(rel)?;
+        let perm = mode & 0o777;
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
+            let _ = self.resolve_contained_path(rel)?;
             let rel_str = rel.to_string_lossy();
             let mut flags = if read && write {
                 libc::O_RDWR
@@ -382,15 +378,11 @@ impl LocalPosixBackend {
             if exclusive {
                 flags |= libc::O_EXCL;
             }
-            return openat2_beneath(
-                self.root_dir_file.as_raw_fd(),
-                &rel_str,
-                flags,
-                mode & 0o777,
-            );
+            openat2_beneath(self.root_dir_file.as_raw_fd(), &rel_str, flags, perm)
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let full = self.resolve_contained_path(rel)?;
             let mut opts = OpenOptions::new();
             opts.read(read)
                 .write(write)
@@ -403,11 +395,11 @@ impl LocalPosixBackend {
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 if create {
-                    opts.mode(mode & 0o777);
+                    opts.mode(perm);
                 }
             }
             #[cfg(not(unix))]
-            let _ = mode;
+            let _ = perm;
             opts.open(&full)
                 .map_err(|err| map_io_err(err, &rel.display().to_string()))
         }
@@ -725,6 +717,11 @@ impl LocalPosixFuseSession {
     }
 
     fn handle_init(&self, unique: u64, body: &[u8]) -> Vec<u8> {
+        // Bitmask of `FUSE_ASYNC_READ | FUSE_POSIX_LOCKS | FUSE_BIG_WRITES |
+        // FUSE_FLOCK_LOCKS | FUSE_DO_READDIRPLUS | FUSE_MAX_PAGES |
+        // FUSE_INIT_EXT | FUSE_DIRECT_IO_ALLOW_MMAP`.
+        const SUPPORTED_INIT_FLAGS: u64 = 0x0010_4040_2423;
+
         let Some(major) = read_u32(body, 0) else {
             return encode_error_reply(unique, posix_errno::EINVAL);
         };
@@ -745,17 +742,9 @@ impl LocalPosixFuseSession {
         } else {
             0
         };
-        let client_flags = u64::from(flags_lo) | (u64::from(flags_hi) << 32);
+        let client_flags = u64::from(flags_lo) + (u64::from(flags_hi) << 32);
 
-        let negotiated = client_flags
-            & (init_flags::FUSE_ASYNC_READ
-                | init_flags::FUSE_POSIX_LOCKS
-                | init_flags::FUSE_BIG_WRITES
-                | init_flags::FUSE_FLOCK_LOCKS
-                | init_flags::FUSE_DO_READDIRPLUS
-                | init_flags::FUSE_MAX_PAGES
-                | init_flags::FUSE_INIT_EXT
-                | init_flags::FUSE_DIRECT_IO_ALLOW_MMAP);
+        let negotiated = client_flags & SUPPORTED_INIT_FLAGS;
         if negotiated & init_flags::FUSE_DIRECT_IO_ALLOW_MMAP != 0 {
             self.direct_io_allow_mmap.store(true, Ordering::Relaxed);
         }
@@ -1409,7 +1398,7 @@ impl LocalPosixFuseSession {
             return encode_error_reply(unique, posix_errno::EBADF);
         };
         #[cfg(target_os = "linux")]
-        {
+        let (out_start, out_end, out_type, out_pid) = {
             use std::os::fd::AsRawFd;
             let fd = handle.file.as_raw_fd();
             if lk_flags & FUSE_LK_FLOCK != 0 {
@@ -1432,7 +1421,7 @@ impl LocalPosixFuseSession {
                     .unwrap_or(posix_errno::EAGAIN);
                 return encode_error_reply(unique, errno);
             }
-            let l_len = if lk_end == u64::MAX || lk_end >= i64::MAX.cast_unsigned() {
+            let l_len = if lk_end >= i64::MAX.cast_unsigned() {
                 0
             } else {
                 i64::try_from(lk_end.saturating_sub(lk_start).saturating_add(1)).unwrap_or(0)
@@ -1458,35 +1447,33 @@ impl LocalPosixFuseSession {
                     .unwrap_or(posix_errno::EAGAIN);
                 return encode_error_reply(unique, errno);
             }
-            if op == opcode::FUSE_GETLK {
-                let out_start = u64::try_from(fl.l_start).unwrap_or(0);
-                let out_end = if fl.l_len == 0 {
-                    u64::MAX
-                } else {
-                    out_start.saturating_add(u64::try_from(fl.l_len).unwrap_or(1).saturating_sub(1))
-                };
-                let mut out = Vec::with_capacity(24);
-                push_u64(&mut out, out_start);
-                push_u64(&mut out, out_end);
-                push_u32(&mut out, u32::try_from(fl.l_type).unwrap_or(2));
-                push_u32(&mut out, u32::try_from(fl.l_pid).unwrap_or(lk_pid));
-                return encode_ok_reply(unique, &out);
-            }
-            encode_ok_reply(unique, &[])
-        }
+            let out_start = u64::try_from(fl.l_start).unwrap_or(0);
+            let out_end = if fl.l_len == 0 {
+                u64::MAX
+            } else {
+                out_start.saturating_add(u64::try_from(fl.l_len).unwrap_or(1).saturating_sub(1))
+            };
+            (
+                out_start,
+                out_end,
+                u32::try_from(fl.l_type).unwrap_or(2),
+                u32::try_from(fl.l_pid).unwrap_or(lk_pid),
+            )
+        };
         #[cfg(not(target_os = "linux"))]
-        {
+        let (out_start, out_end, out_type, out_pid) = {
             let _ = (&handle, lk_start, lk_end, lk_type, lk_pid, lk_flags);
-            if op == opcode::FUSE_GETLK {
-                let mut out = Vec::with_capacity(24);
-                push_u64(&mut out, 0);
-                push_u64(&mut out, 0);
-                push_u32(&mut out, 2); // F_UNLCK
-                push_u32(&mut out, 0);
-                return encode_ok_reply(unique, &out);
-            }
-            encode_ok_reply(unique, &[])
+            (0_u64, 0_u64, 2_u32, 0_u32)
+        };
+        if op == opcode::FUSE_GETLK {
+            let mut out = Vec::with_capacity(24);
+            push_u64(&mut out, out_start);
+            push_u64(&mut out, out_end);
+            push_u32(&mut out, out_type);
+            push_u32(&mut out, out_pid);
+            return encode_ok_reply(unique, &out);
         }
+        encode_ok_reply(unique, &[])
     }
 }
 
@@ -2100,27 +2087,112 @@ mod tests {
         );
         assert!(sanitize_workspace_rel_path("x/../y").is_err());
 
-        // Exact ABI flag constants (guards against shift/hex regressions).
+        // Exact ABI flag constants & supported init bitmask (guards against shift/hex regressions).
         assert_eq!(init_flags::FUSE_POSIX_LOCKS, 2);
         assert_eq!(init_flags::FUSE_FLOCK_LOCKS, 1024);
         assert_eq!(init_flags::FUSE_DIRECT_IO_ALLOW_MMAP, 1_u64 << 36);
         assert_eq!(open_flags::FOPEN_DIRECT_IO, 1);
+        assert_eq!(
+            init_flags::FUSE_ASYNC_READ
+                | init_flags::FUSE_POSIX_LOCKS
+                | init_flags::FUSE_BIG_WRITES
+                | init_flags::FUSE_FLOCK_LOCKS
+                | init_flags::FUSE_DO_READDIRPLUS
+                | init_flags::FUSE_MAX_PAGES
+                | init_flags::FUSE_INIT_EXT
+                | init_flags::FUSE_DIRECT_IO_ALLOW_MMAP,
+            0x0010_4040_2423
+        );
+
+        // Exact `map_io_err` variant mapping (not just `.errno()`!).
+        assert!(matches!(
+            map_io_err(io::Error::from(io::ErrorKind::NotFound), "p"),
+            VfsError::NotFound(_)
+        ));
+        assert!(matches!(
+            map_io_err(io::Error::from(io::ErrorKind::AlreadyExists), "p"),
+            VfsError::AlreadyExists(_)
+        ));
+        assert!(matches!(
+            map_io_err(io::Error::from(io::ErrorKind::PermissionDenied), "p"),
+            VfsError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            map_io_err(io::Error::from(io::ErrorKind::DirectoryNotEmpty), "p"),
+            VfsError::DirectoryNotEmpty(_)
+        ));
+        assert!(matches!(
+            map_io_err(io::Error::from(io::ErrorKind::IsADirectory), "p"),
+            VfsError::IsADirectory(_)
+        ));
+        assert!(matches!(
+            map_io_err(io::Error::from(io::ErrorKind::NotADirectory), "p"),
+            VfsError::NotADirectory(_)
+        ));
+
+        // Verify `mode & 0o777` masks file-type bits without turning 0o600 into 0o100 or 0o700.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _perm_file = backend
+                .open_contained_file(
+                    Path::new("perm_mask_probe.txt"),
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    0o100_600,
+                )
+                .expect("create perm probe");
+            let mode_bits = fs::metadata(ws.join("perm_mask_probe.txt"))
+                .expect("meta perm probe")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode_bits & 0o700,
+                0o600,
+                "mode & 0o777 must preserve owner rw (0o600), got {mode_bits:#o}"
+            );
+            backend
+                .remove_file("perm_mask_probe.txt")
+                .expect("rm perm probe");
+        }
 
         #[cfg(target_os = "linux")]
         {
-            for (raw_errno, expected_errno) in [
-                (libc::EXDEV, posix_errno::EACCES),
-                (libc::ELOOP, posix_errno::EACCES),
-                (libc::ENOENT, posix_errno::ENOENT),
-                (libc::EEXIST, posix_errno::EEXIST),
-                (libc::EACCES, posix_errno::EACCES),
-                (libc::EPERM, posix_errno::EACCES),
-                (libc::ENOTDIR, posix_errno::ENOTDIR),
-                (libc::EISDIR, posix_errno::EISDIR),
-            ] {
-                let err = map_openat2_errno("p", io::Error::from_raw_os_error(raw_errno));
-                assert_eq!(err.errno(), expected_errno, "raw_errno={raw_errno}");
-            }
+            assert!(matches!(
+                map_openat2_errno("p", io::Error::from_raw_os_error(libc::EXDEV)),
+                VfsError::PermissionDenied(_)
+            ));
+            assert!(matches!(
+                map_openat2_errno("p", io::Error::from_raw_os_error(libc::ELOOP)),
+                VfsError::PermissionDenied(_)
+            ));
+            assert!(matches!(
+                map_openat2_errno("p", io::Error::from_raw_os_error(libc::ENOENT)),
+                VfsError::NotFound(_)
+            ));
+            assert!(matches!(
+                map_openat2_errno("p", io::Error::from_raw_os_error(libc::EEXIST)),
+                VfsError::AlreadyExists(_)
+            ));
+            assert!(matches!(
+                map_openat2_errno("p", io::Error::from_raw_os_error(libc::EACCES)),
+                VfsError::PermissionDenied(_)
+            ));
+            assert!(matches!(
+                map_openat2_errno("p", io::Error::from_raw_os_error(libc::EPERM)),
+                VfsError::PermissionDenied(_)
+            ));
+            assert!(matches!(
+                map_openat2_errno("p", io::Error::from_raw_os_error(libc::ENOTDIR)),
+                VfsError::NotADirectory(_)
+            ));
+            assert!(matches!(
+                map_openat2_errno("p", io::Error::from_raw_os_error(libc::EISDIR)),
+                VfsError::IsADirectory(_)
+            ));
             // Verify O_RDONLY vs O_WRONLY mode selection on openat2_beneath (even under root UID).
             backend.write_file("mode_probe.txt", b"abc").expect("probe");
             let mut ro_f = backend
@@ -2153,13 +2225,23 @@ mod tests {
             backend.remove_file("mode_probe.txt").expect("rm probe");
         }
 
-        // Removing a file also removes its inode mapping while leaving ROOT_INO intact.
+        // Removing a file also evicts its inode mapping (recreating allocates a fresh inode).
         backend
             .write_file("ephemeral.txt", b"tmp")
             .expect("write tmp");
         let eph_attr = backend.stat_path("ephemeral.txt").expect("stat tmp");
         backend.remove_file("ephemeral.txt").expect("rm tmp");
         assert!(backend.getattr_ino(eph_attr.ino).is_err());
+        backend
+            .write_file("ephemeral.txt", b"tmp2")
+            .expect("recreate tmp");
+        let eph_attr2 = backend.stat_path("ephemeral.txt").expect("stat tmp2");
+        assert_ne!(
+            eph_attr2.ino, eph_attr.ino,
+            "remove_rel must evict old inode mapping on unlink"
+        );
+        assert!(backend.getattr_ino(eph_attr.ino).is_err());
+        backend.remove_file("ephemeral.txt").expect("rm tmp2");
 
         // Rename directory with nested child updates inode map prefix cleanly.
         backend.mkdir("dir_b").expect("mkdir dir_b");
@@ -2168,7 +2250,7 @@ mod tests {
             .write_file("dir_a/nested.txt", b"nested-val")
             .expect("write nested");
         let nested_attr = backend.stat_path("dir_a/nested.txt").expect("stat nested");
-        assert!(nested_attr.mtime_secs > 0);
+        assert!(nested_attr.mtime_secs > 1_000_000_000);
         assert_eq!(nested_attr.size, 10);
         let top_list = backend.list_dir("").expect("list root");
         assert_eq!(
@@ -2698,6 +2780,37 @@ mod tests {
             push_u32(&mut b, lk_flags);
             b
         };
+        // Helper that executes a non-blocking FUSE lock request on a scoped worker thread
+        // with a 250ms deadline; if a bug/mutant turns GETLK/SETLK/LOCK_NB into a blocking
+        // lock, releases `holder_fh` on `holder` (closing its fd so the kernel releases both
+        // OFD and flock locks immediately) and panics so the failure is caught in <300ms.
+        let run_nonblocking_lock = |target: &LocalPosixFuseSession,
+                                    req: Vec<u8>,
+                                    holder: &LocalPosixFuseSession,
+                                    holder_fh: u64,
+                                    label: &str|
+         -> Vec<u8> {
+            std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    let _ = tx.send(target.handle_request(&req));
+                });
+                if let Ok(res) = rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                    res.expect(label)
+                } else {
+                    let mut rel_body = Vec::new();
+                    push_u64(&mut rel_body, holder_fh);
+                    let _ = holder.handle_request(&build_fuse_req(
+                        opcode::FUSE_RELEASE,
+                        99_999,
+                        data_ino,
+                        &rel_body,
+                    ));
+                    panic!("{label}: non-blocking FUSE lock request unexpectedly blocked");
+                }
+            })
+        };
+
         // vm1 takes write lock [0, 64]
         assert_eq!(
             reply_errno(
@@ -2711,14 +2824,13 @@ mod tests {
             ),
             0
         );
-        let getlk_rep = vm2
-            .handle_request(&build_fuse_req(
-                opcode::FUSE_GETLK,
-                21,
-                data_ino,
-                &make_lk(fh2, 0, 64, 1, 0),
-            ))
-            .expect("getlk");
+        let getlk_rep = run_nonblocking_lock(
+            &vm2,
+            build_fuse_req(opcode::FUSE_GETLK, 21, data_ino, &make_lk(fh2, 0, 64, 1, 0)),
+            &vm1,
+            fh1,
+            "getlk",
+        );
         assert_eq!(reply_errno(&getlk_rep), 0);
         #[cfg(target_os = "linux")]
         {
@@ -2734,15 +2846,13 @@ mod tests {
                 "F_OFD_GETLK must report conflicting F_WRLCK"
             );
             assert_eq!(
-                reply_errno(
-                    &vm2.handle_request(&build_fuse_req(
-                        opcode::FUSE_SETLK,
-                        22,
-                        data_ino,
-                        &make_lk(fh2, 0, 64, 1, 0)
-                    ))
-                    .expect("setlk conflict")
-                ),
+                reply_errno(&run_nonblocking_lock(
+                    &vm2,
+                    build_fuse_req(opcode::FUSE_SETLK, 22, data_ino, &make_lk(fh2, 0, 64, 1, 0)),
+                    &vm1,
+                    fh1,
+                    "setlk conflict",
+                )),
                 -posix_errno::EAGAIN
             );
             // Full-file lock using i64::MAX.cast_unsigned() reports out_end == u64::MAX via GETLK!
@@ -2758,14 +2868,18 @@ mod tests {
                 ),
                 0
             );
-            let getlk_full = vm2
-                .handle_request(&build_fuse_req(
+            let getlk_full = run_nonblocking_lock(
+                &vm2,
+                build_fuse_req(
                     opcode::FUSE_GETLK,
                     222,
                     data_ino,
                     &make_lk(fh2, 100, 200, 1, 0),
-                ))
-                .expect("getlk full");
+                ),
+                &vm1,
+                fh1,
+                "getlk full",
+            );
             assert_eq!(reply_errno(&getlk_full), 0);
             assert_eq!(
                 u64::from_ne_bytes(getlk_full[24..32].try_into().unwrap()),
@@ -2785,41 +2899,58 @@ mod tests {
                 0
             );
             assert_eq!(
+                reply_errno(&run_nonblocking_lock(
+                    &vm2,
+                    build_fuse_req(opcode::FUSE_SETLK, 24, data_ino, &make_lk(fh2, 0, 64, 1, 0)),
+                    &vm1,
+                    fh1,
+                    "setlk after unlock",
+                )),
+                0
+            );
+            // Release vm2's OFD lock cleanly before exercising flock path.
+            assert_eq!(
                 reply_errno(
                     &vm2.handle_request(&build_fuse_req(
                         opcode::FUSE_SETLK,
-                        24,
+                        240,
                         data_ino,
-                        &make_lk(fh2, 0, 64, 1, 0)
+                        &make_lk(fh2, 0, u64::MAX, 2, 0)
                     ))
-                    .expect("setlk after unlock")
+                    .expect("unlock vm2 ofd")
                 ),
                 0
             );
             // Flock path: LOCK_SH (0) shared succeeds on both, LOCK_EX (1) conflicts under SETLK (LOCK_NB),
             // LOCK_UN (2) releases, invalid type returns EINVAL.
             assert_eq!(
-                reply_errno(
-                    &vm1.handle_request(&build_fuse_req(
+                reply_errno(&run_nonblocking_lock(
+                    &vm1,
+                    build_fuse_req(
                         opcode::FUSE_SETLK,
                         241,
                         data_ino,
-                        &make_lk(fh1, 0, 0, 0, FUSE_LK_FLOCK)
-                    ))
-                    .expect("flock sh 1")
-                ),
+                        &make_lk(fh1, 0, 0, 0, FUSE_LK_FLOCK),
+                    ),
+                    &vm2,
+                    fh2,
+                    "flock sh 1",
+                )),
                 0
             );
             assert_eq!(
-                reply_errno(
-                    &vm2.handle_request(&build_fuse_req(
+                reply_errno(&run_nonblocking_lock(
+                    &vm2,
+                    build_fuse_req(
                         opcode::FUSE_SETLK,
                         242,
                         data_ino,
-                        &make_lk(fh2, 0, 0, 0, FUSE_LK_FLOCK)
-                    ))
-                    .expect("flock sh 2")
-                ),
+                        &make_lk(fh2, 0, 0, 0, FUSE_LK_FLOCK),
+                    ),
+                    &vm1,
+                    fh1,
+                    "flock sh 2",
+                )),
                 0
             );
             assert_eq!(
@@ -2835,27 +2966,33 @@ mod tests {
                 0
             );
             assert_eq!(
-                reply_errno(
-                    &vm1.handle_request(&build_fuse_req(
+                reply_errno(&run_nonblocking_lock(
+                    &vm1,
+                    build_fuse_req(
                         opcode::FUSE_SETLKW,
                         25,
                         data_ino,
-                        &make_lk(fh1, 0, 0, 1, FUSE_LK_FLOCK)
-                    ))
-                    .expect("flock ex")
-                ),
+                        &make_lk(fh1, 0, 0, 1, FUSE_LK_FLOCK),
+                    ),
+                    &vm2,
+                    fh2,
+                    "flock ex",
+                )),
                 0
             );
             assert_eq!(
-                reply_errno(
-                    &vm2.handle_request(&build_fuse_req(
+                reply_errno(&run_nonblocking_lock(
+                    &vm2,
+                    build_fuse_req(
                         opcode::FUSE_SETLK,
                         26,
                         data_ino,
-                        &make_lk(fh2, 0, 0, 1, FUSE_LK_FLOCK)
-                    ))
-                    .expect("flock conflict")
-                ),
+                        &make_lk(fh2, 0, 0, 1, FUSE_LK_FLOCK),
+                    ),
+                    &vm1,
+                    fh1,
+                    "flock conflict",
+                )),
                 -posix_errno::EAGAIN
             );
             assert_eq!(

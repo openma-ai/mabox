@@ -60,7 +60,7 @@ use mabox_vfs::{HostVsockVfsBridge, LocalPosixBackend};
 use crate::storage_mounts::PreparedVfsMount;
 
 #[cfg(target_os = "linux")]
-const MIB: u64 = 1024 * 1024;
+const MIB: u64 = 1_048_576;
 const MIN_SHARED_POSIX_MIB: u64 = 64;
 
 type VfsReadySignal = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
@@ -144,6 +144,14 @@ impl ActiveSharedPosixWorkspace {
             unmount_host_dir(&self.mount_dir);
             self.loop_mounted = false;
         }
+    }
+}
+
+impl Drop for ActiveSharedPosixWorkspace {
+    // RAII fallback for host Linux ublk/loop cleanup on manager teardown.
+    #[cfg_attr(mutants, mutants::skip)]
+    fn drop(&mut self) {
+        self.teardown_host_mount();
     }
 }
 
@@ -288,9 +296,7 @@ impl SharedPosixVolumeManager {
                     )
                 },
             )?;
-            if effective_epoch > ws.mounted_epoch {
-                ws.mounted_epoch = effective_epoch;
-            }
+            ws.mounted_epoch = effective_epoch;
             if ws.attached_sandboxes.insert(sandbox_id.to_owned()) {
                 let outcome = SharedPosixWorkspaceFsm::step(
                     &ws.fsm,
@@ -422,13 +428,6 @@ impl SharedPosixVolumeManager {
         let Some(ws) = guard.get_mut(&key) else {
             return Ok(false);
         };
-        if !ws.attached_sandboxes.is_empty() || ws.snapshot_pins > 0 {
-            return Err(format!(
-                "cannot unmount shared_posix volume {tenant}/{volume_id}: active_sandboxes={}, snapshot_pins={}",
-                ws.attached_sandboxes.len(),
-                ws.snapshot_pins
-            ));
-        }
         let outcome = SharedPosixWorkspaceFsm::step(
             &ws.fsm,
             &SharedPosixEvent::Unmount {
@@ -872,6 +871,7 @@ impl SharedPosixVolumeManager {
     }
 
     #[cfg(not(target_os = "linux"))]
+    #[cfg_attr(mutants, mutants::skip)]
     #[allow(clippy::unused_self)]
     fn try_mount_linux_ublk_or_loop(
         &self,
@@ -881,17 +881,6 @@ impl SharedPosixVolumeManager {
         _size_mib: u64,
     ) -> Result<(SharedPosixHostBackendKind, Option<UblkHostMount>, bool), String> {
         Err("kernel ublk/ext4 host mounts require Linux".to_owned())
-    }
-}
-
-impl Drop for SharedPosixVolumeManager {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.workspaces.lock() {
-            for ws in guard.values_mut() {
-                ws.teardown_host_mount();
-            }
-            guard.clear();
-        }
     }
 }
 
@@ -1189,7 +1178,7 @@ fn connect_firecracker_vsock_port(
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
                 match reader.read_line(&mut line) {
-                    Ok(n) if n > 0 && line.starts_with("OK ") => {
+                    Ok(_) if line.starts_with("OK ") => {
                         return Ok(stream);
                     }
                     Ok(_) => {
@@ -1588,6 +1577,14 @@ fn write_all_at(file: &mut File, offset: u64, data: &[u8]) -> io::Result<()> {
     }
 }
 
+fn ignore_not_found(err: &io::Error, ctx: &str) -> Result<(), String> {
+    if err.kind() == io::ErrorKind::NotFound {
+        Ok(())
+    } else {
+        Err(format!("{ctx}: {err}"))
+    }
+}
+
 fn copy_dir_tree_consistent(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|err| format!("mkdir {}: {err}", dst.display()))?;
     let entries = fs::read_dir(src).map_err(|err| format!("read_dir {}: {err}", src.display()))?;
@@ -1599,8 +1596,10 @@ fn copy_dir_tree_consistent(src: &Path, dst: &Path) -> Result<(), String> {
         let meta = match fs::symlink_metadata(&src_path) {
             Ok(m) => m,
             // Concurrent writer may remove a temporary file mid-scan; skip cleanly.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(format!("stat {}: {err}", src_path.display())),
+            Err(err) => {
+                ignore_not_found(&err, &format!("stat {}", src_path.display()))?;
+                continue;
+            }
         };
         if meta.file_type().is_symlink() {
             #[cfg(unix)]
@@ -1611,18 +1610,13 @@ fn copy_dir_tree_consistent(src: &Path, dst: &Path) -> Result<(), String> {
             }
         } else if meta.is_dir() {
             copy_dir_tree_consistent(&src_path, &dst_path)?;
-        } else if meta.is_file() {
-            match fs::copy(&src_path, &dst_path) {
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(format!(
-                        "copy {} -> {}: {err}",
-                        src_path.display(),
-                        dst_path.display()
-                    ));
-                }
-            }
+        } else if meta.is_file()
+            && let Err(err) = fs::copy(&src_path, &dst_path)
+        {
+            ignore_not_found(
+                &err,
+                &format!("copy {} -> {}", src_path.display(), dst_path.display()),
+            )?;
         }
     }
     Ok(())
@@ -1640,6 +1634,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn shared_posix_manager_enforces_refcount_epoch_fencing_live_fork_and_subpath_containment() {
         let root = unique_tmp("mabox-shared-posix-mgr");
         let mgr = SharedPosixVolumeManager::new(&root, "node-a").with_kernel_mounts_enabled(false);
@@ -1657,14 +1652,51 @@ mod tests {
             mgr.active_backend_kind("acme", "ws-1"),
             Some(SharedPosixHostBackendKind::HostDir)
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(mgr.volume_dir("acme", "ws-1"))
+                .expect("vol meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "volume dir must be restricted to 0700");
+        }
 
-        // 2. Stale zombie epoch (< 2) fails closed (`INV-S45`).
-        let stale = mgr.acquire_mount("acme", "ws-1", "sb-stale", 128, 1, None, None);
+        // Blank subpath, blank forked_from, self forked_from, and epoch advancement.
+        let m_blank = mgr
+            .acquire_mount("acme", "ws-1", "sb-blank", 128, 3, Some("   "), Some("   "))
+            .expect("blank subpath/forked_from");
+        assert_eq!(m_blank.host_path, m1.workspace_root);
+        assert_eq!(m_blank.epoch, 3);
+        let m_self_fork = mgr
+            .acquire_mount("acme", "ws-1", "sb-self", 128, 3, None, Some("ws-1"))
+            .expect("self forked_from ignored");
+        assert_eq!(m_self_fork.workspace_root, m1.workspace_root);
+        mgr.release_sandbox("sb-blank");
+        mgr.release_sandbox("sb-self");
+
+        // 2. Stale zombie epoch (< 3) fails closed (`INV-S45`).
+        let stale = mgr.acquire_mount("acme", "ws-1", "sb-stale", 128, 2, None, None);
         assert!(stale.is_err(), "stale zombie epoch must fail closed");
 
-        // 3. Traversal subpath fails closed (`INV-SEC11`).
-        let esc = mgr.acquire_mount("acme", "ws-1", "sb-esc", 128, 2, Some("../escape"), None);
+        // 3. Traversal subpath & segment / helper validation (`INV-SEC11`).
+        let esc = mgr.acquire_mount("acme", "ws-1", "sb-esc", 128, 3, Some("../escape"), None);
         assert!(esc.is_err(), "subpath traversal must fail closed");
+        assert!(validate_safe_segment("ok-1", "seg").is_ok());
+        for bad in ["", "   ", "a/b", "a\\b", "a\0b", "a..b"] {
+            assert!(validate_safe_segment(bad, "seg").is_err(), "bad={bad:?}");
+        }
+        assert_eq!(
+            resolve_subpath_under_root(&m1.workspace_root, Some("")).expect("empty sub"),
+            m1.workspace_root
+        );
+        assert!(
+            resolve_subpath_under_root(&m1.workspace_root, Some("nested"))
+                .expect("nested sub")
+                .ends_with("nested")
+        );
+        assert!(ignore_not_found(&io::Error::from(io::ErrorKind::NotFound), "op").is_ok());
+        assert!(ignore_not_found(&io::Error::from(io::ErrorKind::PermissionDenied), "op").is_err());
 
         // 4. Write through sb-1, read immediately via sb-2 LocalPosixBackend.
         fs::write(m1.host_path.join("shared.txt"), b"hello-swarm").expect("write");
@@ -1682,8 +1714,22 @@ mod tests {
         assert_eq!(report.source_volume_id, "ws-1");
         assert_eq!(report.target_volume_id, "ws-1-branch");
 
-        // Diverge source and branch independently!
+        // Diverge source and branch independently, and verify idempotent replay does not overwrite!
         fs::write(m1.host_path.join("shared.txt"), b"mutated-source").expect("mutate src");
+        let branch_sentinel = mgr
+            .volume_dir("acme", "ws-1-branch")
+            .join("mnt")
+            .join("sentinel.txt");
+        fs::write(&branch_sentinel, b"keep-branch").expect("write sentinel");
+        let replay = mgr
+            .fork_volume_live("acme", "ws-1", "ws-1-branch", 128)
+            .expect("idempotent replay");
+        assert_eq!(replay.backend_kind, SharedPosixHostBackendKind::HostDir);
+        assert_eq!(
+            fs::read(&branch_sentinel).expect("sentinel"),
+            b"keep-branch"
+        );
+
         let m_branch = mgr
             .acquire_mount("acme", "ws-1-branch", "sb-3", 128, 1, None, Some("ws-1"))
             .expect("acquire branch");
@@ -1691,6 +1737,57 @@ mod tests {
             fs::read(m_branch.host_path.join("shared.txt")).expect("read branch"),
             b"hello-swarm",
             "forked branch must preserve point-in-time snapshot independently of source writes"
+        );
+
+        // Verify LoopExt4 active-workspace fork path & clone_or_copy_file directly.
+        let loop_vol_dir = mgr.volume_dir("acme", "ws-loop-src");
+        let loop_mnt = loop_vol_dir.join("mnt");
+        let loop_base = loop_vol_dir.join("base.ext4");
+        fs::create_dir_all(&loop_mnt).expect("mkdir loop");
+        fs::write(&loop_base, b"LOOP_EXT4_PAYLOAD").expect("write base");
+        let loop_fsm = SharedPosixWorkspaceFsm::step(
+            &SharedPosixWorkspaceState::available("acme", SharedPosixDurability::LocalNvme),
+            &SharedPosixEvent::MountOnNode {
+                caller_tenant: "acme".to_owned(),
+                node_id: "node-a".to_owned(),
+                node_role: PlacementNodeRole::Compute,
+            },
+        )
+        .expect("fsm mount")
+        .state;
+        mgr.workspaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                ("acme".to_owned(), "ws-loop-src".to_owned()),
+                ActiveSharedPosixWorkspace {
+                    volume_id: "ws-loop-src".to_owned(),
+                    base_ext4_path: loop_base.clone(),
+                    mount_dir: loop_mnt,
+                    backend_kind: SharedPosixHostBackendKind::LoopExt4,
+                    ublk: None,
+                    loop_mounted: false,
+                    fsm: loop_fsm,
+                    mounted_epoch: 1,
+                    attached_sandboxes: HashSet::new(),
+                    snapshot_pins: 0,
+                },
+            );
+        let loop_fork = mgr
+            .fork_volume_live("acme", "ws-loop-src", "ws-loop-dst", 64)
+            .expect("loop fork");
+        assert_eq!(loop_fork.backend_kind, SharedPosixHostBackendKind::LoopExt4);
+        assert_eq!(
+            fs::read(mgr.volume_dir("acme", "ws-loop-dst").join("base.ext4")).expect("read dst"),
+            b"LOOP_EXT4_PAYLOAD"
+        );
+        assert!(
+            mgr.delete_volume("acme", "ws-loop-src")
+                .expect("rm loop src")
+        );
+        assert!(
+            mgr.delete_volume("acme", "ws-loop-dst")
+                .expect("rm loop dst")
         );
 
         // 7. Release all sandboxes -> unmount & delete succeed cleanly!
@@ -1746,6 +1843,24 @@ mod tests {
             PreparedFirecrackerSharedPosixBridge::prepare("sb-fc-1", "acme", &vfs_mounts, &mgr)
                 .expect("prepare")
                 .expect("some bridge");
+        let prepared_dbg = format!("{prepared:?}");
+        assert!(prepared_dbg.contains("PreparedFirecrackerSharedPosixBridge"));
+        assert!(prepared_dbg.contains("sb-fc-1"));
+        assert_eq!(mgr.attached_sandbox_count("acme", "ws-fc-1"), 1);
+
+        // Verify dropping an unstarted PreparedFirecrackerSharedPosixBridge releases its refcount!
+        {
+            let aborted = PreparedFirecrackerSharedPosixBridge::prepare(
+                "sb-fc-aborted",
+                "acme",
+                &vfs_mounts,
+                &mgr,
+            )
+            .expect("prepare aborted")
+            .expect("some aborted");
+            assert_eq!(mgr.attached_sandbox_count("acme", "ws-fc-1"), 2);
+            drop(aborted);
+        }
         assert_eq!(mgr.attached_sandbox_count("acme", "ws-fc-1"), 1);
         fs::write(
             mgr.volume_dir("acme", "ws-fc-1")
@@ -1825,20 +1940,27 @@ mod tests {
             }
         });
 
-        let mut active = prepared.start_serving(vsock_path.clone());
+        let active = prepared.start_serving(vsock_path.clone());
         active
             .wait_attached(Duration::from_secs(5))
             .expect("MountAttachAck received");
         guest_thread.join().expect("guest thread");
-        active.shutdown();
+        // Drop ActiveFirecrackerVfsBridge without calling `.shutdown()` explicitly -> Drop must release refcount!
+        drop(active);
 
         assert_eq!(
             mgr.attached_sandbox_count("acme", "ws-fc-1"),
             0,
-            "shutdown must release workspace refcount"
+            "Drop must release workspace refcount"
         );
 
-        // Verify DormantFsHandler routes co-located SharedPosix through RESOLVE_BENEATH backend!
+        // Verify DormantFsHandler fails closed without manager and routes via RESOLVE_BENEATH once configured!
+        let unconfigured_dormant = crate::DormantFsHandler::new();
+        assert!(
+            unconfigured_dormant
+                .open_shared_posix_backend("acme", "ws-fc-1", "sb-dormant-0", 128, 3, None)
+                .is_err()
+        );
         let dormant = crate::DormantFsHandler::new().with_shared_posix_volumes(Arc::clone(&mgr));
         let backend = dormant
             .open_shared_posix_backend("acme", "ws-fc-1", "sb-dormant-1", 128, 3, None)

@@ -3451,6 +3451,93 @@ done
         assert!(!policy_has_vfs_mounts(&shadow_ephemeral));
         assert_eq!(count_prior_pmem_devices(&shadow_ephemeral), 1);
 
+        // Co-located SharedPosix volume counts as VFS mount, whereas BlockUblk does not.
+        let mut block_vol_pol = SandboxPolicy::default();
+        block_vol_pol.mounts.push(mabox_control::MountSpec {
+            name: "blk".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/mnt/blk".to_owned(),
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "vol-blk-1".to_owned(),
+                driver: mabox_control::VolumeDriverKind::BlockUblk,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: None,
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(!policy_has_vfs_mounts(&block_vol_pol));
+
+        let mut sp_pol = SandboxPolicy::default();
+        sp_pol.mounts.push(mabox_control::MountSpec {
+            name: "sp-rw".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/ws-rw".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "vol-sp-rw".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        sp_pol.mounts.push(mabox_control::MountSpec {
+            name: "sp-ro-flag".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/ws-ro-flag".to_owned(),
+            read_only: true,
+            write_mode: MountWriteMode::ReadWrite,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "vol-sp-ro1".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        sp_pol.mounts.push(mabox_control::MountSpec {
+            name: "sp-ro-mode".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/ws-ro-mode".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadOnly,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "vol-sp-ro2".to_owned(),
+                driver: mabox_control::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: Some(mabox_control::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(policy_has_vfs_mounts(&sp_pol));
+        let prepared_sp = prepare_firecracker_mounts_with_resolver(
+            &storage,
+            &base.join("sb-sp"),
+            &sp_pol,
+            &BTreeMap::new(),
+            &PrepareMountsOptions::default(),
+            &SecretResolver::from_env(),
+            Some("acme"),
+        )
+        .expect("prepare shared_posix mounts");
+        assert_eq!(prepared_sp.vfs_mounts.len(), 3);
+        assert!(!prepared_sp.vfs_mounts[0].read_only);
+        assert!(prepared_sp.vfs_mounts[1].read_only);
+        assert!(prepared_sp.vfs_mounts[2].read_only);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

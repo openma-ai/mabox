@@ -34370,8 +34370,9 @@ mod tests {
                 );
             }
 
-            // Unit-verify LocalVolumeForkHub dedup key across tenant, source_volume_id, and target_volume_id.
+            // Unit-verify LocalVolumeForkHub dedup key and has_pending across tenant, source, target.
             let fork_hub = super::LocalVolumeForkHub::default();
+            assert!(!fork_hub.has_pending("n-hub"));
             for (t, src, dst) in [
                 ("t1", "src-a", "dst-1"),
                 ("t1", "src-a", "dst-1"), // exact duplicate -> deduplicated
@@ -34389,11 +34390,14 @@ mod tests {
                     },
                 );
             }
+            assert!(fork_hub.has_pending("n-hub"));
+            assert!(!fork_hub.has_pending("n-other"));
             assert_eq!(
                 fork_hub.drain_for_node("n-hub").len(),
                 4,
                 "{label}: LocalVolumeForkHub must dedup only on full (tenant, source, target)"
             );
+            assert!(!fork_hub.has_pending("n-hub"));
             assert_eq!(fork_hub.drain_for_node("n-hub"), Vec::new());
 
             // 9. Live CoW Fork (`POST /v1/volumes/ws-swarm-1/fork`) succeeds WHILE SB-1 is attached,
@@ -34501,6 +34505,48 @@ mod tests {
                     .status,
                 409,
                 "{label}: fence target CacheOnly rejected"
+            );
+
+            // Cross-tenant and missing-volume fence must 404 (guards `tenant == && volume_id ==`).
+            let fence_missing = serde_json::to_vec(&serde_json::json!({
+                "tenant": "acme",
+                "target_node_id": "node-sp-b",
+                "lease_expired": true,
+                "force_fence": true
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async(
+                        "POST",
+                        "/v1/volumes/ws-does-not-exist/fence",
+                        None,
+                        &fence_missing
+                    )
+                    .await
+                    .status,
+                404,
+                "{label}: fence missing volume in existing tenant must 404"
+            );
+            let fence_wrong_tenant = serde_json::to_vec(&serde_json::json!({
+                "tenant": "gamma",
+                "target_node_id": "node-sp-b",
+                "lease_expired": true,
+                "force_fence": true
+            }))
+            .unwrap();
+            assert_eq!(
+                server
+                    .dispatch_async(
+                        "POST",
+                        "/v1/volumes/ws-swarm-1/fence",
+                        None,
+                        &fence_wrong_tenant
+                    )
+                    .await
+                    .status,
+                404,
+                "{label}: fence existing volume from wrong tenant must 404"
             );
 
             let fence_ok = serde_json::to_vec(&serde_json::json!({

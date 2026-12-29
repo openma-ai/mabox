@@ -232,8 +232,10 @@ fn node_agent_http_control_transport_posts_node_poll_issue_196() {
         .expect("set_nonblocking mock control");
 
     let saw_poll = Arc::new(AtomicBool::new(false));
+    let saw_rdma_domain = Arc::new(AtomicBool::new(false));
     let stop_server = Arc::new(AtomicBool::new(false));
     let saw_poll_srv = Arc::clone(&saw_poll);
+    let saw_rdma_srv = Arc::clone(&saw_rdma_domain);
     let stop_srv = Arc::clone(&stop_server);
     let server_handle = thread::spawn(move || {
         while !stop_srv.load(Ordering::Acquire) {
@@ -241,11 +243,14 @@ fn node_agent_http_control_transport_posts_node_poll_issue_196() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0_u8; 4096];
+                    let mut buf = [0_u8; 8192];
                     if let Ok(n) = stream.read(&mut buf) {
                         let req = String::from_utf8_lossy(&buf[..n]);
                         if req.starts_with("POST /v1/node/poll ") {
                             saw_poll_srv.store(true, Ordering::Release);
+                            if req.contains("\"rdma_topology_domain\":\"ib-rack-07\"") {
+                                saw_rdma_srv.store(true, Ordering::Release);
+                            }
                         }
                     }
                     let body = r#"{"commands":[],"execs":[],"orphan_reaps":[]}"#;
@@ -273,6 +278,7 @@ fn node_agent_http_control_transport_posts_node_poll_issue_196() {
         .env("MABOX_PEER_LISTEN_ADDR", "127.0.0.1:0")
         .env("MABOX_PEER_AUTH_TOKEN", "test-peer-token")
         .env("MABOX_POLL_INTERVAL_MS", "20")
+        .env("MABOX_RDMA_TOPOLOGY_DOMAIN", "  ib-rack-07  ")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -292,6 +298,10 @@ fn node_agent_http_control_transport_posts_node_poll_issue_196() {
     assert!(
         saw_poll.load(Ordering::Acquire),
         "mabox-node-agent must invoke HttpControlTransport::poll against POST /v1/node/poll"
+    );
+    assert!(
+        saw_rdma_domain.load(Ordering::Acquire),
+        "mabox-node-agent must normalize and advertise MABOX_RDMA_TOPOLOGY_DOMAIN in POST /v1/node/poll"
     );
 }
 

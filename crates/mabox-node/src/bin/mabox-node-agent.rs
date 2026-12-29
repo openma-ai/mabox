@@ -360,16 +360,21 @@ struct HttpControlTransport {
     event_template: Arc<ControlClient>,
     event_pool: Arc<StdMutex<Vec<ControlClient>>>,
     registration_token: Option<String>,
+    rdma_topology_domain: Option<String>,
 }
 
 impl HttpControlTransport {
     fn new(poll_client: ControlClient, registration_token: Option<String>) -> Self {
         let event_template = poll_client.clone_disconnected_with_timeout(CONTROL_IO_TIMEOUT);
+        let rdma_topology_domain = mabox_control::normalize_rdma_topology_domain(
+            env::var("MABOX_RDMA_TOPOLOGY_DOMAIN").ok(),
+        );
         Self {
             poll_client: Arc::new(tokio::sync::Mutex::new(poll_client)),
             event_template: Arc::new(event_template),
             event_pool: Arc::new(StdMutex::new(Vec::new())),
             registration_token,
+            rdma_topology_domain,
         }
     }
 
@@ -474,6 +479,7 @@ impl ControlTransport for HttpControlTransport {
             trusted_tenant_scope: request.trusted_tenant_scope,
             host_zram: request.host_zram,
             surplus_telemetry: request.surplus_telemetry,
+            rdma_topology_domain: self.rdma_topology_domain.clone(),
             attestation_public_key: request.attestation_public_key,
             in_flight_operation_ids: request.in_flight_operation_ids,
             live_sandboxes: request.live_sandboxes,
@@ -2946,6 +2952,8 @@ struct NodePollRequest {
     host_zram: Option<HostZramStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     surplus_telemetry: Option<mabox_control::HostSurplusTelemetry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rdma_topology_domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attestation_public_key: Option<mabox_control::AttestationPublicKey>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -5852,6 +5860,7 @@ MemAvailable:   12000000 kB
             trusted_tenant_scope: None,
             host_zram: None,
             surplus_telemetry: None,
+            rdma_topology_domain: None,
             attestation_public_key: None,
             in_flight_operation_ids: Vec::new(),
             live_sandboxes: None,
@@ -6346,6 +6355,7 @@ MemAvailable:   12000000 kB
             trusted_tenant_scope: None,
             host_zram: None,
             surplus_telemetry: None,
+            rdma_topology_domain: None,
             attestation_public_key: None,
             in_flight_operation_ids: Vec::new(),
             live_sandboxes: None,

@@ -133,6 +133,7 @@ async fn public_keys_endpoint_supports_key_rotation_and_filtering() {
             trusted_tenant_scope: None,
             host_zram: None,
             surplus_telemetry: None,
+            rdma_topology_domain: None,
             attestation_public_key: Some(pk),
             reattach_mode: None,
             reattached_sandboxes: Vec::new(),

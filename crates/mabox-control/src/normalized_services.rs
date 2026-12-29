@@ -154,6 +154,7 @@ fn decode_replica_row(row: &Row) -> Result<ServiceReplica, StoreError> {
         health_state,
         created_unix_ms,
         last_active_unix_ms,
+        gang_rank: None,
     })
 }
 

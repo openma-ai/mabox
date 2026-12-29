@@ -1547,6 +1547,7 @@ mod tests {
             trusted_tenant_scope: None,
             host_zram: None,
             surplus_telemetry: None,
+            rdma_topology_domain: None,
             attestation_public_key: None,
             unexpected_restart_count: 2,
             last_unexpected_restart_unix_ms: Some(2_500),

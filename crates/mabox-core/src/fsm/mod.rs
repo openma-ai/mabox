@@ -19,6 +19,7 @@ pub mod buildkit_sandbox;
 pub mod checkpoint;
 pub mod evacuate_hydrate;
 pub mod flat_rootfs_gc;
+pub mod gang_job;
 pub mod guest_vfs;
 pub mod live_migration;
 pub mod mesh;

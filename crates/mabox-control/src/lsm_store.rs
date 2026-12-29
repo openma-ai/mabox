@@ -2576,6 +2576,9 @@ impl LsmStore {
         let prev_attestation_public_key = existing_arc
             .as_ref()
             .and_then(|e| e.item.attestation_public_key.clone());
+        let prev_rdma_topology_domain = existing_arc
+            .as_ref()
+            .and_then(|e| e.item.rdma_topology_domain.clone());
         let (prev_unexpected_restart_count, prev_last_unexpected_restart_unix_ms) =
             existing_arc.as_ref().map_or((0, None), |e| {
                 (
@@ -2656,6 +2659,10 @@ impl LsmStore {
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
                 host_zram: metrics.host_zram,
                 surplus_telemetry: metrics.surplus_telemetry,
+                rdma_topology_domain: crate::normalize_rdma_topology_domain(
+                    metrics.rdma_topology_domain,
+                )
+                .or(prev_rdma_topology_domain),
                 attestation_public_key: metrics
                     .attestation_public_key
                     .or(prev_attestation_public_key),

@@ -147,7 +147,50 @@ class TestMaboxLance(unittest.TestCase):
                         duckdb_sql="SELECT l.id, m.category, m.score_weight FROM lance_hits l JOIN read_parquet('{parquet_path}') m ON l.id = m.id ORDER BY l.id",
                     )
                     self.assertTrue(res.arrow_zero_copy)
+                    self.assertTrue(res.arrow_buffer_address_preserved)
                     self.assertEqual(len(res.rows), 2)
+
+    def test_duckdb_2x_and_1x_arrow_conversion_compatibility(self) -> None:
+        """Regression test for DuckDB 2.0+ removing DuckDBPyConnection.arrow()."""
+        from mabox_lance.dual_engine import _duckdb_query_to_arrow_table
+
+        class FakeTable:
+            def __init__(self, rows: list[dict[str, object]]) -> None:
+                self._rows = rows
+
+            def to_pylist(self) -> list[dict[str, object]]:
+                return self._rows
+
+        # DuckDB 2.0+ relation exposes to_arrow_table() and no .arrow() on execute()
+        class FakeDuck2Rel:
+            def to_arrow_table(self) -> FakeTable:
+                return FakeTable([{"id": 1, "engine": "duckdb2"}])
+
+        class FakeDuck2Conn:
+            def sql(self, _sql: str) -> FakeDuck2Rel:
+                return FakeDuck2Rel()
+
+        # DuckDB 1.x connection exposes execute().arrow() returning RecordBatchReader-like
+        class FakeReader:
+            def read_all(self) -> FakeTable:
+                return FakeTable([{"id": 2, "engine": "duckdb1"}])
+
+        class FakeDuck1Result:
+            def arrow(self) -> FakeReader:
+                return FakeReader()
+
+        class FakeDuck1Conn:
+            def execute(self, _sql: str) -> FakeDuck1Result:
+                return FakeDuck1Result()
+
+        self.assertEqual(
+            _duckdb_query_to_arrow_table(FakeDuck2Conn(), "SELECT 1").to_pylist(),
+            [{"id": 1, "engine": "duckdb2"}],
+        )
+        self.assertEqual(
+            _duckdb_query_to_arrow_table(FakeDuck1Conn(), "SELECT 1").to_pylist(),
+            [{"id": 2, "engine": "duckdb1"}],
+        )
 
 
 if __name__ == "__main__":

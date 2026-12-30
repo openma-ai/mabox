@@ -534,6 +534,7 @@ pub struct RunningDevServer {
     shutdown_tx: watch::Sender<bool>,
     http_task: Option<tokio::task::JoinHandle<io::Result<()>>>,
     worker_task: Option<tokio::task::JoinHandle<()>>,
+    ingress_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningDevServer {
@@ -543,6 +544,9 @@ impl RunningDevServer {
             mesh.shutdown();
         }
         let _ = self.shutdown_tx.send(true);
+        if let Some(ingress_task) = self.ingress_task.take() {
+            let _ = ingress_task.await;
+        }
         if let Some(http_task) = self.http_task.take() {
             let _ = http_task.await;
         }
@@ -558,6 +562,9 @@ impl Drop for RunningDevServer {
             mesh.shutdown();
         }
         let _ = self.shutdown_tx.send(true);
+        if let Some(ingress_task) = self.ingress_task.take() {
+            ingress_task.abort();
+        }
         if let Some(http_task) = self.http_task.take() {
             http_task.abort();
         }
@@ -907,6 +914,15 @@ pub async fn start_dev_server(
     });
     let _ = ready_rx.await;
 
+    let ingress_manager = Arc::new(crate::dev_ingress::LocalIngressManager::new(
+        Arc::clone(&server),
+        Arc::clone(&shards),
+    ));
+    let ingress_task = crate::dev_ingress::spawn_local_ingress_reconciler(
+        Arc::clone(&ingress_manager),
+        shutdown_rx.clone(),
+    );
+
     let http_server = Arc::clone(&server);
     let stdio_server = Arc::clone(&server);
     let stdio_shards = Arc::downgrade(&shards);
@@ -917,6 +933,18 @@ pub async fn start_dev_server(
             let Some(shards) = sh else {
                 return mabox_control::http_server::InterceptDecision::PassThrough;
             };
+            let domain_decision = crate::dev_ingress::intercept_local_domain_ingress(
+                req.clone(),
+                Arc::clone(&srv),
+                Arc::clone(&shards),
+            )
+            .await;
+            if !matches!(
+                domain_decision,
+                mabox_control::http_server::InterceptDecision::PassThrough
+            ) {
+                return domain_decision;
+            }
             crate::dev_stdio_ws::intercept_local_agent_stdio(req, srv, shards).await
         })
     });
@@ -945,6 +973,7 @@ pub async fn start_dev_server(
         shutdown_tx,
         http_task: Some(http_task),
         worker_task: Some(worker_task),
+        ingress_task: Some(ingress_task),
     })
 }
 
@@ -3017,5 +3046,42 @@ mod tests {
             assert!(maybe_resolve_dev_state_dir(RuntimeBackendKind::Crun, &state, true).is_err());
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore");
         }
+    }
+
+    #[tokio::test]
+    async fn dev_server_intercepts_mabox_localhost_domain_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDir::new("dev-server-domain-ingress");
+        let mut opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.0.clone(),
+            "local-domain-test".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Lsm,
+        );
+        opts.quiet = true;
+        let running = start_dev_server(opts).await.expect("start dev server");
+
+        let mut stream = tokio::net::TcpStream::connect(running.addr)
+            .await
+            .expect("connect");
+        stream
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: nonexistent.mabox.localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read");
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 404 "), "{text}");
+        assert!(text.contains("nonexistent.mabox.localhost"), "{text}");
+        let addr = running.addr;
+        running.shutdown().await;
+        assert!(
+            tokio::net::TcpListener::bind(addr).await.is_ok(),
+            "shutdown must release HTTP listener"
+        );
     }
 }

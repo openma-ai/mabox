@@ -8115,22 +8115,18 @@ fn format_volume_list_rows(resp: &Value) -> Vec<String> {
 }
 
 async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
-    let action = parse_volume_args(globals, args)?;
-    let client = match action {
+    match parse_volume_args(globals, args)? {
         VolumeAction::Help => {
             println!(
                 "Usage:\n  mabox volume create <NAME> [--size-mib N]\n  mabox volume ls\n  mabox volume get <NAME>\n  mabox volume rm <NAME>"
             );
-            return Ok(());
+            Ok(())
         }
-        _ => globals.client()?,
-    };
-    match action {
-        VolumeAction::Help => Ok(()),
         VolumeAction::Create {
             volume_id,
             size_mib,
         } => {
+            let client = globals.client()?;
             let mut body = json!({
                 "tenant": globals.tenant,
                 "volume_id": volume_id,
@@ -8157,6 +8153,7 @@ async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
             Ok(())
         }
         VolumeAction::List => {
+            let client = globals.client()?;
             let resp: Value = client
                 .get_json(&format!("/v1/volumes?tenant={}", globals.tenant))
                 .await
@@ -8174,6 +8171,7 @@ async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
             Ok(())
         }
         VolumeAction::Get { volume_id } => {
+            let client = globals.client()?;
             let resp: Value = client
                 .get_json(&format!(
                     "/v1/volumes/{volume_id}?tenant={}",
@@ -8188,6 +8186,7 @@ async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
             Ok(())
         }
         VolumeAction::Remove { volume_id } => {
+            let client = globals.client()?;
             let resp: Value = client
                 .delete_json(&format!(
                     "/v1/volumes/{volume_id}?tenant={}",

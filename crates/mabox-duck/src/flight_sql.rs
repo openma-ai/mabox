@@ -206,6 +206,7 @@ mod tests {
                 written_parquet_sha256: None,
             },
             committed_snapshot: None,
+            attestation: None,
         };
         let batch = to_columnar_flight_response(resp);
         assert_eq!(batch.row_count, 2);

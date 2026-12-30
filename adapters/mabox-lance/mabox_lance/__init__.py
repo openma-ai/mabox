@@ -8,6 +8,14 @@ from .commit import (
     OptimisticVersionConflictError,
 )
 from .dual_engine import DualEngineLakehouseSession, DualEngineQueryResult
+from .hybrid import (
+    MaboxHybridClient,
+    MaboxLakeUri,
+    columnar_response_to_arrow_table,
+    columnar_response_to_dict_columns,
+    parse_mabox_lake_uri,
+    verify_query_attestation,
+)
 from .layout import (
     DEFAULT_BRANCH,
     DEFAULT_DUCK_MOUNT_PATH,
@@ -27,8 +35,14 @@ __all__ = [
     "FragmentEntry",
     "LanceBranchMetadata",
     "LanceVersionManifest",
+    "MaboxHybridClient",
+    "MaboxLakeUri",
     "OptimisticLanceBranchCommitter",
     "OptimisticVersionConflictError",
     "SharedLakehouseLayout",
+    "columnar_response_to_arrow_table",
+    "columnar_response_to_dict_columns",
+    "parse_mabox_lake_uri",
     "validate_lake_identifier",
+    "verify_query_attestation",
 ]

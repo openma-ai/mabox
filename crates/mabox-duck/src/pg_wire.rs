@@ -486,6 +486,8 @@ async fn execute_wire_statement(
                 sql: sql.to_owned(),
                 branch: Some(branch.to_owned()),
                 read_only: false,
+                estimated_scan_bytes: 0,
+                requested_memory_mib: None,
             },
         )
         .await;
@@ -684,6 +686,8 @@ async fn describe_statement_columns(
                 sql: wrapped,
                 branch: Some(branch.to_owned()),
                 read_only: true,
+                estimated_scan_bytes: 0,
+                requested_memory_mib: None,
             },
         )
         .await
@@ -707,6 +711,8 @@ async fn describe_statement_columns(
                     sql: wrapped_relaxed,
                     branch: Some(branch.to_owned()),
                     read_only: true,
+                    estimated_scan_bytes: 0,
+                    requested_memory_mib: None,
                 },
             )
             .await

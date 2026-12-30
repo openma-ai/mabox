@@ -18,6 +18,7 @@ pub mod mabox_api;
 pub mod mount_plan;
 pub mod pg_catalog;
 pub mod pg_wire;
+pub mod phase3;
 pub mod server;
 pub mod service;
 pub mod store;
@@ -71,12 +72,25 @@ pub use pg_wire::{
     MAX_PG_WIRE_MESSAGE_BYTES, PG_CANCEL_REQUEST_CODE, PG_PROTOCOL_V3, PG_SSL_REQUEST_CODE,
     PgWireServerOptions, parse_lake_and_branch, serve_pg_wire_on_listener,
 };
-pub use server::{MAX_REQUEST_BODY_BYTES, ServerOptions, serve_on_listener};
+pub use phase3::{
+    AttestationProgress, DEFAULT_HYBRID_PUSHDOWN_THRESHOLD_BYTES, DEFAULT_MAX_CONCURRENT_QUERIES,
+    DEFAULT_MAX_SCAN_BYTES, DEFAULT_MAX_TENANT_MEMORY_MIB, DEFAULT_QUERY_MEMORY_MIB,
+    DuckRbacQuotaHybridEffect, DuckRbacQuotaHybridError, DuckRbacQuotaHybridEvent,
+    DuckRbacQuotaHybridFsm, DuckRbacQuotaHybridState, HybridExecutionRoute, HybridQueryPlan,
+    HybridQueryRequest, MaboxLakeUri, PgCommitProgress, PushdownCapability,
+    QUERY_ATTESTATION_ALGORITHM_HMAC_SHA256, QUERY_ATTESTATION_SCHEMA_VERSION, QueryAccessKind,
+    QueryAttestationPayload, QueryAttestationSigner, QuotaSlotPhase, ReplicaId, ReplicaSlotState,
+    SignedQueryAttestation, TenantQuotaPolicy, TenantRole, bfs_verify_duck_rbac_quota_hybrid_fsm,
+    decide_hybrid_execution_route, evaluate_rbac_access, hmac_sha256_hex, parse_mabox_lake_uri,
+    sha256_hex_bytes,
+};
+pub use server::{MAX_REQUEST_BODY_BYTES, ServerCliConfig, ServerOptions, serve_on_listener};
 pub use service::{
     CallerIdentity, CreateBranchRequest, CreateLakeRequest, DuckService, HealthResponse,
-    LakeDetailResponse, PauseSessionRequest, QueryLakeRequest, QueryLakeResponse,
-    RunOrphanGcRequest, ServiceError,
+    HybridQueryResponse, LakeDetailResponse, PauseSessionRequest, QueryLakeRequest,
+    QueryLakeResponse, RunOrphanGcRequest, ServiceError,
 };
 pub use store::{
-    BranchRecord, LakeRecord, QueryAuditRecord, SnapshotRecord, SqliteDuckStore, StoreError,
+    BranchRecord, DuckStore, LakeRecord, PgDuckStore, QueryAuditRecord, SnapshotRecord,
+    SqliteDuckStore, StoreError,
 };

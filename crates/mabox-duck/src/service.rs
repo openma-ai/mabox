@@ -25,36 +25,65 @@ use crate::fsm::{
     LakeOperation, LeaseState, SessionPhase, evaluate_tenant_access,
 };
 use crate::gc::{DEFAULT_ORPHAN_GC_GRACE_MS, OrphanGcReport, OrphanParquetCompactor};
+use crate::lance::{DualEngineSandboxPlan, build_dual_engine_sandbox_plan};
 use crate::mabox_api::MaboxControlClient;
 use crate::mount_plan::{
     SandboxMountPlan, build_sandbox_mount_plan, canonical_branch_data_prefix, canonical_lake_prefix,
 };
 use crate::pg_catalog::PgDuckLakeCatalogClient;
+use crate::phase3::{
+    DEFAULT_QUERY_MEMORY_MIB, HybridExecutionRoute, HybridQueryPlan, HybridQueryRequest,
+    QUERY_ATTESTATION_SCHEMA_VERSION, QueryAttestationPayload, QueryAttestationSigner,
+    SignedQueryAttestation, TenantQuotaPolicy, TenantRole, decide_hybrid_execution_route,
+    evaluate_rbac_access, parse_mabox_lake_uri,
+};
 use crate::store::{
-    BranchRecord, LakeRecord, QueryAuditRecord, SnapshotRecord, SqliteDuckStore, StoreError,
+    BranchRecord, DuckStore, LakeRecord, QueryAuditRecord, SnapshotRecord, SqliteDuckStore,
+    StoreError,
 };
 
-/// Authenticated caller identity extracted by the HTTP server.
+/// Authenticated caller identity extracted by the HTTP / PG v3 server (`INV-SEC15`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallerIdentity {
     pub tenant: String,
     pub is_admin: bool,
+    pub role: TenantRole,
 }
 
 impl CallerIdentity {
+    /// Creates a standard tenant `Writer` caller (read/write/branch/pause on own lakes).
     #[must_use]
     pub fn tenant_user(tenant: impl Into<String>) -> Self {
         Self {
             tenant: tenant.into(),
             is_admin: false,
+            role: TenantRole::Writer,
         }
     }
 
+    /// Creates a strictly `ReadOnly` tenant caller (`INV-SEC15`).
+    #[must_use]
+    pub fn read_only(tenant: impl Into<String>) -> Self {
+        Self {
+            tenant: tenant.into(),
+            is_admin: false,
+            role: TenantRole::ReadOnly,
+        }
+    }
+
+    /// Creates an explicit `Writer` tenant caller (`INV-SEC15`).
+    #[must_use]
+    pub fn writer(tenant: impl Into<String>) -> Self {
+        Self::tenant_user(tenant)
+    }
+
+    /// Creates an administrative caller (`Admin` role, allowed GC & cross-tenant ops).
     #[must_use]
     pub fn admin(tenant: impl Into<String>) -> Self {
         Self {
             tenant: tenant.into(),
             is_admin: true,
+            role: TenantRole::Admin,
         }
     }
 }
@@ -73,6 +102,10 @@ pub struct QueryLakeRequest {
     pub branch: Option<String>,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default)]
+    pub estimated_scan_bytes: u64,
+    #[serde(default)]
+    pub requested_memory_mib: Option<u32>,
 }
 
 /// Response returned by `POST /v1/lakes/{id}/query`.
@@ -87,6 +120,18 @@ pub struct QueryLakeResponse {
     pub result: QueryExecutionResult,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_snapshot: Option<SnapshotRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<SignedQueryAttestation>,
+}
+
+/// Response returned by `POST /v1/lakes/{id}/hybrid/query` (MotherDuck-style dual execution).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HybridQueryResponse {
+    pub plan: HybridQueryPlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columnar_result: Option<ColumnarFlightResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<SignedQueryAttestation>,
 }
 
 /// Request payload for `POST /v1/lakes/{id}/branches`.
@@ -126,6 +171,8 @@ pub struct LakeDetailResponse {
 pub struct HealthResponse {
     pub status: String,
     pub engine_backend: String,
+    pub store_backend: String,
+    pub replica_id: String,
     pub active_sessions: usize,
 }
 
@@ -136,6 +183,7 @@ pub enum ServiceError {
     Forbidden(String),
     NotFound(String),
     Conflict(String),
+    TooManyRequests(String),
     Upstream(String),
     Internal(String),
 }
@@ -149,6 +197,7 @@ impl ServiceError {
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
+            Self::TooManyRequests(_) => 429,
             Self::Upstream(_) => 502,
             Self::Internal(_) => 500,
         }
@@ -162,6 +211,7 @@ impl fmt::Display for ServiceError {
             | Self::Forbidden(m)
             | Self::NotFound(m)
             | Self::Conflict(m)
+            | Self::TooManyRequests(m)
             | Self::Upstream(m)
             | Self::Internal(m) => f.write_str(m),
         }
@@ -235,14 +285,53 @@ enum WakeAdmission {
     Follower { notify: Arc<Notify> },
 }
 
-/// Top-level `mabox-duck` service.
+#[derive(Default)]
+struct TenantQuotaAccounting {
+    active_queries: u32,
+    reserved_memory_mib: u32,
+}
+
+/// Cancel-safe RAII lease guaranteeing concurrency & memory quotas are always
+/// released on normal return, error, or async cancellation (`INV-L37`).
+struct QuotaLeaseGuard {
+    accounting: Arc<Mutex<BTreeMap<String, TenantQuotaAccounting>>>,
+    tenant: String,
+    reserved_memory_mib: u32,
+}
+
+impl Drop for QuotaLeaseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.accounting.lock()
+            && let Some(entry) = map.get_mut(&self.tenant)
+        {
+            entry.active_queries = entry.active_queries.saturating_sub(1);
+            entry.reserved_memory_mib = entry
+                .reserved_memory_mib
+                .saturating_sub(self.reserved_memory_mib);
+        }
+    }
+}
+
+/// Top-level `mabox-duck` service (stateless-HA ready with `PgDuckStore` or `SqliteDuckStore`).
 pub struct DuckService {
-    store: Arc<SqliteDuckStore>,
+    store: Arc<dyn DuckStore>,
     control: Arc<dyn MaboxControlClient>,
     executor: Arc<dyn DuckQueryExecutor>,
     compactor: Option<Arc<OrphanParquetCompactor>>,
     pg_catalog: Option<Arc<PgDuckLakeCatalogClient>>,
+    quota_policy: TenantQuotaPolicy,
+    quota_accounting: Arc<Mutex<BTreeMap<String, TenantQuotaAccounting>>>,
+    attestation_signer: QueryAttestationSigner,
+    replica_id: String,
     sessions: Mutex<BTreeMap<SessionKey, SessionSlot>>,
+}
+
+fn default_attestation_signer() -> QueryAttestationSigner {
+    QueryAttestationSigner::new(
+        "mabox-duck-host-k1",
+        b"mabox-duck-default-ephemeral-signing-key-v1".to_vec(),
+    )
+    .unwrap_or_else(|_| unreachable!("static key_id and secret are non-empty"))
 }
 
 fn unix_now_ms() -> u64 {
@@ -258,10 +347,21 @@ fn deterministic_sandbox_id(tenant: &str, lake_id: &str, branch: &str) -> String
 }
 
 impl DuckService {
-    /// Creates a new [`DuckService`] wiring store, `mabox-control` client, and executor.
+    /// Creates a new [`DuckService`] backed by [`SqliteDuckStore`].
     #[must_use]
     pub fn new(
         store: Arc<SqliteDuckStore>,
+        control: Arc<dyn MaboxControlClient>,
+        executor: Arc<dyn DuckQueryExecutor>,
+    ) -> Self {
+        Self::with_store(store, control, executor)
+    }
+
+    /// Creates a new [`DuckService`] backed by any [`DuckStore`] implementation
+    /// (including stateless multi-replica HA [`crate::store::PgDuckStore`]).
+    #[must_use]
+    pub fn with_store(
+        store: Arc<dyn DuckStore>,
         control: Arc<dyn MaboxControlClient>,
         executor: Arc<dyn DuckQueryExecutor>,
     ) -> Self {
@@ -271,6 +371,10 @@ impl DuckService {
             executor,
             compactor: None,
             pg_catalog: None,
+            quota_policy: TenantQuotaPolicy::default(),
+            quota_accounting: Arc::new(Mutex::new(BTreeMap::new())),
+            attestation_signer: default_attestation_signer(),
+            replica_id: "replica-0".to_owned(),
             sessions: Mutex::new(BTreeMap::new()),
         }
     }
@@ -289,7 +393,46 @@ impl DuckService {
         self
     }
 
-    /// Returns server health and active session count.
+    /// Configures per-tenant concurrency, scan-byte, memory, and hybrid pushdown quotas (`INV-S49`).
+    #[must_use]
+    pub const fn with_quota_policy(mut self, policy: TenantQuotaPolicy) -> Self {
+        self.quota_policy = policy;
+        self
+    }
+
+    /// Configures the host-side `#125` query execution attestation signer (`INV-SEC15`).
+    #[must_use]
+    pub fn with_attestation_signer(mut self, signer: QueryAttestationSigner) -> Self {
+        self.attestation_signer = signer;
+        self
+    }
+
+    /// Configures this stateless replica's identifier stamped into health & attestation receipts.
+    #[must_use]
+    pub fn with_replica_id(mut self, replica_id: impl Into<String>) -> Self {
+        let id = replica_id.into();
+        if !id.trim().is_empty() {
+            self.replica_id = id;
+        }
+        self
+    }
+
+    /// Returns the host-side attestation signer for offline/caller receipt verification.
+    #[must_use]
+    pub const fn attestation_signer(&self) -> &QueryAttestationSigner {
+        &self.attestation_signer
+    }
+
+    /// Returns `(active_queries, reserved_memory_mib)` currently held by `tenant` (`INV-L37`).
+    #[must_use]
+    pub fn tenant_quota_usage(&self, tenant: &str) -> (u32, u32) {
+        self.quota_accounting.lock().map_or((0, 0), |map| {
+            map.get(tenant)
+                .map_or((0, 0), |e| (e.active_queries, e.reserved_memory_mib))
+        })
+    }
+
+    /// Returns server health, active store backend (`sqlite` | `postgres`), replica id, and active sessions.
     #[must_use]
     pub fn health(&self) -> HealthResponse {
         let active = self.sessions.lock().map_or(0, |map| {
@@ -300,20 +443,67 @@ impl DuckService {
         HealthResponse {
             status: "ok".to_owned(),
             engine_backend: self.executor.backend_name().to_owned(),
+            store_backend: self.store.store_backend_name().to_owned(),
+            replica_id: self.replica_id.clone(),
             active_sessions: active,
         }
+    }
+
+    fn reserve_tenant_quota(
+        &self,
+        tenant: &str,
+        estimated_scan_bytes: u64,
+        requested_memory_mib: u32,
+    ) -> Result<QuotaLeaseGuard, ServiceError> {
+        if estimated_scan_bytes > self.quota_policy.max_scan_bytes {
+            return Err(ServiceError::TooManyRequests(format!(
+                "INV-S49: estimated_scan_bytes ({estimated_scan_bytes}) exceeds tenant max_scan_bytes ({})",
+                self.quota_policy.max_scan_bytes
+            )));
+        }
+        let mem_req = requested_memory_mib.max(1);
+        let mut map = self
+            .quota_accounting
+            .lock()
+            .map_err(|_| ServiceError::Internal("quota lock poisoned".to_owned()))?;
+        let entry = map.entry(tenant.to_owned()).or_default();
+        if entry.active_queries >= self.quota_policy.max_concurrent_queries {
+            return Err(ServiceError::TooManyRequests(format!(
+                "INV-S49: tenant `{tenant}` reached max_concurrent_queries ({})",
+                self.quota_policy.max_concurrent_queries
+            )));
+        }
+        if entry.reserved_memory_mib.saturating_add(mem_req) > self.quota_policy.max_memory_mib {
+            return Err(ServiceError::TooManyRequests(format!(
+                "INV-S49: tenant `{tenant}` memory quota exceeded ({} + {mem_req} > {} MiB)",
+                entry.reserved_memory_mib, self.quota_policy.max_memory_mib
+            )));
+        }
+        entry.active_queries = entry.active_queries.saturating_add(1);
+        entry.reserved_memory_mib = entry.reserved_memory_mib.saturating_add(mem_req);
+        drop(map);
+        Ok(QuotaLeaseGuard {
+            accounting: Arc::clone(&self.quota_accounting),
+            tenant: tenant.to_owned(),
+            reserved_memory_mib: mem_req,
+        })
     }
 
     /// Registers a new tenant lake and validates its WORM `MountSpec` upfront.
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError`] on invalid config, tenant name, or duplicate lake.
-    pub fn create_lake(
+    /// Returns [`ServiceError`] on RBAC denial, invalid config, tenant name, or duplicate lake.
+    pub async fn create_lake(
         &self,
         caller: &CallerIdentity,
         req: CreateLakeRequest,
     ) -> Result<LakeDetailResponse, ServiceError> {
+        if caller.role == TenantRole::ReadOnly {
+            return Err(ServiceError::Forbidden(
+                "INV-SEC15: ReadOnly role cannot create lakes".to_owned(),
+            ));
+        }
         validate_identifier("tenant", &caller.tenant)
             .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
         req.config
@@ -334,7 +524,8 @@ impl DuckService {
         };
         let main_branch = self
             .store
-            .create_lake(&record, &plan.data_prefix, &sandbox_id)?;
+            .create_lake_async(&record, &plan.data_prefix, &sandbox_id)
+            .await?;
         Ok(LakeDetailResponse {
             lake: record,
             branches: vec![main_branch],
@@ -347,25 +538,37 @@ impl DuckService {
     /// # Errors
     ///
     /// Returns [`ServiceError`] on store failure or invalid tenant.
-    pub fn list_lakes(&self, caller: &CallerIdentity) -> Result<Vec<LakeRecord>, ServiceError> {
+    pub async fn list_lakes(
+        &self,
+        caller: &CallerIdentity,
+    ) -> Result<Vec<LakeRecord>, ServiceError> {
         validate_identifier("tenant", &caller.tenant)
             .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
-        Ok(self.store.list_lakes(&caller.tenant)?)
+        Ok(self.store.list_lakes_async(&caller.tenant).await?)
     }
 
-    fn load_authorized_lake(
+    async fn load_authorized_lake(
         &self,
         caller: &CallerIdentity,
         lake_id: &str,
         op: LakeOperation,
     ) -> Result<LakeRecord, ServiceError> {
-        if let Some(owned) = self.store.get_lake(&caller.tenant, lake_id)? {
+        let effective_role = if caller.is_admin {
+            TenantRole::Admin
+        } else {
+            caller.role
+        };
+        if let Some(owned) = self.store.get_lake_async(&caller.tenant, lake_id).await? {
             evaluate_tenant_access(&caller.tenant, caller.is_admin, &owned.tenant, op)
+                .map_err(|e| ServiceError::Forbidden(e.to_owned()))?;
+            evaluate_rbac_access(true, &caller.tenant, effective_role, &owned.tenant, op)
                 .map_err(|e| ServiceError::Forbidden(e.to_owned()))?;
             return Ok(owned);
         }
-        if let Some(other) = self.store.find_lake_by_id(lake_id)? {
+        if let Some(other) = self.store.find_lake_by_id_async(lake_id).await? {
             evaluate_tenant_access(&caller.tenant, caller.is_admin, &other.tenant, op)
+                .map_err(|e| ServiceError::Forbidden(e.to_owned()))?;
+            evaluate_rbac_access(true, &caller.tenant, effective_role, &other.tenant, op)
                 .map_err(|e| ServiceError::Forbidden(e.to_owned()))?;
             return Ok(other);
         }
@@ -379,13 +582,18 @@ impl DuckService {
     /// # Errors
     ///
     /// Returns `Forbidden` on cross-tenant access or `NotFound` if missing.
-    pub fn get_lake_detail(
+    pub async fn get_lake_detail(
         &self,
         caller: &CallerIdentity,
         lake_id: &str,
     ) -> Result<LakeDetailResponse, ServiceError> {
-        let lake = self.load_authorized_lake(caller, lake_id, LakeOperation::Inspect)?;
-        let branches = self.store.list_branches(&lake.tenant, &lake.lake_id)?;
+        let lake = self
+            .load_authorized_lake(caller, lake_id, LakeOperation::Inspect)
+            .await?;
+        let branches = self
+            .store
+            .list_branches_async(&lake.tenant, &lake.lake_id)
+            .await?;
         let sessions = self.snapshot_lake_sessions(&lake.tenant, &lake.lake_id, &branches)?;
         Ok(LakeDetailResponse {
             lake,
@@ -399,18 +607,21 @@ impl DuckService {
     /// # Errors
     ///
     /// Returns `Forbidden` on cross-tenant access or `NotFound` on missing lake/branch.
-    pub fn get_mount_plan(
+    pub async fn get_mount_plan(
         &self,
         caller: &CallerIdentity,
         lake_id: &str,
         branch: Option<&str>,
         read_only: bool,
     ) -> Result<SandboxMountPlan, ServiceError> {
-        let lake = self.load_authorized_lake(caller, lake_id, LakeOperation::Inspect)?;
+        let lake = self
+            .load_authorized_lake(caller, lake_id, LakeOperation::Inspect)
+            .await?;
         let target_branch = branch.unwrap_or(DEFAULT_BRANCH);
         let _branch_rec = self
             .store
-            .get_branch(&lake.tenant, &lake.lake_id, target_branch)?
+            .get_branch_async(&lake.tenant, &lake.lake_id, target_branch)
+            .await?
             .ok_or_else(|| {
                 ServiceError::NotFound(format!(
                     "branch `{target_branch}` not found on lake `{lake_id}`"
@@ -418,6 +629,169 @@ impl DuckService {
             })?;
         build_sandbox_mount_plan(&lake.tenant, &lake.config, target_branch, read_only)
             .map_err(ServiceError::BadRequest)
+    }
+
+    /// Exports the combined `DuckDB` + `#116` `LanceDB` shared-lakehouse dual-engine
+    /// sandbox plan uniting `lake/<tenant>/<lake_id>/{ducklake,lance}/` over `#85`
+    /// AZ Peer CAS (`SharedNvmeCacheBudget`) with zero network Arrow serialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Forbidden` on cross-tenant access or `NotFound` on missing lake/branch.
+    pub async fn get_dual_engine_plan(
+        &self,
+        caller: &CallerIdentity,
+        lake_id: &str,
+        branch: Option<&str>,
+        read_only: bool,
+    ) -> Result<DualEngineSandboxPlan, ServiceError> {
+        let lake = self
+            .load_authorized_lake(caller, lake_id, LakeOperation::Inspect)
+            .await?;
+        let target_branch = branch.unwrap_or(DEFAULT_BRANCH);
+        let _branch_rec = self
+            .store
+            .get_branch_async(&lake.tenant, &lake.lake_id, target_branch)
+            .await?
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!(
+                    "branch `{target_branch}` not found on lake `{lake_id}`"
+                ))
+            })?;
+        build_dual_engine_sandbox_plan(&lake.tenant, &lake.config, target_branch, read_only)
+            .map_err(ServiceError::BadRequest)
+    }
+
+    /// Plans a MotherDuck-style workload-gated Hybrid / Dual Execution query (`#174`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on malformed `mabox://` URI, RBAC denial, or missing lake/branch.
+    pub async fn plan_hybrid_query(
+        &self,
+        caller: &CallerIdentity,
+        lake_id: &str,
+        req: &HybridQueryRequest,
+    ) -> Result<HybridQueryPlan, ServiceError> {
+        let intent = classify_and_guard_sql(&req.sql)?;
+        if req.read_only && intent == SqlIntent::WriteMutation {
+            return Err(ServiceError::Forbidden(
+                "read-only hybrid query session rejected mutating SQL statement".to_owned(),
+            ));
+        }
+        let op = match intent {
+            SqlIntent::ReadOnly => LakeOperation::QueryRead,
+            SqlIntent::WriteMutation => LakeOperation::QueryWrite,
+        };
+        let lake = self.load_authorized_lake(caller, lake_id, op).await?;
+
+        let target_branch = if let Some(uri_raw) = &req.remote_uri {
+            let parsed = parse_mabox_lake_uri(uri_raw).map_err(ServiceError::BadRequest)?;
+            if parsed.tenant != lake.tenant || parsed.lake_id != lake.lake_id {
+                return Err(ServiceError::Forbidden(format!(
+                    "INV-SEC15: remote_uri `{uri_raw}` does not match authorized lake `{}/{}`",
+                    lake.tenant, lake.lake_id
+                )));
+            }
+            parsed.branch
+        } else {
+            req.branch
+                .clone()
+                .unwrap_or_else(|| DEFAULT_BRANCH.to_owned())
+        };
+
+        let _branch_rec = self
+            .store
+            .get_branch_async(&lake.tenant, &lake.lake_id, &target_branch)
+            .await?
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!(
+                    "branch `{target_branch}` not found on lake `{lake_id}`"
+                ))
+            })?;
+
+        let route = decide_hybrid_execution_route(
+            req.estimated_remote_scan_bytes,
+            req.pushdown_supported,
+            self.quota_policy.hybrid_pushdown_threshold_bytes,
+        );
+        let rationale = match route {
+            HybridExecutionRoute::CloudPushdownArrowStream => format!(
+                "remote scan ({} B) exceeds hybrid pushdown threshold ({} B); pushing scan/aggregation to cloud sandbox and streaming compact Arrow columnar batch to join with {} B local input",
+                req.estimated_remote_scan_bytes,
+                self.quota_policy.hybrid_pushdown_threshold_bytes,
+                req.estimated_local_input_bytes
+            ),
+            HybridExecutionRoute::LocalOnly => format!(
+                "staying LocalOnly (estimated_remote_scan_bytes={} B, threshold={} B, pushdown_supported={})",
+                req.estimated_remote_scan_bytes,
+                self.quota_policy.hybrid_pushdown_threshold_bytes,
+                req.pushdown_supported
+            ),
+        };
+        let canonical_uri = if target_branch == DEFAULT_BRANCH {
+            format!("mabox://{}/{}", lake.tenant, lake.lake_id)
+        } else {
+            format!("mabox://{}/{}@{target_branch}", lake.tenant, lake.lake_id)
+        };
+        Ok(HybridQueryPlan {
+            remote_uri: canonical_uri,
+            tenant: lake.tenant,
+            lake_id: lake.lake_id,
+            branch: target_branch,
+            route,
+            estimated_remote_scan_bytes: req.estimated_remote_scan_bytes,
+            estimated_local_input_bytes: req.estimated_local_input_bytes,
+            pushdown_threshold_bytes: self.quota_policy.hybrid_pushdown_threshold_bytes,
+            pushdown_supported: req.pushdown_supported,
+            rationale,
+        })
+    }
+
+    /// Executes a workload-gated Hybrid / Dual Execution query (`#174`):
+    /// - When the planner chooses `LocalOnly`, returns the plan without waking a cloud sandbox.
+    /// - When the planner chooses `CloudPushdownArrowStream`, executes the pushed-down SQL
+    ///   inside the tenant's cloud sandbox under full RBAC & quota enforcement and returns
+    ///   a dense Arrow-aligned [`ColumnarFlightResponse`] + `#125` signed attestation receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on RBAC denial, quota violation, SQL escape, or execution failure.
+    pub async fn execute_hybrid_query(
+        &self,
+        caller: &CallerIdentity,
+        lake_id: &str,
+        req: HybridQueryRequest,
+    ) -> Result<HybridQueryResponse, ServiceError> {
+        let plan = self.plan_hybrid_query(caller, lake_id, &req).await?;
+        if plan.route == HybridExecutionRoute::LocalOnly {
+            return Ok(HybridQueryResponse {
+                plan,
+                columnar_result: None,
+                attestation: None,
+            });
+        }
+        let resp = self
+            .query_lake_with_route(
+                caller,
+                lake_id,
+                QueryLakeRequest {
+                    sql: req.sql,
+                    branch: Some(plan.branch.clone()),
+                    read_only: req.read_only,
+                    estimated_scan_bytes: req.estimated_remote_scan_bytes,
+                    requested_memory_mib: Some(req.requested_memory_mib),
+                },
+                HybridExecutionRoute::CloudPushdownArrowStream,
+            )
+            .await?;
+        let attestation = resp.attestation.clone();
+        let columnar = to_columnar_flight_response(resp);
+        Ok(HybridQueryResponse {
+            plan,
+            columnar_result: Some(columnar),
+            attestation,
+        })
     }
 
     /// Creates an O(1) logical analytical branch sharing immutable parent Parquet files.
@@ -433,11 +807,14 @@ impl DuckService {
     ) -> Result<BranchRecord, ServiceError> {
         validate_identifier("branch", &req.branch)
             .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
-        let lake = self.load_authorized_lake(caller, lake_id, LakeOperation::CreateBranch)?;
+        let lake = self
+            .load_authorized_lake(caller, lake_id, LakeOperation::CreateBranch)
+            .await?;
         let parent_name = req.from_branch.as_deref().unwrap_or(DEFAULT_BRANCH);
         let parent = self
             .store
-            .get_branch(&lake.tenant, &lake.lake_id, parent_name)?
+            .get_branch_async(&lake.tenant, &lake.lake_id, parent_name)
+            .await?
             .ok_or_else(|| {
                 ServiceError::NotFound(format!(
                     "parent branch `{parent_name}` not found on lake `{lake_id}`"
@@ -457,7 +834,7 @@ impl DuckService {
             sandbox_id,
             created_at_ms: unix_now_ms(),
         };
-        self.store.create_branch(&new_branch)?;
+        self.store.create_branch_async(&new_branch).await?;
         self.control
             .fork_sandbox(
                 &lake.tenant,
@@ -496,13 +873,18 @@ impl DuckService {
     /// # Errors
     ///
     /// Returns `Forbidden` or `NotFound`.
-    pub fn list_branches(
+    pub async fn list_branches(
         &self,
         caller: &CallerIdentity,
         lake_id: &str,
     ) -> Result<Vec<BranchRecord>, ServiceError> {
-        let lake = self.load_authorized_lake(caller, lake_id, LakeOperation::Inspect)?;
-        Ok(self.store.list_branches(&lake.tenant, &lake.lake_id)?)
+        let lake = self
+            .load_authorized_lake(caller, lake_id, LakeOperation::Inspect)
+            .await?;
+        Ok(self
+            .store
+            .list_branches_async(&lake.tenant, &lake.lake_id)
+            .await?)
     }
 
     /// Executes a SQL query through:
@@ -520,8 +902,22 @@ impl DuckService {
         lake_id: &str,
         req: QueryLakeRequest,
     ) -> Result<QueryLakeResponse, ServiceError> {
+        self.query_lake_with_route(caller, lake_id, req, HybridExecutionRoute::LocalOnly)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn query_lake_with_route(
+        &self,
+        caller: &CallerIdentity,
+        lake_id: &str,
+        req: QueryLakeRequest,
+        execution_route: HybridExecutionRoute,
+    ) -> Result<QueryLakeResponse, ServiceError> {
         let intent = classify_and_guard_sql(&req.sql)?;
-        if req.read_only && intent == SqlIntent::WriteMutation {
+        if (req.read_only || caller.role == TenantRole::ReadOnly)
+            && intent == SqlIntent::WriteMutation
+        {
             return Err(ServiceError::Forbidden(
                 "read-only query session rejected mutating SQL statement".to_owned(),
             ));
@@ -530,19 +926,29 @@ impl DuckService {
             SqlIntent::ReadOnly => LakeOperation::QueryRead,
             SqlIntent::WriteMutation => LakeOperation::QueryWrite,
         };
-        let lake = self.load_authorized_lake(caller, lake_id, op)?;
+        let lake = self.load_authorized_lake(caller, lake_id, op).await?;
         let branch_name = req.branch.as_deref().unwrap_or(DEFAULT_BRANCH);
         let branch_rec = self
             .store
-            .get_branch(&lake.tenant, &lake.lake_id, branch_name)?
+            .get_branch_async(&lake.tenant, &lake.lake_id, branch_name)
+            .await?
             .ok_or_else(|| {
                 ServiceError::NotFound(format!(
                     "branch `{branch_name}` not found on lake `{lake_id}`"
                 ))
             })?;
 
-        let plan = build_sandbox_mount_plan(&lake.tenant, &lake.config, branch_name, req.read_only)
-            .map_err(ServiceError::BadRequest)?;
+        let req_mem = req.requested_memory_mib.unwrap_or(DEFAULT_QUERY_MEMORY_MIB);
+        let _quota_guard =
+            self.reserve_tenant_quota(&lake.tenant, req.estimated_scan_bytes, req_mem)?;
+
+        let plan = build_sandbox_mount_plan(
+            &lake.tenant,
+            &lake.config,
+            branch_name,
+            req.read_only || caller.role == TenantRole::ReadOnly,
+        )
+        .map_err(ServiceError::BadRequest)?;
         let key: SessionKey = (
             lake.tenant.clone(),
             lake.lake_id.clone(),
@@ -575,18 +981,52 @@ impl DuckService {
 
         match outcome {
             Ok((result, snapshot, committed_snapshot)) => {
-                let _ = self.store.record_query_audit(&QueryAuditRecord {
-                    lake_id: lake.lake_id.clone(),
-                    tenant: lake.tenant.clone(),
-                    branch: branch_rec.branch.clone(),
-                    sql_sha256: sql_hash,
-                    is_write: intent == SqlIntent::WriteMutation,
-                    rows_returned: u64::try_from(result.rows.len()).unwrap_or(u64::MAX),
-                    rows_affected: result.rows_affected,
-                    engine_backend: result.engine_backend.clone(),
-                    status: "ok".to_owned(),
-                    executed_at_ms: unix_now_ms(),
-                });
+                let executed_at_ms = unix_now_ms();
+                let rows_returned = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
+                let _ = self
+                    .store
+                    .record_query_audit_async(&QueryAuditRecord {
+                        lake_id: lake.lake_id.clone(),
+                        tenant: lake.tenant.clone(),
+                        branch: branch_rec.branch.clone(),
+                        sql_sha256: sql_hash.clone(),
+                        is_write: intent == SqlIntent::WriteMutation,
+                        rows_returned,
+                        rows_affected: result.rows_affected,
+                        engine_backend: result.engine_backend.clone(),
+                        status: "ok".to_owned(),
+                        executed_at_ms,
+                    })
+                    .await;
+                let effective_role = if caller.is_admin {
+                    TenantRole::Admin
+                } else {
+                    caller.role
+                };
+                let attestation = self
+                    .attestation_signer
+                    .sign(QueryAttestationPayload {
+                        schema_version: QUERY_ATTESTATION_SCHEMA_VERSION,
+                        replica_id: self.replica_id.clone(),
+                        tenant: lake.tenant.clone(),
+                        caller_role: effective_role,
+                        lake_id: lake.lake_id.clone(),
+                        branch: branch_rec.branch.clone(),
+                        sandbox_id: branch_rec.sandbox_id.clone(),
+                        execution_route,
+                        sql_sha256: sql_hash,
+                        is_write: intent == SqlIntent::WriteMutation,
+                        session_epoch,
+                        snapshot,
+                        rows_returned,
+                        rows_affected: result.rows_affected,
+                        estimated_scan_bytes: req.estimated_scan_bytes,
+                        parquet_sha256: committed_snapshot
+                            .as_ref()
+                            .map(|s| s.parquet_sha256.clone()),
+                        executed_at_ms,
+                    })
+                    .map_err(ServiceError::Internal)?;
                 Ok(QueryLakeResponse {
                     lake_id: lake.lake_id,
                     tenant: lake.tenant,
@@ -596,21 +1036,25 @@ impl DuckService {
                     intent,
                     result,
                     committed_snapshot,
+                    attestation: Some(attestation),
                 })
             }
             Err(err) => {
-                let _ = self.store.record_query_audit(&QueryAuditRecord {
-                    lake_id: lake.lake_id,
-                    tenant: lake.tenant,
-                    branch: branch_rec.branch,
-                    sql_sha256: sql_hash,
-                    is_write: intent == SqlIntent::WriteMutation,
-                    rows_returned: 0,
-                    rows_affected: 0,
-                    engine_backend: self.executor.backend_name().to_owned(),
-                    status: format!("error: {err}"),
-                    executed_at_ms: unix_now_ms(),
-                });
+                let _ = self
+                    .store
+                    .record_query_audit_async(&QueryAuditRecord {
+                        lake_id: lake.lake_id,
+                        tenant: lake.tenant,
+                        branch: branch_rec.branch,
+                        sql_sha256: sql_hash,
+                        is_write: intent == SqlIntent::WriteMutation,
+                        rows_returned: 0,
+                        rows_affected: 0,
+                        engine_backend: self.executor.backend_name().to_owned(),
+                        status: format!("error: {err}"),
+                        executed_at_ms: unix_now_ms(),
+                    })
+                    .await;
                 Err(err)
             }
         }
@@ -730,7 +1174,7 @@ impl DuckService {
                     );
                     return Err(ServiceError::Upstream(err.to_string()));
                 }
-                if let Err(err) = self.store.record_snapshot_commit(&snap_record) {
+                if let Err(err) = self.store.record_snapshot_commit_async(&snap_record).await {
                     let _ = self.apply_fsm_event(
                         key,
                         branch_rec.head_snapshot,
@@ -762,11 +1206,14 @@ impl DuckService {
         lake_id: &str,
         req: PauseSessionRequest,
     ) -> Result<DuckSessionState, ServiceError> {
-        let lake = self.load_authorized_lake(caller, lake_id, LakeOperation::PauseSession)?;
+        let lake = self
+            .load_authorized_lake(caller, lake_id, LakeOperation::PauseSession)
+            .await?;
         let branch_name = req.branch.as_deref().unwrap_or(DEFAULT_BRANCH);
         let branch_rec = self
             .store
-            .get_branch(&lake.tenant, &lake.lake_id, branch_name)?
+            .get_branch_async(&lake.tenant, &lake.lake_id, branch_name)
+            .await?
             .ok_or_else(|| {
                 ServiceError::NotFound(format!(
                     "branch `{branch_name}` not found on lake `{lake_id}`"
@@ -818,13 +1265,15 @@ impl DuckService {
     /// # Errors
     ///
     /// Returns `Forbidden` on cross-tenant access or `NotFound` if lake is missing.
-    pub fn protocol_info(
+    pub async fn protocol_info(
         &self,
         caller: &CallerIdentity,
         lake_id: &str,
         pg_wire_listen: Option<String>,
     ) -> Result<LakeProtocolInfo, ServiceError> {
-        let lake = self.load_authorized_lake(caller, lake_id, LakeOperation::Inspect)?;
+        let lake = self
+            .load_authorized_lake(caller, lake_id, LakeOperation::Inspect)
+            .await?;
         let plan = build_sandbox_mount_plan(&lake.tenant, &lake.config, DEFAULT_BRANCH, true)
             .map_err(ServiceError::BadRequest)?;
         Ok(LakeProtocolInfo {
@@ -868,7 +1317,9 @@ impl DuckService {
         req: RunOrphanGcRequest,
         now_unix_ms: u64,
     ) -> Result<OrphanGcReport, ServiceError> {
-        let lake = self.load_authorized_lake(caller, lake_id, LakeOperation::RunOrphanGc)?;
+        let lake = self
+            .load_authorized_lake(caller, lake_id, LakeOperation::RunOrphanGc)
+            .await?;
         let Some(compactor) = &self.compactor else {
             return Err(ServiceError::Conflict(
                 "orphan Parquet compactor is not configured on this server".to_owned(),
@@ -876,7 +1327,8 @@ impl DuckService {
         };
         let mut authoritative_live = self
             .store
-            .list_all_live_parquet_paths(&lake.tenant, &lake.lake_id)?;
+            .list_all_live_parquet_paths_async(&lake.tenant, &lake.lake_id)
+            .await?;
         if let Some(pg) = &self.pg_catalog {
             let pg_live = pg
                 .list_authoritative_live_files(&lake.tenant, &lake.lake_id)

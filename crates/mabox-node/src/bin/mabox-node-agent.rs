@@ -2258,13 +2258,7 @@ fn serve_control(
     let capacity_gpus = env::var("MABOX_CAPACITY_GPUS")
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or_else(|| {
-            if backend_kind == RuntimeBackendKind::CloudHypervisor {
-                u32::try_from(host_report.cloud_hypervisor.vfio_gpus.len()).unwrap_or(0)
-            } else {
-                0
-            }
-        });
+        .unwrap_or_else(|| mabox_node::default_advertised_gpu_capacity(backend_kind, &host_report));
     let gpu_model = env::var("MABOX_GPU_MODEL")
         .ok()
         .map(|value| value.trim().to_owned())

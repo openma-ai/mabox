@@ -993,6 +993,23 @@ impl From<LazyMemoryCapabilities> for LazyMemoryReport {
     }
 }
 
+/// Computes the default advertised GPU capacity for a node when
+/// `MABOX_CAPACITY_GPUS` is not explicitly overridden.
+///
+/// Only `CloudHypervisor` auto-advertises discovered `vfio-pci` GPU slots;
+/// other backends default to `0` unless configured explicitly.
+#[must_use]
+pub fn default_advertised_gpu_capacity(
+    backend_kind: RuntimeBackendKind,
+    host_report: &HostRuntimeReport,
+) -> u32 {
+    if backend_kind == RuntimeBackendKind::CloudHypervisor {
+        u32::try_from(host_report.cloud_hypervisor.vfio_gpus.len()).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// Probes every host capability needed by `mabox doctor`, `mabox dev`, and
 /// `mabox-node-agent preflight`.
 #[must_use]
@@ -4487,6 +4504,9 @@ Pages occupied by compressor:                 200000.
         vz_managed
             .launch(&mac_id, &mac_spec)
             .expect("launch mock macos vz");
+        assert!(vz_managed.take_last_telemetry(&mac_id).is_some());
+        assert_eq!(vz_managed.reclaim_memory_under_pressure(), 1);
+        assert_eq!(vz_managed.deflate_balloon_under_relief(), (1, 0));
         assert_eq!(
             vz_managed.vz_checkpoints_root(),
             Some(vz_root.join("work").join("checkpoints"))
@@ -4579,6 +4599,7 @@ Pages occupied by compressor:                 200000.
             renewal_window: Duration::from_secs(30),
         };
         lns_managed.launch(&lns_id, &lns_spec).expect("launch lns");
+        assert!(lns_managed.take_last_telemetry(&lns_id).is_some());
         assert!(lns_managed.sandbox_rootfs_dir(&lns_id).is_some());
         assert!(
             lns_managed
@@ -5212,9 +5233,34 @@ Pages occupied by compressor:                 200000.
             available: true,
             binary: Some(PathBuf::from("/usr/local/bin/cloud-hypervisor")),
             version: Some("44.0".to_owned()),
-            vfio_gpus: Vec::new(),
+            vfio_gpus: vec![
+                crate::VfioGpuDeviceInfo {
+                    bdf: "0000:00:04.0".to_owned(),
+                    iommu_group: 12,
+                    vendor_id: "0x10de".to_owned(),
+                    device_id: "0x2330".to_owned(),
+                    pci_class: "0x030200".to_owned(),
+                    sysfs_path: PathBuf::from("/sys/bus/pci/devices/0000:00:04.0"),
+                },
+                crate::VfioGpuDeviceInfo {
+                    bdf: "0000:00:05.0".to_owned(),
+                    iommu_group: 13,
+                    vendor_id: "0x10de".to_owned(),
+                    device_id: "0x2330".to_owned(),
+                    pci_class: "0x030200".to_owned(),
+                    sysfs_path: PathBuf::from("/sys/bus/pci/devices/0000:00:05.0"),
+                },
+            ],
             detail: None,
         };
+        assert_eq!(
+            default_advertised_gpu_capacity(RuntimeBackendKind::CloudHypervisor, &report),
+            2
+        );
+        assert_eq!(
+            default_advertised_gpu_capacity(RuntimeBackendKind::Firecracker, &report),
+            0
+        );
         assert_eq!(
             RuntimeSelection::CloudHypervisor
                 .resolve(&report, true)
@@ -5456,6 +5502,7 @@ Pages occupied by compressor:                 200000.
             managed.sandbox_vsock_path(&ch_test_id),
             Some(ch_vsock.clone())
         );
+        assert!(managed.sandbox_ingress_target(&ch_test_id).is_some());
         assert_eq!(
             managed.prepare_for_upgrade().detached_for_reattach,
             vec!["sb-ch-rt-test"]
@@ -5544,6 +5591,7 @@ Pages occupied by compressor:                 200000.
                 })
                 .expect("record crun ledger");
             let mut crun_managed = ManagedRuntime::Crun(Box::new(crun_rt));
+            assert!(crun_managed.oci_prewarm_target().is_some());
             let rep = crun_managed.reattach_sandboxes().expect("crun reattach");
             assert_eq!(rep.reattached.len(), 1);
             let crun_sb = SandboxId::new("sb-crun-mem").expect("id");
@@ -5609,10 +5657,35 @@ Pages occupied by compressor:                 200000.
         fc_rt
             .last_checkpoint_upload_pending
             .insert(fc_sb.clone(), true);
+        fc_rt.last_checkpoint_local_only.insert(fc_sb.clone(), true);
+        fc_rt.last_consumed_cpu_usec.insert(fc_sb.clone(), 42);
+        fc_rt.last_restore_outcome.insert(
+            fc_sb.clone(),
+            mabox_control::RestoreOutcome {
+                mode: mabox_control::RestoreMode::Memory,
+                fallback_reason: None,
+            },
+        );
         let mut fc_managed = ManagedRuntime::Firecracker(Box::new(fc_rt));
         assert!(fc_managed.host_compat_class_id().is_some());
+        assert!(fc_managed.shared_tap_pool().is_some());
+        assert!(fc_managed.shared_cpu_allocator().is_some());
+        assert!(fc_managed.shared_upload_manager().is_some());
         assert_ne!(fc_managed.active_tap_slots(), Vec::<u32>::new());
         assert!(fc_managed.take_last_checkpoint_upload_pending(&fc_sb));
+        assert!(fc_managed.take_last_checkpoint_local_only(&fc_sb));
+        assert_eq!(fc_managed.take_last_consumed_cpu_usec(&fc_sb), Some(42));
+        assert!(fc_managed.take_last_restore_outcome(&fc_sb).is_some());
+        assert!(
+            fc_managed
+                .remove_checkpoint_local_only("sb-none", "cp-none")
+                .expect("fc remove_checkpoint_local_only")
+                .is_some()
+        );
+        let ctr_rt = ManagedRuntime::Container(Box::new(ContainerRuntime::new(
+            crate::ContainerRuntimeConfig::new(dir.join("docker"), dir.join("ctr-state")),
+        )));
+        assert!(ctr_rt.container_name(&fc_sb).is_some());
         assert!(
             fc_managed
                 .wait_for_pending_uploads(std::time::Duration::from_millis(5))

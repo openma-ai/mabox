@@ -2606,6 +2606,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn uds_api_client_roundtrips_create_boot_resize_and_errors() {
         use std::os::unix::net::UnixListener;
 
@@ -2618,10 +2619,28 @@ mod tests {
         ));
         let _ = fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
 
         let server = thread::spawn(move || {
-            for idx in 0..6 {
-                let (stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut handled = 0_usize;
+            while handled < 6 {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if done_srv.load(std::sync::atomic::Ordering::Acquire)
+                            || Instant::now() >= deadline
+                        {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).unwrap();
                 let mut reader = BufReader::new(stream);
                 let mut req = String::new();
                 let mut content_length = 0_usize;
@@ -2643,7 +2662,7 @@ mod tests {
                     reader.read_exact(&mut body).unwrap();
                     req.push_str(&String::from_utf8_lossy(&body));
                 }
-                let resp = match idx {
+                let resp = match handled {
                     0 => {
                         assert!(req.starts_with("PUT /api/v1/vm.resize HTTP/1.1"));
                         assert!(req.contains("\"desired_vcpus\":4"));
@@ -2662,12 +2681,14 @@ mod tests {
                     _ => "HTTP/1.1 300 Multiple\r\nContent-Length: 0\r\n\r\n",
                 };
                 reader.into_inner().write_all(resp.as_bytes()).unwrap();
+                handled += 1;
             }
+            handled
         });
 
         let client = CloudHypervisorApiClient::new(&sock, Duration::from_secs(2));
-        assert_eq!(
-            client
+        let res = (|| -> Result<(), String> {
+            let resize = client
                 .put_json(
                     "/api/v1/vm.resize",
                     &CloudHypervisorResizeRequest {
@@ -2675,20 +2696,38 @@ mod tests {
                         desired_ram: Some(2048 * MIB),
                     },
                 )
-                .unwrap(),
-            ""
-        );
-        let ping = client.get("/api/v1/vmm.ping").unwrap();
-        assert_eq!(ping, "{\"version\":\"44\"}");
-        let info = client.get("/api/v1/vm.info").unwrap();
-        assert_eq!(info, "{\"state\":\"Running\"}");
-        let err = client.put_empty("/api/v1/vm.boot").unwrap_err();
-        assert!(err.to_string().contains("400"));
-        assert!(client.get("/api/v1/vmm.ping").is_err());
-        assert!(client.get("/api/v1/vmm.ping").is_err());
-
-        server.join().unwrap();
+                .map_err(|e| e.to_string())?;
+            if !resize.is_empty() {
+                return Err(format!("expected empty resize body, got {resize:?}"));
+            }
+            let ping = client.get("/api/v1/vmm.ping").map_err(|e| e.to_string())?;
+            if ping != "{\"version\":\"44\"}" {
+                return Err(format!("unexpected ping body: {ping:?}"));
+            }
+            let info = client.get("/api/v1/vm.info").map_err(|e| e.to_string())?;
+            if info != "{\"state\":\"Running\"}" {
+                return Err(format!("unexpected info body: {info:?}"));
+            }
+            let err = client
+                .put_empty("/api/v1/vm.boot")
+                .err()
+                .ok_or_else(|| "expected HTTP 400 error".to_owned())?;
+            if !err.to_string().contains("400") {
+                return Err(format!("expected 400 in error: {err}"));
+            }
+            if client.get("/api/v1/vmm.ping").is_ok() {
+                return Err("expected HTTP 199 error".to_owned());
+            }
+            if client.get("/api/v1/vmm.ping").is_ok() {
+                return Err("expected HTTP 300 error".to_owned());
+            }
+            Ok(())
+        })();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let handled = server.join().unwrap();
         let _ = fs::remove_file(&sock);
+        res.unwrap();
+        assert_eq!(handled, 6);
     }
 
     #[test]
@@ -2809,14 +2848,37 @@ mod tests {
         ));
         let _ = fs::remove_file(&api_sock);
         let api_listener = UnixListener::bind(&api_sock).unwrap();
+        api_listener.set_nonblocking(true).unwrap();
+        let api_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let api_done_srv = Arc::clone(&api_done);
         let api_server = thread::spawn(move || {
-            for expected in [
+            let expected_paths = [
                 "/api/v1/vm.resize",
                 "/api/v1/vm.pause",
                 "/api/v1/vm.resume",
                 "/api/v1/vm.shutdown",
-            ] {
-                let (stream, _) = api_listener.accept().unwrap();
+            ];
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut handled = 0_usize;
+            for expected in expected_paths {
+                let stream = loop {
+                    match api_listener.accept() {
+                        Ok((stream, _)) => break Some(stream),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            if api_done_srv.load(std::sync::atomic::Ordering::Acquire)
+                                || Instant::now() >= deadline
+                            {
+                                break None;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                let Some(stream) = stream else {
+                    break;
+                };
+                stream.set_nonblocking(false).unwrap();
                 let mut reader = BufReader::new(stream);
                 let mut req = String::new();
                 let mut content_length = 0_usize;
@@ -2849,7 +2911,9 @@ mod tests {
                 let _ = reader
                     .into_inner()
                     .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+                handled += 1;
             }
+            handled
         });
 
         let sb_active = SandboxId::new("sb-ch-active").unwrap();
@@ -3018,8 +3082,13 @@ mod tests {
 
         // 6. destroy waits for graceful exit within +500ms deadline, deletes dir, and runs VFIO FLR reset!
         rt.destroy(&sb_active).unwrap();
-        api_server.join().unwrap();
+        api_done.store(true, std::sync::atomic::Ordering::Release);
+        let api_handled = api_server.join().unwrap();
         let _ = fs::remove_file(&api_sock);
+        assert_eq!(
+            api_handled, 4,
+            "all 4 Cloud Hypervisor API requests (resize, pause, resume, shutdown) must reach VMM"
+        );
         assert!(
             marker.exists(),
             "destroy must allow graceful exit within +500ms window before SIGKILL"
@@ -3092,6 +3161,25 @@ mod tests {
         assert_eq!(reattach.reattached.len(), 1);
         assert_eq!(reattach.reattached[0].sandbox_id.as_str(), "sb-ch-reattach");
         assert_eq!(reattach.reattached[0].pid, live_reattach_child.id());
+        let ledger_after = rt
+            .platform
+            .reattach_ledger()
+            .scan(|_| true, |_| true)
+            .unwrap();
+        assert!(
+            ledger_after
+                .live
+                .iter()
+                .all(|rec| rec.sandbox_id != "sb-ch-stale"),
+            "stale cloud-hypervisor ledger entry must be pruned"
+        );
+        assert!(
+            ledger_after
+                .live
+                .iter()
+                .any(|rec| rec.sandbox_id == "sb-crun-foreign"),
+            "foreign crun ledger entry must NOT be pruned by CloudHypervisor reattach"
+        );
 
         // Destroy reattached sandbox (child == None, pid > 0) terminates PID cleanly!
         let reattached_id = SandboxId::new("sb-ch-reattach").unwrap();

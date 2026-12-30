@@ -241,9 +241,9 @@ pub use mabox_uffd::{
 pub use runtime::{
     CloudRuntimePolicy, ConcurrentExecHandle, EgressHostsReader, FirecrackerHostReport,
     GVisorCapabilities, HostRuntimeReport, LazyMemoryReport, LocalPipeExecSpec, ManagedRuntime,
-    ManagedRuntimeError, RuntimeBackendKind, RuntimeSelection, detect_local_host_memory_info,
-    detect_local_host_memory_mib, parse_macos_vm_stat, probe_gvisor_capabilities,
-    probe_host_runtime_report,
+    ManagedRuntimeError, RuntimeBackendKind, RuntimeSelection, default_advertised_gpu_capacity,
+    detect_local_host_memory_info, detect_local_host_memory_mib, parse_macos_vm_stat,
+    probe_gvisor_capabilities, probe_host_runtime_report,
 };
 pub use vz::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeConfig,

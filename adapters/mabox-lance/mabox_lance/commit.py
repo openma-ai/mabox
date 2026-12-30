@@ -110,26 +110,39 @@ class LanceBranchMetadata:
 
 
 def _write_worm_exclusive(path: Path, payload: bytes) -> None:
-    """Create a WORM file atomically using `O_CREAT | O_EXCL` (mirrors `If-None-Match: *`).
+    """Create a WORM file atomically without exposing a 0-byte or partial file.
 
-    Never overwrites an existing file; fails closed with `FileExistsError` on conflict.
+    Stages the complete payload + ``fsync()`` into a hidden sibling temp file,
+    then publishes via ``os.link(tmp, path)`` so concurrent readers never observe
+    a half-written manifest while preserving strict non-overwrite ``EEXIST``
+    semantics (mirroring object-store ``If-None-Match: *``).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(str(tmp_path), flags, 0o644)
     try:
-        fd = os.open(str(path), flags, 0o644)
-    except OSError as exc:
-        if exc.errno == errno.EEXIST:
-            raise FileExistsError(str(path)) from exc
-        raise
-    try:
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
-        os.fsync(fd)
+        try:
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(str(tmp_path), str(path))
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                raise FileExistsError(str(path)) from exc
+            raise
     finally:
-        os.close(fd)
+        try:
+            os.unlink(str(tmp_path))
+        except FileNotFoundError:
+            pass
 
 
 def _sha256_hex(data: bytes) -> str:

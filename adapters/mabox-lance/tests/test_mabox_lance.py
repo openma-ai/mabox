@@ -192,6 +192,59 @@ class TestMaboxLance(unittest.TestCase):
             [{"id": 2, "engine": "duckdb1"}],
         )
 
+    def test_concurrent_readers_never_observe_partial_manifest_during_write_storm(self) -> None:
+        """Regression test for real-hardware 8-core race where open(O_CREAT|O_EXCL) exposed 0-byte manifests."""
+        import threading
+
+        with tempfile.TemporaryDirectory(prefix="mabox-lance-storm-") as td:
+            committer = OptimisticLanceBranchCommitter(Path(td), "storm_ds")
+            base = committer.stage_immutable_fragment(b"seed", row_count=1, fragment_id="seed")
+            committer.try_commit_manifest([base], expected_base_version=0)
+
+            stop = threading.Event()
+            read_errors: list[Exception] = []
+
+            def reader_loop() -> None:
+                while not stop.is_set():
+                    try:
+                        m = committer.load_manifest(branch="main")
+                        if m is not None:
+                            self.assertGreaterEqual(m.version, 1)
+                    except Exception as exc:  # pragma: no cover - regression check
+                        read_errors.append(exc)
+                        return
+
+            readers = [threading.Thread(target=reader_loop) for _ in range(4)]
+            for t in readers:
+                t.start()
+
+            def writer_fn(wid: int) -> None:
+                for step in range(4):
+                    frag = committer.stage_immutable_fragment(
+                        f"storm-w{wid}-s{step}".encode("utf-8"),
+                        row_count=10,
+                        fragment_id=f"w{wid}s{step}",
+                    )
+                    committer.commit_with_retry([frag], max_retries=256)
+
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                    list(pool.map(writer_fn, range(12)))
+            finally:
+                stop.set()
+                for t in readers:
+                    t.join(timeout=5)
+
+            self.assertEqual(read_errors, [])
+            head = committer.load_manifest(branch="main")
+            self.assertIsNotNone(head)
+            assert head is not None
+            self.assertEqual(head.version, 1 + 12 * 4)
+            self.assertEqual(len(head.fragments), 1 + 12 * 4)
+            # No stray temp files left behind
+            vdir = Path(td) / "lance" / "storm_ds" / "_versions"
+            self.assertEqual([p.name for p in vdir.glob("*.tmp-*")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ mod acp_proxy;
 mod apple_routing;
 mod dev_server;
 mod dev_stdio_ws;
+mod dockerfile;
 mod duck_cli;
 mod git_cli;
 mod http_client;
@@ -4066,6 +4067,11 @@ fn parse_template_build_args(
     let mut ready_timeout_ms: Option<u64> = None;
     let mut timeout_ms: u64 = 600_000;
     let mut wait_for_ready = true;
+    let mut dockerfile_path: Option<PathBuf> = None;
+    let mut context_dir: Option<PathBuf> = None;
+    let mut target_stage: Option<String> = None;
+    let mut build_args: BTreeMap<String, String> = BTreeMap::new();
+    let mut build_engine = dockerfile::CliBuildEngine::Native;
 
     let mut i = 0;
     while i < args.len() {
@@ -4221,6 +4227,26 @@ fn parse_template_build_args(
                 wait_for_ready = false;
                 i += 1;
             }
+            "-f" | "--file" | "--dockerfile" => {
+                dockerfile_path = Some(PathBuf::from(take_value(args, &mut i, "--dockerfile")?));
+            }
+            "--context" => {
+                context_dir = Some(PathBuf::from(take_value(args, &mut i, "--context")?));
+            }
+            "--target" => {
+                target_stage = Some(take_value(args, &mut i, "--target")?);
+            }
+            "--build-arg" => {
+                let raw = take_value(args, &mut i, "--build-arg")?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --build-arg {raw:?}: expected KEY=VALUE"))?;
+                build_args.insert(k.to_owned(), v.to_owned());
+            }
+            "--build-engine" => {
+                let raw = take_value(args, &mut i, "--build-engine")?;
+                build_engine = dockerfile::CliBuildEngine::parse(&raw)?;
+            }
             other if !other.starts_with('-') && template_id.is_none() => {
                 template_id = Some(other.to_owned());
                 i += 1;
@@ -4272,16 +4298,57 @@ fn parse_template_build_args(
         );
     }
 
+    let mut dockerfile_spec = None;
+    if let Some(df_path) = &dockerfile_path {
+        let df_content = fs::read_to_string(df_path)
+            .map_err(|e| format!("failed to read Dockerfile {}: {e}", df_path.display()))?;
+        let resolved_ctx = context_dir.clone().unwrap_or_else(|| {
+            df_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        });
+        match build_engine {
+            dockerfile::CliBuildEngine::Native => {
+                let parsed = dockerfile::parse_dockerfile(&df_content)?;
+                let transpiled = dockerfile::transpile_dockerfile_native(
+                    &parsed,
+                    &resolved_ctx,
+                    target_stage.as_deref(),
+                    &build_args,
+                )?;
+                if base_image.is_none() {
+                    base_image = Some(transpiled.base_image);
+                }
+                let mut combined = transpiled.steps;
+                combined.extend(steps);
+                steps = combined;
+            }
+            dockerfile::CliBuildEngine::Buildkit => {
+                dockerfile_spec = Some(dockerfile::build_buildkit_spec(
+                    df_content,
+                    Some(&resolved_ctx),
+                    target_stage.clone(),
+                    build_args.clone(),
+                ));
+            }
+        }
+    }
+
     let template_id = template_id.ok_or_else(|| {
-        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS] (or --base-template <PARENT_ID> / --preset rust|node|electron|python)"
+        "usage: mabox template build <ID> (--from <OCI_IMAGE> | -f <Dockerfile>) [OPTIONS] (or --base-template <PARENT_ID> / --preset rust|node|electron|python)"
             .to_owned()
     })?;
-    let base_image = match (base_image, base_template_id.as_ref()) {
-        (Some(img), _) => img,
-        (None, Some(_)) => String::new(),
-        (None, None) => {
+    let base_image = match (
+        base_image,
+        base_template_id.as_ref(),
+        dockerfile_spec.as_ref(),
+    ) {
+        (Some(img), _, _) => img,
+        (None, Some(_), _) | (None, None, Some(_)) => String::new(),
+        (None, None, None) => {
             return Err(
-                "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim), --base-template <PARENT_ID>, or --preset <rust|node|electron|python>"
+                "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim), -f <Dockerfile>, --base-template <PARENT_ID>, or --preset <rust|node|electron|python>"
                     .to_owned(),
             );
         }
@@ -4315,7 +4382,7 @@ fn parse_template_build_args(
         auto_prewarm,
         prewarm_replicas,
         gpu_count: 0,
-        dockerfile: None,
+        dockerfile: dockerfile_spec,
     };
 
     Ok(ParsedTemplateBuild {
@@ -11514,5 +11581,107 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("DELETE /v1/networks/dev?tenant=acme"))
         );
+    }
+
+    #[test]
+    fn parse_template_build_args_supports_dockerfile_native_and_buildkit() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-cli-df-build-args-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("app.txt"), "hello").expect("write app");
+        let df_path = dir.join("Dockerfile");
+        fs::write(
+            &df_path,
+            "ARG TAG=3.20\nFROM alpine:${TAG} AS base\nCOPY app.txt /app.txt\nRUN echo ok\n",
+        )
+        .expect("write df");
+
+        let mut globals = GlobalOpts {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            token: None,
+            tenant: "acme".to_owned(),
+            json_output: false,
+        };
+        let native = parse_template_build_args(
+            &mut globals,
+            &[
+                "my-tmpl".to_owned(),
+                "-f".to_owned(),
+                df_path.display().to_string(),
+                "--context".to_owned(),
+                dir.display().to_string(),
+                "--target".to_owned(),
+                "base".to_owned(),
+                "--build-arg".to_owned(),
+                "TAG=3.21".to_owned(),
+                "--build-engine".to_owned(),
+                "native".to_owned(),
+                "--run".to_owned(),
+                "echo extra".to_owned(),
+            ],
+        )
+        .expect("native dockerfile build");
+        assert_eq!(native.template_id, "my-tmpl");
+        assert_eq!(native.spec.base_image, "alpine:3.21");
+        assert!(native.spec.dockerfile.is_none());
+        assert!(native.spec.steps.len() >= 3);
+
+        let buildkit = parse_template_build_args(
+            &mut globals,
+            &[
+                "bk-tmpl".to_owned(),
+                "--dockerfile".to_owned(),
+                df_path.display().to_string(),
+                "--build-engine".to_owned(),
+                "buildkit".to_owned(),
+                "--build-arg".to_owned(),
+                "TAG=3.21".to_owned(),
+            ],
+        )
+        .expect("buildkit dockerfile build");
+        assert_eq!(buildkit.spec.base_image, "");
+        let bk_spec = buildkit.spec.dockerfile.expect("dockerfile spec");
+        assert!(bk_spec.content.contains("FROM alpine"));
+        assert_eq!(
+            bk_spec.context_ref.as_deref(),
+            Some(
+                fs::canonicalize(&dir)
+                    .expect("canon dir")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            bk_spec.build_args.get("TAG").map(String::as_str),
+            Some("3.21")
+        );
+
+        // Invalid --build-arg and missing Dockerfile return Err.
+        assert!(
+            parse_template_build_args(
+                &mut globals,
+                &[
+                    "bad".to_owned(),
+                    "--build-arg".to_owned(),
+                    "NO_EQUALS".to_owned(),
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            parse_template_build_args(
+                &mut globals,
+                &[
+                    "bad".to_owned(),
+                    "-f".to_owned(),
+                    dir.join("missing.df").display().to_string(),
+                ]
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

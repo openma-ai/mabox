@@ -488,6 +488,39 @@ pub struct ServerCliConfig {
 }
 
 impl ServerCliConfig {
+    /// Prepends non-empty environment variable overrides ahead of explicit CLI args.
+    #[must_use]
+    pub fn merge_env_and_args<F>(env_get: F, cli_args: &[String]) -> Vec<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut merged = Vec::new();
+        for (env_key, flag) in [
+            ("MABOX_DUCK_LISTEN", "--listen"),
+            ("MABOX_DUCK_PG_LISTEN", "--pg-listen"),
+            ("MABOX_DUCK_PG_STORE_URL", "--pg-store-url"),
+            ("MABOX_DUCK_PG_CATALOG_URL", "--pg-catalog-url"),
+            ("MABOX_DUCK_REPLICA_ID", "--replica-id"),
+            ("MABOX_DUCK_ATTESTATION_SECRET", "--attestation-secret"),
+            ("MABOX_DUCK_DATA_DIR", "--data-dir"),
+            ("MABOX_DUCK_BACKEND", "--backend"),
+            ("MABOX_DUCK_BIN", "--duckdb-bin"),
+            ("MABOX_ENDPOINT", "--mabox-endpoint"),
+            ("MABOX_API_TOKEN", "--mabox-token"),
+            ("MABOX_DUCK_AUTH_TOKEN", "--auth-token"),
+            ("MABOX_DUCK_DEFAULT_TENANT", "--default-tenant"),
+        ] {
+            if let Some(val) = env_get(env_key)
+                && !val.trim().is_empty()
+            {
+                merged.push(flag.to_owned());
+                merged.push(val);
+            }
+        }
+        merged.extend(cli_args.iter().cloned());
+        merged
+    }
+
     /// Parses CLI arguments layered over default values.
     ///
     /// # Errors
@@ -511,16 +544,15 @@ impl ServerCliConfig {
         let mut auth_token: Option<String> = None;
         let mut default_tenant = "default".to_owned();
 
-        let mut i = 0;
-        while i < args.len() {
-            let flag = args[i].as_str();
-            let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-                *idx += 1;
-                args.get(*idx)
-                    .cloned()
-                    .ok_or_else(|| format!("missing value for {name}"))
-            };
-            match flag {
+        let mut iter = args.iter();
+        while let Some(flag_s) = iter.next() {
+            let next_val =
+                |it: &mut std::slice::Iter<'_, String>, name: &str| -> Result<String, String> {
+                    it.next()
+                        .cloned()
+                        .ok_or_else(|| format!("missing value for {name}"))
+                };
+            match flag_s.as_str() {
                 "-h" | "--help" => {
                     return Ok(Self {
                         show_help: true,
@@ -542,42 +574,43 @@ impl ServerCliConfig {
                         default_tenant,
                     });
                 }
-                "--listen" => listen_str = next_val(&mut i, "--listen")?,
-                "--pg-listen" => pg_listen_str = Some(next_val(&mut i, "--pg-listen")?),
-                "--pg-store-url" => pg_store_url = Some(next_val(&mut i, "--pg-store-url")?),
-                "--pg-catalog-url" => pg_catalog_url = Some(next_val(&mut i, "--pg-catalog-url")?),
-                "--replica-id" => replica_id = next_val(&mut i, "--replica-id")?,
+                "--listen" => listen_str = next_val(&mut iter, "--listen")?,
+                "--pg-listen" => pg_listen_str = Some(next_val(&mut iter, "--pg-listen")?),
+                "--pg-store-url" => pg_store_url = Some(next_val(&mut iter, "--pg-store-url")?),
+                "--pg-catalog-url" => {
+                    pg_catalog_url = Some(next_val(&mut iter, "--pg-catalog-url")?);
+                }
+                "--replica-id" => replica_id = next_val(&mut iter, "--replica-id")?,
                 "--attestation-secret" => {
-                    attestation_secret = Some(next_val(&mut i, "--attestation-secret")?);
+                    attestation_secret = Some(next_val(&mut iter, "--attestation-secret")?);
                 }
                 "--max-concurrent-queries" => {
-                    let raw = next_val(&mut i, "--max-concurrent-queries")?;
+                    let raw = next_val(&mut iter, "--max-concurrent-queries")?;
                     quota_policy.max_concurrent_queries = raw
                         .parse::<u32>()
                         .map_err(|e| format!("invalid --max-concurrent-queries `{raw}`: {e}"))?;
                 }
                 "--max-scan-bytes" => {
-                    let raw = next_val(&mut i, "--max-scan-bytes")?;
+                    let raw = next_val(&mut iter, "--max-scan-bytes")?;
                     quota_policy.max_scan_bytes = raw
                         .parse::<u64>()
                         .map_err(|e| format!("invalid --max-scan-bytes `{raw}`: {e}"))?;
                 }
                 "--max-memory-mib" => {
-                    let raw = next_val(&mut i, "--max-memory-mib")?;
+                    let raw = next_val(&mut iter, "--max-memory-mib")?;
                     quota_policy.max_memory_mib = raw
                         .parse::<u32>()
                         .map_err(|e| format!("invalid --max-memory-mib `{raw}`: {e}"))?;
                 }
-                "--data-dir" => data_dir = PathBuf::from(next_val(&mut i, "--data-dir")?),
-                "--backend" => backend = next_val(&mut i, "--backend")?,
-                "--duckdb-bin" => duckdb_bin = next_val(&mut i, "--duckdb-bin")?,
-                "--mabox-endpoint" => mabox_endpoint = next_val(&mut i, "--mabox-endpoint")?,
-                "--mabox-token" => mabox_token = Some(next_val(&mut i, "--mabox-token")?),
-                "--auth-token" => auth_token = Some(next_val(&mut i, "--auth-token")?),
-                "--default-tenant" => default_tenant = next_val(&mut i, "--default-tenant")?,
+                "--data-dir" => data_dir = PathBuf::from(next_val(&mut iter, "--data-dir")?),
+                "--backend" => backend = next_val(&mut iter, "--backend")?,
+                "--duckdb-bin" => duckdb_bin = next_val(&mut iter, "--duckdb-bin")?,
+                "--mabox-endpoint" => mabox_endpoint = next_val(&mut iter, "--mabox-endpoint")?,
+                "--mabox-token" => mabox_token = Some(next_val(&mut iter, "--mabox-token")?),
+                "--auth-token" => auth_token = Some(next_val(&mut iter, "--auth-token")?),
+                "--default-tenant" => default_tenant = next_val(&mut iter, "--default-tenant")?,
                 other => return Err(format!("unknown argument `{other}` (use --help)")),
             }
-            i += 1;
         }
 
         quota_policy.validate().map_err(ToOwned::to_owned)?;
@@ -698,6 +731,19 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn server_cli_config_parses_all_phase3_flags_and_rejects_invalid_inputs() {
+        let merged = ServerCliConfig::merge_env_and_args(
+            |k| match k {
+                "MABOX_DUCK_REPLICA_ID" => Some("env-replica".to_owned()),
+                "MABOX_DUCK_LISTEN" => Some("   ".to_owned()),
+                _ => None,
+            },
+            &to_strings(&["--default-tenant", "beta"]),
+        );
+        assert_eq!(
+            merged,
+            to_strings(&["--replica-id", "env-replica", "--default-tenant", "beta"])
+        );
+
         let help = ServerCliConfig::parse_args(&to_strings(&["--help"])).expect("help");
         assert!(help.show_help);
 

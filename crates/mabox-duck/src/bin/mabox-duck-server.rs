@@ -13,32 +13,9 @@ use mabox_duck::{
 use tokio::net::TcpListener;
 
 #[tokio::main]
-#[allow(clippy::too_many_lines)]
 async fn main() -> ExitCode {
-    let mut merged = Vec::new();
-    for (env_key, flag) in [
-        ("MABOX_DUCK_LISTEN", "--listen"),
-        ("MABOX_DUCK_PG_LISTEN", "--pg-listen"),
-        ("MABOX_DUCK_PG_STORE_URL", "--pg-store-url"),
-        ("MABOX_DUCK_PG_CATALOG_URL", "--pg-catalog-url"),
-        ("MABOX_DUCK_REPLICA_ID", "--replica-id"),
-        ("MABOX_DUCK_ATTESTATION_SECRET", "--attestation-secret"),
-        ("MABOX_DUCK_DATA_DIR", "--data-dir"),
-        ("MABOX_DUCK_BACKEND", "--backend"),
-        ("MABOX_DUCK_BIN", "--duckdb-bin"),
-        ("MABOX_ENDPOINT", "--mabox-endpoint"),
-        ("MABOX_API_TOKEN", "--mabox-token"),
-        ("MABOX_DUCK_AUTH_TOKEN", "--auth-token"),
-        ("MABOX_DUCK_DEFAULT_TENANT", "--default-tenant"),
-    ] {
-        if let Ok(val) = env::var(env_key)
-            && !val.trim().is_empty()
-        {
-            merged.push(flag.to_owned());
-            merged.push(val);
-        }
-    }
-    merged.extend(env::args().skip(1));
+    let cli_args: Vec<String> = env::args().skip(1).collect();
+    let merged = ServerCliConfig::merge_env_and_args(|k| env::var(k).ok(), &cli_args);
 
     let cfg = match ServerCliConfig::parse_args(&merged) {
         Ok(cfg) => cfg,

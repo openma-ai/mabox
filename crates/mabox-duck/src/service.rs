@@ -462,12 +462,6 @@ impl DuckService {
             )));
         }
         let mem_req = requested_memory_mib.max(1);
-        if mem_req > self.quota_policy.max_memory_mib {
-            return Err(ServiceError::TooManyRequests(format!(
-                "INV-S49: requested_memory_mib ({mem_req}) exceeds tenant max_memory_mib ({})",
-                self.quota_policy.max_memory_mib
-            )));
-        }
         let mut map = self
             .quota_accounting
             .lock()

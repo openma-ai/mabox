@@ -307,7 +307,23 @@ async fn phase3_rbac_quotas_attestation_hybrid_dual_engine_and_multi_replica_ha(
     .await;
     assert_eq!(st_adm_gc, 200);
 
-    // 3. Per-tenant scan-byte & memory quota enforcement (`INV-S49`, 429)
+    // 3. Per-tenant scan-byte & memory quota enforcement (`INV-S49`, exact boundary OK + excess 429)
+    let (st_exact_ok, _) = send_json(
+        &http,
+        reqwest::Method::POST,
+        &format!("{base_a}/v1/lakes/sales/query"),
+        "acme",
+        Some("readonly"),
+        Some(&tok),
+        Some(&json!({
+            "sql": "SELECT 1;",
+            "estimated_scan_bytes": 512_u64 * 1024 * 1024, // exact ceiling MUST pass
+            "requested_memory_mib": 1024 // exact ceiling MUST pass
+        })),
+    )
+    .await;
+    assert_eq!(st_exact_ok, 200);
+
     let (st_scan_429, _) = send_json(
         &http,
         reqwest::Method::POST,
@@ -337,6 +353,21 @@ async fn phase3_rbac_quotas_attestation_hybrid_dual_engine_and_multi_replica_ha(
     )
     .await;
     assert_eq!(st_mem_429, 429);
+
+    // List lakes & list branches over HTTP (`GET /v1/lakes` & `GET /v1/lakes/sales/branches`)
+    let (st_list_lakes, list_lakes_body) = send_json(
+        &http,
+        reqwest::Method::GET,
+        &format!("{base_b}/v1/lakes"),
+        "acme",
+        Some("readonly"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_list_lakes, 200);
+    assert_eq!(list_lakes_body["lakes"].as_array().unwrap().len(), 1);
+    assert_eq!(list_lakes_body["lakes"][0]["lake_id"], "sales");
 
     // 4. Workload-gated MotherDuck-style Hybrid / Dual Execution (`mabox://`)
     let wakes_before = ctrl_a.wake_calls();
@@ -419,6 +450,31 @@ async fn phase3_rbac_quotas_attestation_hybrid_dual_engine_and_multi_replica_ha(
     )
     .await;
     assert_eq!(st_dual, 200);
+    assert_eq!(dual_plan["duck_plan"]["read_only"], true);
+    let (st_dual_1, dual_plan_1) = send_json(
+        &http,
+        reqwest::Method::GET,
+        &format!("{base_b}/v1/lakes/sales/dual-engine-plan?read_only=1"),
+        "acme",
+        Some("readonly"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_dual_1, 200);
+    assert_eq!(dual_plan_1["duck_plan"]["read_only"], true);
+    let (st_dual_rw, dual_plan_rw) = send_json(
+        &http,
+        reqwest::Method::GET,
+        &format!("{base_b}/v1/lakes/sales/dual-engine-plan?read_only=false"),
+        "acme",
+        Some("writer"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_dual_rw, 200);
+    assert_eq!(dual_plan_rw["duck_plan"]["read_only"], false);
     assert_eq!(
         dual_plan["duck_plan"]["data_prefix"],
         "lake/acme/sales/ducklake/"
@@ -453,6 +509,19 @@ async fn phase3_rbac_quotas_attestation_hybrid_dual_engine_and_multi_replica_ha(
     .await;
     assert_eq!(st_br_ok, 201);
 
+    let (st_list_br, list_br_body) = send_json(
+        &http,
+        reqwest::Method::GET,
+        &format!("{base_b}/v1/lakes/sales/branches"),
+        "acme",
+        Some("readonly"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_list_br, 200);
+    assert_eq!(list_br_body["branches"].as_array().unwrap().len(), 2);
+
     let (st_plan_br, plan_br) = send_json(
         &http,
         reqwest::Method::POST,
@@ -464,7 +533,8 @@ async fn phase3_rbac_quotas_attestation_hybrid_dual_engine_and_multi_replica_ha(
             "sql": "SELECT 1;",
             "remote_uri": "mabox://acme/sales@staging",
             "estimated_remote_scan_bytes": 64 * 1024 * 1024,
-            "pushdown_supported": false
+            "pushdown_supported": false,
+            "read_only": true
         })),
     )
     .await;
@@ -729,8 +799,10 @@ async fn tenant_concurrency_quota_rejects_excess_and_releases_cleanly_on_cancell
     });
     entered2.notified().await;
     // 300 + 300 = 600 > 512 MiB cap even though active_queries (1) < max_concurrent_queries (2)!
-    let mem_sum_err = svc2
-        .query_lake(
+    // Wrapped in short timeout so a mutated comparison never wedges waiting on `release2`.
+    let mem_sum_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        svc2.query_lake(
             &caller,
             "mem-lake",
             mabox_duck::QueryLakeRequest {
@@ -740,12 +812,215 @@ async fn tenant_concurrency_quota_rejects_excess_and_releases_cleanly_on_cancell
                 estimated_scan_bytes: 512,
                 requested_memory_mib: Some(300),
             },
-        )
-        .await
-        .expect_err("cumulative memory cap must reject");
+        ),
+    )
+    .await
+    .expect("quota rejection must return immediately without entering executor")
+    .expect_err("cumulative memory cap must reject");
     assert_eq!(mem_sum_err.status_code(), 429);
     h2.abort();
     let _ = h2.await;
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(svc2.tenant_quota_usage("acme"), (0, 0));
+}
+
+/// Capturing executor verifying `plan.mount.read_only` AND audit `is_write` flags on both Ok & Err paths.
+struct CapturingExecutor {
+    observed_read_only: std::sync::Mutex<Vec<bool>>,
+}
+
+impl DuckQueryExecutor for CapturingExecutor {
+    fn backend_name(&self) -> &'static str {
+        "capturing_executor"
+    }
+
+    fn execute_sql<'a>(
+        &'a self,
+        _sandbox_id: &'a str,
+        plan: &'a SandboxMountPlan,
+        sql: &'a str,
+        intent: SqlIntent,
+        snapshot: u64,
+    ) -> mabox_duck::BoxFuture<'a, Result<QueryExecutionResult, ExecutorError>> {
+        self.observed_read_only.lock().unwrap().push(plan.read_only);
+        let fail = sql.contains("FAIL_EXEC");
+        Box::pin(async move {
+            if fail {
+                return Err(ExecutorError::ExecutionFailed("forced failure".to_owned()));
+            }
+            Ok(QueryExecutionResult {
+                engine_backend: "capturing_executor".to_owned(),
+                columns: vec!["v".to_owned()],
+                rows: vec![json!({"v": 1})],
+                rows_affected: u64::from(intent == SqlIntent::WriteMutation),
+                written_parquet_path: (intent == SqlIntent::WriteMutation)
+                    .then(|| format!("lake/acme/cap/ducklake/snap_{snapshot}.parquet")),
+                written_parquet_sha256: (intent == SqlIntent::WriteMutation)
+                    .then(|| "a".repeat(64)),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn mount_read_only_audit_is_write_and_server_binary_cli_exit_codes() {
+    let dir = unique_temp_dir("cap");
+    let db_path = dir.join("cap.sqlite3");
+    let store = Arc::new(SqliteDuckStore::open(&db_path).expect("open sqlite"));
+    let exec = Arc::new(CapturingExecutor {
+        observed_read_only: std::sync::Mutex::new(Vec::new()),
+    });
+    let svc = Arc::new(DuckService::new(
+        Arc::clone(&store),
+        Arc::new(InMemoryMaboxControlClient::new()),
+        Arc::clone(&exec) as Arc<dyn DuckQueryExecutor>,
+    ));
+    let writer = mabox_duck::CallerIdentity::writer("acme");
+    let reader = mabox_duck::CallerIdentity::read_only("acme");
+    svc.create_lake(
+        &writer,
+        mabox_duck::CreateLakeRequest {
+            config: sample_config("cap"),
+        },
+    )
+    .await
+    .expect("create cap");
+
+    // 1. Writer + read_only=false (Ok Read) -> plan.read_only == false, audit is_write == 0
+    svc.query_lake(
+        &writer,
+        "cap",
+        mabox_duck::QueryLakeRequest {
+            sql: "SELECT 1;".to_owned(),
+            branch: None,
+            read_only: false,
+            estimated_scan_bytes: 0,
+            requested_memory_mib: None,
+        },
+    )
+    .await
+    .expect("writer read ok");
+    // 2. Writer + read_only=true (Ok Read) -> plan.read_only == true
+    svc.query_lake(
+        &writer,
+        "cap",
+        mabox_duck::QueryLakeRequest {
+            sql: "SELECT 2;".to_owned(),
+            branch: None,
+            read_only: true,
+            estimated_scan_bytes: 0,
+            requested_memory_mib: None,
+        },
+    )
+    .await
+    .expect("writer ro ok");
+    // 3. ReadOnly + read_only=false (Ok Read) -> plan.read_only == true!
+    svc.query_lake(
+        &reader,
+        "cap",
+        mabox_duck::QueryLakeRequest {
+            sql: "SELECT 3;".to_owned(),
+            branch: None,
+            read_only: false,
+            estimated_scan_bytes: 0,
+            requested_memory_mib: None,
+        },
+    )
+    .await
+    .expect("reader ok");
+    // 4. Writer Write Ok -> audit is_write == 1
+    svc.query_lake(
+        &writer,
+        "cap",
+        mabox_duck::QueryLakeRequest {
+            sql: "INSERT INTO t VALUES (1);".to_owned(),
+            branch: None,
+            read_only: false,
+            estimated_scan_bytes: 0,
+            requested_memory_mib: None,
+        },
+    )
+    .await
+    .expect("writer write ok");
+    // 5. Failing Read -> audit is_write == 0, status starts with "error:"
+    assert!(
+        svc.query_lake(
+            &writer,
+            "cap",
+            mabox_duck::QueryLakeRequest {
+                sql: "SELECT FAIL_EXEC;".to_owned(),
+                branch: None,
+                read_only: false,
+                estimated_scan_bytes: 0,
+                requested_memory_mib: None,
+            },
+        )
+        .await
+        .is_err()
+    );
+    // 6. Failing Write -> audit is_write == 1, status starts with "error:"
+    assert!(
+        svc.query_lake(
+            &writer,
+            "cap",
+            mabox_duck::QueryLakeRequest {
+                sql: "INSERT INTO t VALUES ('FAIL_EXEC');".to_owned(),
+                branch: None,
+                read_only: false,
+                estimated_scan_bytes: 0,
+                requested_memory_mib: None,
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    assert_eq!(
+        *exec.observed_read_only.lock().unwrap(),
+        vec![false, true, true, false, false, false]
+    );
+
+    // Inspect SQLite `duck_query_audit` directly to verify exact `is_write` flags on both Ok & Err paths!
+    let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+    let mut stmt = conn
+        .prepare("SELECT is_write, status FROM duck_query_audit ORDER BY id ASC")
+        .expect("prepare");
+    let rows: Vec<(i32, bool)> = stmt
+        .query_map([], |r| {
+            let w: i32 = r.get(0)?;
+            let st: String = r.get(1)?;
+            Ok((w, st == "ok"))
+        })
+        .expect("query")
+        .map(|r| r.expect("row"))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (0, true),
+            (0, true),
+            (0, true),
+            (1, true),
+            (0, false),
+            (1, false),
+        ]
+    );
+
+    // Exercise compiled `mabox-duck-server` binary directly (--help -> 0, unknown -> non-zero)
+    let bin = env!("CARGO_BIN_EXE_mabox-duck-server");
+    let ok_out = std::process::Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(ok_out.status.success());
+    assert!(String::from_utf8_lossy(&ok_out.stdout).contains("mabox-duck-server"));
+
+    let err_out = std::process::Command::new(bin)
+        .arg("--nonexistent-flag-174")
+        .output()
+        .expect("run unknown flag");
+    assert!(!err_out.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

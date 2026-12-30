@@ -20,7 +20,7 @@ use crate::fsm::LakeOperation;
 /// Default maximum concurrent queries admitted per tenant across a replica.
 pub const DEFAULT_MAX_CONCURRENT_QUERIES: u32 = 8;
 /// Default maximum estimated remote Parquet scan bytes per query (`10 GiB`).
-pub const DEFAULT_MAX_SCAN_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_SCAN_BYTES: u64 = 10_737_418_240;
 /// Default maximum per-tenant aggregate memory reservation (`4096 MiB`).
 pub const DEFAULT_MAX_TENANT_MEMORY_MIB: u32 = 4096;
 /// Default MotherDuck-style Hybrid pushdown threshold (`4 MiB`).
@@ -28,7 +28,7 @@ pub const DEFAULT_MAX_TENANT_MEMORY_MIB: u32 = 4096;
 /// Remote scans at or below this threshold stay `LocalOnly`; scans strictly
 /// above this threshold with pushdown-compatible SQL offload to cloud sandboxes
 /// (`CloudPushdownArrowStream`) to avoid shipping large Parquet partitions over WAN.
-pub const DEFAULT_HYBRID_PUSHDOWN_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_HYBRID_PUSHDOWN_THRESHOLD_BYTES: u64 = 4_194_304;
 /// Default per-query memory reservation (`256 MiB`) when callers omit an estimate.
 pub const DEFAULT_QUERY_MEMORY_MIB: u32 = 256;
 /// Canonical schema version for `#125`-aligned query execution attestation receipts.
@@ -1042,9 +1042,7 @@ impl DuckRbacQuotaHybridFsm {
                             s.phase = QuotaSlotPhase::ConflictRetry;
                             s.pg_commit = PgCommitProgress::None;
                         }
-                        QuotaSlotPhase::Attesting
-                            if next.slot(rep).attestation == AttestationProgress::Unsigned =>
-                        {
+                        QuotaSlotPhase::Attesting => {
                             let freed = Self::clear_slot(&mut next, rep);
                             effects.push(DuckRbacQuotaHybridEffect::ReleaseQuotaSlot {
                                 replica: rep,
@@ -1357,21 +1355,40 @@ mod tests {
         assert_eq!(u2.branch, "pr-42");
         assert_eq!(u2.to_canonical_uri(), "mabox://acme/analytics@pr-42");
 
-        for bad in [
-            "http://acme/analytics",
+        for bad_ws in [
             "mabox://acme/analytics?foo=1",
             "mabox://acme/analytics#frag",
             "mabox://acme/analytics extra",
-            "mabox://acme",
-            "mabox://acme/analytics/extra",
+        ] {
+            let err = parse_mabox_lake_uri(bad_ws).expect_err("must reject query/frag/ws");
+            assert!(
+                err.contains("whitespace, query, or fragment"),
+                "unexpected err for {bad_ws}: {err}"
+            );
+        }
+        for bad_cred in [
             "mabox://user:pass@acme/analytics",
             "mabox://user@acme/analytics",
+            "mabox://user:pass/analytics",
+        ] {
+            let err = parse_mabox_lake_uri(bad_cred).expect_err("must reject creds");
+            assert!(
+                err.contains("never embed credentials"),
+                "unexpected err for {bad_cred}: {err}"
+            );
+        }
+        for bad in [
+            "http://acme/analytics",
+            "mabox://acme",
+            "mabox://acme/analytics/extra",
             "mabox://../analytics",
             "mabox://acme/analytics@../evil",
             "mabox://acme/",
         ] {
             assert!(parse_mabox_lake_uri(bad).is_err(), "must reject {bad}");
         }
+        assert_eq!(DEFAULT_MAX_SCAN_BYTES, 10_737_418_240);
+        assert_eq!(DEFAULT_HYBRID_PUSHDOWN_THRESHOLD_BYTES, 4_194_304);
 
         // Exact boundary: <= threshold stays LocalOnly; > threshold + supported => CloudPushdown
         assert_eq!(
@@ -2233,7 +2250,7 @@ mod tests {
         s.slot_a.scan_tier = 1;
         assert!(s.check_invariants().is_err());
 
-        // Active slot violations
+        // Active slot violations (also verify boundary: ExecutingLocal at scan_tier == threshold with Supported IS valid!)
         let active = DuckRbacQuotaHybridState {
             active_queries: 1,
             reserved_mem_units: 1,
@@ -2241,6 +2258,7 @@ mod tests {
                 phase: QuotaSlotPhase::ExecutingLocal,
                 mem_units: 1,
                 scan_tier: 1,
+                pushdown: PushdownCapability::Supported,
                 ..ReplicaSlotState::default()
             },
             ..DuckRbacQuotaHybridState::default()

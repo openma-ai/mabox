@@ -1365,9 +1365,9 @@ impl AppleVzRuntime {
     /// images for this Apple VZ runtime (`MABOX_VOLUMES_DIR` or `<work_dir>/volumes`).
     #[must_use]
     pub fn volumes_root(&self) -> PathBuf {
-        env::var_os("MABOX_VOLUMES_DIR")
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| self.config.work_dir.join("volumes"), PathBuf::from)
+        crate::storage_mounts::resolve_volumes_root_with_fallback(
+            &self.config.work_dir.join("volumes"),
+        )
     }
 
     /// Removes a deleted co-located `SharedPosix` workspace or persistent block

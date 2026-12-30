@@ -8116,13 +8116,15 @@ fn format_volume_list_rows(resp: &Value) -> Vec<String> {
 
 async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let action = parse_volume_args(globals, args)?;
-    if action == VolumeAction::Help {
-        println!(
-            "Usage:\n  mabox volume create <NAME> [--size-mib N]\n  mabox volume ls\n  mabox volume get <NAME>\n  mabox volume rm <NAME>"
-        );
-        return Ok(());
-    }
-    let client = globals.client()?;
+    let client = match action {
+        VolumeAction::Help => {
+            println!(
+                "Usage:\n  mabox volume create <NAME> [--size-mib N]\n  mabox volume ls\n  mabox volume get <NAME>\n  mabox volume rm <NAME>"
+            );
+            return Ok(());
+        }
+        _ => globals.client()?,
+    };
     match action {
         VolumeAction::Help => Ok(()),
         VolumeAction::Create {
@@ -11123,6 +11125,12 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("POST /v1/templates") && r.contains("\"PG\":\"1\"")),
             "expected template build with env step, captured: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|r| r.contains("POST /v1/volumes") && r.contains("\"volume_id\":\"v1\"")),
+            "expected volume create request, captured: {captured:?}"
         );
         assert!(
             captured

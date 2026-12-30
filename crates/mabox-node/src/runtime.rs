@@ -5701,14 +5701,16 @@ Pages occupied by compressor:                 200000.
             .wait_for_pending_uploads(std::time::Duration::from_secs(5))
             .expect("released upload drains cleanly");
         uploader.shutdown();
+        let remote_gc = fc_managed
+            .run_remote_gc_with_authoritative_live_set(
+                &std::collections::BTreeSet::new(),
+                SystemTime::now(),
+            )
+            .expect("remote gc")
+            .expect("some RemoteGcReport");
         assert!(
-            fc_managed
-                .run_remote_gc_with_authoritative_live_set(
-                    &std::collections::BTreeSet::new(),
-                    SystemTime::now()
-                )
-                .expect("remote gc")
-                .is_some()
+            remote_gc.manifest_gets_avoided,
+            "authoritative live-set remote GC must set manifest_gets_avoided=true"
         );
         assert!(
             fc_managed

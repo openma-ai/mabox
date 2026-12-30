@@ -392,6 +392,9 @@ pub struct CloudHypervisorPayloadConfig {
 pub struct CloudHypervisorDiskConfig {
     pub path: String,
     pub readonly: bool,
+    /// Explicit disk image format required by Cloud Hypervisor v55+ (`"Raw"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -594,6 +597,7 @@ pub fn build_cloud_hypervisor_vm_config(
         disks: vec![CloudHypervisorDiskConfig {
             path: inputs.rootfs_path.display().to_string(),
             readonly: false,
+            image_type: Some("Raw".to_owned()),
         }],
         pmem: pmem_configs,
         net,
@@ -836,13 +840,15 @@ impl CloudHypervisorApiClient {
             }
         }
         let mut resp_body = Vec::new();
-        if let Some(len) = content_length {
-            resp_body.resize(len, 0);
-            reader.read_exact(&mut resp_body).map_err(|err| {
-                CloudHypervisorRuntimeError::Api(format!("read {method} {path} body: {err}"))
-            })?;
-        } else {
-            let _ = reader.read_to_end(&mut resp_body);
+        if !http_status_has_no_body(status_code) {
+            if let Some(len) = content_length {
+                resp_body.resize(len, 0);
+                reader.read_exact(&mut resp_body).map_err(|err| {
+                    CloudHypervisorRuntimeError::Api(format!("read {method} {path} body: {err}"))
+                })?;
+            } else {
+                let _ = reader.read_to_end(&mut resp_body);
+            }
         }
         let body_text = String::from_utf8_lossy(&resp_body).trim().to_owned();
         if (200..300).contains(&status_code) {
@@ -853,6 +859,17 @@ impl CloudHypervisorApiClient {
             )))
         }
     }
+}
+
+/// Returns `true` for HTTP status codes that MUST NOT carry a response body
+/// per RFC 9110 §6.4.1 (`1xx`, `204 No Content`, `304 Not Modified`).
+///
+/// Cloud Hypervisor's `micro_http` server omits `Content-Length` on `204`
+/// responses and keeps the UDS connection open; returning immediately avoids
+/// stalling until the socket read timeout on every lifecycle API call.
+#[must_use]
+pub fn http_status_has_no_body(status_code: u16) -> bool {
+    status_code == 204 || status_code == 304 || (100..200).contains(&status_code)
 }
 
 /// Parses the 3-digit numeric status code from an HTTP/1.1 status line.
@@ -1287,13 +1304,27 @@ impl CloudHypervisorRuntime {
 
     /// Prepares live Cloud Hypervisor microVMs for a zero-interruption rolling
     /// `mabox-node-agent` restart using [`EnginePlatform::reattach_ledger`].
+    ///
+    /// Sandboxes backed by an in-process `mabox-ublk` `CoW` rootfs cannot survive
+    /// `mabox-node-agent` process exit and are marked fail-closed (and pruned
+    /// from the reattach ledger) so `Drop` shuts down the VMM cleanly before
+    /// stopping the ublk server.
     pub fn prepare_for_upgrade(&mut self) -> UpgradeDrainReport {
         let mut report = UpgradeDrainReport::default();
         for record in self.sandboxes.values_mut() {
-            record.detached = true;
-            report
-                .detached_for_reattach
-                .push(record.sandbox_id.as_str().to_owned());
+            if record.ublk_rootfs.is_some() {
+                self.platform
+                    .reattach_ledger()
+                    .remove(record.sandbox_id.as_str());
+                report
+                    .marked_fail_closed
+                    .push(record.sandbox_id.as_str().to_owned());
+            } else {
+                record.detached = true;
+                report
+                    .detached_for_reattach
+                    .push(record.sandbox_id.as_str().to_owned());
+            }
         }
         report
     }
@@ -2573,6 +2604,7 @@ mod tests {
         assert_eq!(cfg.devices[0].path, "/sys/bus/pci/devices/0000:00:04.0");
         assert_eq!(cfg.net.len(), 1);
         assert_eq!(cfg.net[0].tap, "mbxtap1");
+        assert_eq!(cfg.disks[0].image_type.as_deref(), Some("Raw"));
         let cmdline = cfg.payload.cmdline.as_deref().unwrap();
         assert!(!cmdline.contains("pci=off"));
         assert!(cmdline.contains("mabox.mount=pmem:/dev/pmem0:/mnt/models:ro"));
@@ -2626,6 +2658,7 @@ mod tests {
         let server = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut handled = 0_usize;
+            let mut keep_alive_streams = Vec::new();
             while handled < 6 {
                 let stream = match listener.accept() {
                     Ok((stream, _)) => stream,
@@ -2662,32 +2695,64 @@ mod tests {
                     reader.read_exact(&mut body).unwrap();
                     req.push_str(&String::from_utf8_lossy(&body));
                 }
-                let resp = match handled {
+                let (resp, keep_open) = match handled {
                     0 => {
                         assert!(req.starts_with("PUT /api/v1/vm.resize HTTP/1.1"));
                         assert!(req.contains("\"desired_vcpus\":4"));
-                        "HTTP/1.1 204 No Content\r\nX-Ignored: 1\r\nContent-Length: 0\r\n\r\n"
+                        // Real Cloud Hypervisor micro_http omits Content-Length on 204
+                        // and keeps the UDS connection open.
+                        ("HTTP/1.1 204 No Content\r\nX-Ignored: 1\r\n\r\n", true)
                     }
                     1 => {
                         assert!(req.starts_with("GET /api/v1/vmm.ping HTTP/1.1"));
-                        "HTTP/1.1 200 OK\r\nX-Extra: foo\r\nContent-Length: 16\r\n\r\n{\"version\":\"44\"}"
+                        (
+                            "HTTP/1.1 200 OK\r\nX-Extra: foo\r\nContent-Length: 16\r\n\r\n{\"version\":\"44\"}",
+                            false,
+                        )
                     }
                     2 => {
                         assert!(req.starts_with("GET /api/v1/vm.info HTTP/1.1"));
-                        "HTTP/1.1 200 OK\r\n\r\n{\"state\":\"Running\"}"
+                        ("HTTP/1.1 200 OK\r\n\r\n{\"state\":\"Running\"}", false)
                     }
-                    3 => "HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\n\r\ninvalid",
-                    4 => "HTTP/1.1 199 Info\r\nContent-Length: 0\r\n\r\n",
-                    _ => "HTTP/1.1 300 Multiple\r\nContent-Length: 0\r\n\r\n",
+                    3 => (
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\n\r\ninvalid",
+                        false,
+                    ),
+                    4 => ("HTTP/1.1 199 Info\r\n\r\n", true),
+                    _ => ("HTTP/1.1 300 Multiple\r\nContent-Length: 0\r\n\r\n", false),
                 };
-                reader.into_inner().write_all(resp.as_bytes()).unwrap();
+                let mut conn = reader.into_inner();
+                conn.write_all(resp.as_bytes()).unwrap();
+                let _ = conn.flush();
+                if keep_open {
+                    keep_alive_streams.push(conn);
+                }
                 handled += 1;
             }
+            while !done_srv.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(keep_alive_streams);
             handled
         });
 
+        for code in [100_u16, 150, 199, 204, 304] {
+            assert!(
+                http_status_has_no_body(code),
+                "HTTP {code} must have no response body"
+            );
+        }
+        for code in [99_u16, 200, 203, 205, 303, 305, 400, 500] {
+            assert!(
+                !http_status_has_no_body(code),
+                "HTTP {code} may carry a response body"
+            );
+        }
+
         let client = CloudHypervisorApiClient::new(&sock, Duration::from_secs(2));
         let res = (|| -> Result<(), String> {
+            let t_resize = Instant::now();
             let resize = client
                 .put_json(
                     "/api/v1/vm.resize",
@@ -2697,6 +2762,12 @@ mod tests {
                     },
                 )
                 .map_err(|e| e.to_string())?;
+            if t_resize.elapsed() >= Duration::from_millis(500) {
+                return Err(format!(
+                    "HTTP 204 without Content-Length stalled on keep-alive socket: {:?}",
+                    t_resize.elapsed()
+                ));
+            }
             if !resize.is_empty() {
                 return Err(format!("expected empty resize body, got {resize:?}"));
             }
@@ -3070,10 +3141,84 @@ mod tests {
         assert!(!orphan1_dir.exists());
         assert!(!orphan2_dir.exists());
 
-        // 5. prepare_for_upgrade detaches active sandbox.
+        // 5. prepare_for_upgrade detaches CoW-file sandbox and marks in-process ublk sandbox fail-closed.
+        let sb_ublk = SandboxId::new("sb-ch-ublk").unwrap();
+        let ublk_dir = state.join("sandboxes").join(sb_ublk.as_str());
+        fs::create_dir_all(&ublk_dir).unwrap();
+        let base_img = root.join("ublk-base.ext4");
+        fs::write(&base_img, vec![0_u8; 4096]).unwrap();
+        let cow_dev =
+            LazyCowRootfsDevice::from_local_file(&base_img, ublk_dir.join("rootfs.cow.overlay"))
+                .unwrap();
+        let ublk_vsock = ublk_dir.join(CH_VSOCK_NAME);
+        rt.platform
+            .reattach_ledger()
+            .record(&DetachedSandboxRecord {
+                sandbox_id: sb_ublk.as_str().to_owned(),
+                engine: "cloud-hypervisor".to_owned(),
+                tenant: Some("acme".to_owned()),
+                bundle_dir: ublk_dir.clone(),
+                rootfs_dir: ublk_dir.join("rootfs.ext4"),
+                overlay_mounted: false,
+                net_slot: None,
+                host_ip: None,
+                container_ip: None,
+                netns_name: None,
+                host_veth: None,
+                container_veth: None,
+                nft_table: None,
+                proxy_port: None,
+                share_host_network: false,
+                pinned_cpus: Vec::new(),
+                cpu_millicores: 1000,
+                memory_mib: 512,
+                allocated_gpus: Vec::new(),
+                service_port: None,
+                nvproxy_enabled: false,
+                started_unix_ms: 1,
+            })
+            .unwrap();
+        rt.sandboxes.insert(
+            sb_ublk.clone(),
+            CloudHypervisorSandboxRecord {
+                sandbox_id: sb_ublk.clone(),
+                tenant: "acme".to_owned(),
+                sandbox_dir: ublk_dir.clone(),
+                api_socket: ublk_dir.join(CH_API_SOCKET_NAME),
+                vsock_socket: ublk_vsock.clone(),
+                child: None,
+                pid: 0,
+                guest_agent: GuestAgentClient::new(&ublk_vsock, GUEST_AGENT_PORT),
+                tap_attachment: None,
+                ublk_rootfs: Some(ActiveUblkRootfs {
+                    _device: Arc::new(cow_dev),
+                    backend: None,
+                }),
+                vfs_bridge: None,
+                pinned_cpus: None,
+                allocated_vfio_bdfs: Vec::new(),
+                network_policy: NetworkPolicy::default(),
+                egress_fenced: false,
+                detached: false,
+            },
+        );
+
         let drain = rt.prepare_for_upgrade();
         assert_eq!(drain.detached_for_reattach, vec![sb_active.as_str()]);
+        assert_eq!(drain.marked_fail_closed, vec![sb_ublk.as_str()]);
         assert!(rt.sandboxes[&sb_active].detached);
+        assert!(!rt.sandboxes[&sb_ublk].detached);
+        assert!(
+            rt.platform
+                .reattach_ledger()
+                .scan(|id| id == sb_ublk.as_str(), |_| true)
+                .unwrap()
+                .live
+                .is_empty(),
+            "fail-closed ublk sandbox must be pruned from reattach ledger"
+        );
+        rt.sandboxes.remove(&sb_ublk);
+        let _ = fs::remove_dir_all(&ublk_dir);
 
         // 6. Spawn graceful-exit child immediately before destroy so +500ms grace waits for marker,
         //    while mutated `- 500ms` kills at t=0ms before the marker can be written.

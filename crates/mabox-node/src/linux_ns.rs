@@ -1195,10 +1195,79 @@ impl LinuxNamespaceRuntime {
         Ok((Some(handle), proxy_env))
     }
 
+    fn volumes_root(&self) -> PathBuf {
+        env::var_os("MABOX_VOLUMES_DIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| self.config.work_dir.join("volumes"), PathBuf::from)
+    }
+
+    /// Removes a deleted persistent volume directory under `<work_dir>/volumes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError::Policy`] on invalid identifiers or I/O failure.
+    pub fn remove_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<bool, LinuxNamespaceError> {
+        let safe_tenant = crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(LinuxNamespaceError::Policy)?;
+        let safe_vol = crate::storage_mounts::sanitize_volume_path_segment(volume_id, "volume_id")
+            .map_err(LinuxNamespaceError::Policy)?;
+        let dir = self.volumes_root().join(safe_tenant).join(safe_vol);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(LinuxNamespaceError::Io(err)),
+        }
+    }
+
+    /// Clones a persistent volume directory using `CoW` tree copy within the same tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] on invalid identifiers or I/O failure.
+    pub fn clone_volume(
+        &self,
+        tenant: &str,
+        src_volume_id: &str,
+        dst_volume_id: &str,
+    ) -> Result<PathBuf, LinuxNamespaceError> {
+        let safe_tenant = crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(LinuxNamespaceError::Policy)?;
+        let safe_src =
+            crate::storage_mounts::sanitize_volume_path_segment(src_volume_id, "source volume_id")
+                .map_err(LinuxNamespaceError::Policy)?;
+        let safe_dst =
+            crate::storage_mounts::sanitize_volume_path_segment(dst_volume_id, "target volume_id")
+                .map_err(LinuxNamespaceError::Policy)?;
+        let root = self.volumes_root().join(&safe_tenant);
+        let src = root.join(safe_src);
+        if !src.is_dir() {
+            return Err(LinuxNamespaceError::Policy(format!(
+                "source persistent volume directory {} does not exist",
+                src.display()
+            )));
+        }
+        let dst = root.join(safe_dst);
+        if dst.exists() {
+            fs::remove_dir_all(&dst)?;
+        }
+        copy_tree_cow_with_hides(&src, &dst, &[])?;
+        Ok(dst)
+    }
+
     fn apply_shadow_mounts(
+        volumes_root: &Path,
         rootfs_dir: &Path,
         policy: &SandboxPolicy,
-    ) -> Result<(), LinuxNamespaceError> {
+    ) -> Result<Vec<(PathBuf, PathBuf, bool)>, LinuxNamespaceError> {
+        let mut bind_mounts = Vec::new();
+        let tenant = policy
+            .labels
+            .get("mabox.tenant")
+            .map_or("default", String::as_str);
         for mount in &policy.mounts {
             match mount.kind {
                 MountKind::Shadow => {
@@ -1222,10 +1291,51 @@ impl LinuxNamespaceRuntime {
                     let dst = resolve_safe_rootfs_mount_path(rootfs_dir, &mount.mount_path)?;
                     fs::create_dir_all(dst)?;
                 }
-                MountKind::HostPath => {}
-                MountKind::Block | MountKind::Volume => {
+                MountKind::HostPath => {
+                    let src = PathBuf::from(&mount.source);
+                    if !src.exists() {
+                        return Err(LinuxNamespaceError::Policy(format!(
+                            "host_path mount {} source {} does not exist",
+                            mount.name, mount.source
+                        )));
+                    }
+                    let dst = resolve_safe_rootfs_mount_path(rootfs_dir, &mount.mount_path)?;
+                    if src.is_dir() {
+                        fs::create_dir_all(&dst)?;
+                    } else if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)?;
+                        if !dst.exists() {
+                            fs::File::create(&dst)?;
+                        }
+                    }
+                    let ro = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                    bind_mounts.push((src, dst, ro));
+                }
+                MountKind::Volume => {
+                    let vol_cfg = mount.volume.as_ref().ok_or_else(|| {
+                        LinuxNamespaceError::Policy(format!(
+                            "persistent volume mount {} is missing volume metadata",
+                            mount.name
+                        ))
+                    })?;
+                    let safe_tenant =
+                        crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+                            .map_err(LinuxNamespaceError::Policy)?;
+                    let safe_vol = crate::storage_mounts::sanitize_volume_path_segment(
+                        &vol_cfg.volume_id,
+                        "volume_id",
+                    )
+                    .map_err(LinuxNamespaceError::Policy)?;
+                    let vol_dir = volumes_root.join(safe_tenant).join(safe_vol);
+                    fs::create_dir_all(&vol_dir)?;
+                    let dst = resolve_safe_rootfs_mount_path(rootfs_dir, &mount.mount_path)?;
+                    fs::create_dir_all(&dst)?;
+                    let ro = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                    bind_mounts.push((vol_dir, dst, ro));
+                }
+                MountKind::Block => {
                     return Err(LinuxNamespaceError::Policy(format!(
-                        "persistent block/volume mount {} is only supported on microVM runtimes",
+                        "raw block mount {} is only supported on microVM runtimes",
                         mount.name
                     )));
                 }
@@ -1237,7 +1347,7 @@ impl LinuxNamespaceRuntime {
                 }
             }
         }
-        Ok(())
+        Ok(bind_mounts)
     }
 
     fn spawn_namespace_holder(
@@ -1245,6 +1355,7 @@ impl LinuxNamespaceRuntime {
         sandbox_dir: &Path,
         rootfs_dir: &Path,
         airgapped: bool,
+        bind_mounts: &[(PathBuf, PathBuf, bool)],
     ) -> Result<Child, LinuxNamespaceError> {
         let mut cmd = Command::new(&self.config.unshare_bin);
         cmd.args([
@@ -1259,13 +1370,31 @@ impl LinuxNamespaceRuntime {
         if airgapped {
             cmd.arg("--net");
         }
-        cmd.args([
-            "--root",
-            &rootfs_dir.display().to_string(),
-            "/bin/sh",
-            "-c",
-            "while true; do sleep 3600; done",
-        ]);
+        if bind_mounts.is_empty() {
+            cmd.args([
+                "--root",
+                &rootfs_dir.display().to_string(),
+                "/bin/sh",
+                "-c",
+                "while true; do sleep 3600; done",
+            ]);
+        } else {
+            let quote = |raw: &str| format!("'{}'", raw.replace('\'', "'\\''"));
+            let mut setup = Vec::new();
+            for (src, dst, ro) in bind_mounts {
+                let s = quote(&src.display().to_string());
+                let d = quote(&dst.display().to_string());
+                setup.push(format!("mount --bind {s} {d}"));
+                if *ro {
+                    setup.push(format!("mount -o remount,ro,bind {d}"));
+                }
+            }
+            let root_q = quote(&rootfs_dir.display().to_string());
+            setup.push(format!(
+                "exec chroot {root_q} /bin/sh -c 'while true; do sleep 3600; done'"
+            ));
+            cmd.args(["/bin/sh", "-c", &setup.join(" && ")]);
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1331,22 +1460,26 @@ impl LinuxNamespaceRuntime {
             fs::remove_dir_all(&sandbox_dir)?;
         }
         let copied_bytes = copy_tree_cow_with_hides(base_rootfs_dir, &rootfs_dir, &[])?;
-        if apply_mounts {
-            Self::apply_shadow_mounts(&rootfs_dir, policy)?;
-        }
+        let volumes_root = self.volumes_root();
+        let bind_mounts = if apply_mounts {
+            Self::apply_shadow_mounts(&volumes_root, &rootfs_dir, policy)?
+        } else {
+            Vec::new()
+        };
 
         let (proxy_handle, proxy_env) = self.start_proxy(id, &rootfs_dir, policy)?;
         let airgapped = Self::is_airgapped(policy);
-        let holder = match self.spawn_namespace_holder(&sandbox_dir, &rootfs_dir, airgapped) {
-            Ok(child) => Some(child),
-            Err(error) => {
-                if let Some(mut handle) = proxy_handle {
-                    handle.shutdown();
+        let holder =
+            match self.spawn_namespace_holder(&sandbox_dir, &rootfs_dir, airgapped, &bind_mounts) {
+                Ok(child) => Some(child),
+                Err(error) => {
+                    if let Some(mut handle) = proxy_handle {
+                        handle.shutdown();
+                    }
+                    let _ = fs::remove_dir_all(&sandbox_dir);
+                    return Err(error);
                 }
-                let _ = fs::remove_dir_all(&sandbox_dir);
-                return Err(error);
-            }
-        };
+            };
 
         self.last_telemetry.insert(
             id.clone(),
@@ -2698,6 +2831,157 @@ mod tests {
         let all_bytes = copy_tree_cow_with_hides(&src, &dst_all, &[]).expect("copy no hides");
         assert_eq!(all_bytes, 15 + 8 + 7);
         assert!(fs::symlink_metadata(dst_all.join("sub/link-env")).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn linux_ns_volumes_clone_remove_and_bind_mounts_are_strict() {
+        let dir = unique_lns_dir("vol-p1");
+        let cfg = LinuxNamespaceConfig::new(dir.join("work"), dir.join("base-rootfs"));
+        let mut rt = LinuxNamespaceRuntime::new(cfg);
+
+        // volumes_root defaults to <work_dir>/volumes (and honours non-empty MABOX_VOLUMES_DIR).
+        assert_eq!(rt.volumes_root(), dir.join("work").join("volumes"));
+
+        let vols_root = rt.volumes_root();
+        let rootfs_dir = dir.join("rootfs");
+        fs::create_dir_all(&rootfs_dir).expect("mkdir rootfs");
+        let host_dir = dir.join("host-dir");
+        fs::create_dir_all(&host_dir).expect("mkdir host-dir");
+        let host_file = dir.join("host.txt");
+        fs::write(&host_file, b"hello").expect("write host_file");
+
+        // apply_shadow_mounts: HostPath (dir rw + file ro via write_mode) + Volume (rw + ro via read_only).
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "hp-dir".to_owned(),
+            kind: MountKind::HostPath,
+            source: host_dir.display().to_string(),
+            mount_path: "/mnt/dir".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            ..mabox_control::MountSpec::default()
+        });
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "hp-file".to_owned(),
+            kind: MountKind::HostPath,
+            source: host_file.display().to_string(),
+            mount_path: "/mnt/file.txt".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadOnly,
+            ..mabox_control::MountSpec::default()
+        });
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "vol-rw".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/var/lib/data".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "pgdata".to_owned(),
+                driver: mabox_core::fsm::volume::VolumeDriverKind::BlockUblk,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: None,
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "vol-ro".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/var/lib/ro".to_owned(),
+            read_only: true,
+            write_mode: MountWriteMode::ReadWrite,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "rodata".to_owned(),
+                driver: mabox_core::fsm::volume::VolumeDriverKind::BlockUblk,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: None,
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        let binds = LinuxNamespaceRuntime::apply_shadow_mounts(&vols_root, &rootfs_dir, &pol)
+            .expect("apply mounts");
+        assert_eq!(binds.len(), 4);
+        assert_eq!(
+            binds[0],
+            (host_dir.clone(), rootfs_dir.join("mnt/dir"), false)
+        );
+        assert_eq!(
+            binds[1],
+            (host_file.clone(), rootfs_dir.join("mnt/file.txt"), true)
+        );
+        assert!(rootfs_dir.join("mnt/file.txt").is_file());
+        assert_eq!(
+            binds[2],
+            (
+                vols_root.join("acme/pgdata"),
+                rootfs_dir.join("var/lib/data"),
+                false
+            )
+        );
+        assert_eq!(
+            binds[3],
+            (
+                vols_root.join("acme/rodata"),
+                rootfs_dir.join("var/lib/ro"),
+                true
+            )
+        );
+
+        // Missing HostPath fails closed.
+        let mut bad_hp = SandboxPolicy::default();
+        bad_hp.mounts.push(mabox_control::MountSpec {
+            name: "missing".to_owned(),
+            kind: MountKind::HostPath,
+            source: dir.join("does-not-exist").display().to_string(),
+            mount_path: "/mnt/missing".to_owned(),
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(
+            LinuxNamespaceRuntime::apply_shadow_mounts(&vols_root, &rootfs_dir, &bad_hp).is_err()
+        );
+
+        // clone_volume & remove_volume (existing, absent, and non-directory Io error).
+        fs::write(vols_root.join("acme/pgdata/marker.txt"), b"ok").expect("write marker");
+        assert!(rt.clone_volume("acme", "missing-src", "dst").is_err());
+        let cloned = rt.clone_volume("acme", "pgdata", "pgclone").expect("clone");
+        assert_eq!(fs::read(cloned.join("marker.txt")).expect("read"), b"ok");
+        assert!(rt.remove_volume("acme", "pgdata").expect("rm existing"));
+        assert!(!rt.remove_volume("acme", "pgdata").expect("rm absent"));
+        // Overwrite existing file at vol path triggers non-NotFound Io error in remove_dir_all.
+        let file_obstacle = vols_root.join("acme").join("file-not-dir");
+        fs::write(&file_obstacle, b"x").expect("write obstacle");
+        assert!(rt.remove_volume("acme", "file-not-dir").is_err());
+
+        // Error-path guards for spawn_namespace_holder & launch_from_rootfs with nonexistent unshare_bin.
+        rt.config.unshare_bin = PathBuf::from("/nonexistent/unshare-bin");
+        assert!(
+            rt.spawn_namespace_holder(&dir, &rootfs_dir, true, &binds)
+                .is_err()
+        );
+        let sb_id = SandboxId::new("lns-err").expect("id");
+        let spec = SandboxSpec {
+            image_ref: "oci://example/alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 128,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        assert!(
+            rt.launch_from_rootfs(&sb_id, &spec, &pol, &dir.join("missing-src-rootfs"), false)
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

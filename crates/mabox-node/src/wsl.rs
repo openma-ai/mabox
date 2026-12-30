@@ -746,6 +746,70 @@ impl Drop for WslRuntime {
     }
 }
 
+fn build_wsl_mount_scripts(
+    guest_state_root: &str,
+    guest_dir: &str,
+    policy: &SandboxPolicy,
+) -> Result<Vec<String>, WslRuntimeError> {
+    let mut scripts = Vec::new();
+    let tenant = policy
+        .labels
+        .get("mabox.tenant")
+        .map_or("default", String::as_str);
+    for mount in &policy.mounts {
+        match mount.kind {
+            MountKind::Shadow => {
+                scripts.push(build_wsl_shadow_mount_script(guest_dir, mount)?);
+            }
+            MountKind::Volume => {
+                let vol_cfg = mount.volume.as_ref().ok_or_else(|| {
+                    WslRuntimeError::Policy(format!(
+                        "persistent volume mount {} is missing volume metadata",
+                        mount.name
+                    ))
+                })?;
+                let safe_tenant =
+                    crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+                        .map_err(WslRuntimeError::Policy)?;
+                let safe_vol = crate::storage_mounts::sanitize_volume_path_segment(
+                    &vol_cfg.volume_id,
+                    "volume_id",
+                )
+                .map_err(WslRuntimeError::Policy)?;
+                let vol_dir = format!("{guest_state_root}/volumes/{safe_tenant}/{safe_vol}");
+                let rel_mount = mount.mount_path.trim_start_matches('/');
+                let link_dst = format!("{guest_dir}/work/{rel_mount}");
+                scripts.push(format!(
+                    "mkdir -p '{vol_dir}' && mkdir -p \"$(dirname '{link_dst}')\" && rm -rf '{link_dst}' && ln -s '{vol_dir}' '{link_dst}'"
+                ));
+            }
+            MountKind::Memory => {
+                let rel_mount = mount.mount_path.trim_start_matches('/');
+                let dst = format!("{guest_dir}/work/{rel_mount}");
+                scripts.push(format!("mkdir -p '{dst}'"));
+            }
+            MountKind::HostPath => {
+                let rel_mount = mount.mount_path.trim_start_matches('/');
+                let dst = format!("{guest_dir}/work/{rel_mount}");
+                let src = windows_path_to_wsl(&mount.source);
+                scripts.push(format!(
+                    "mkdir -p \"$(dirname '{dst}')\" && rm -rf '{dst}' && ln -s '{src}' '{dst}'"
+                ));
+            }
+            MountKind::Block
+            | MountKind::ObjectStore
+            | MountKind::OciImage
+            | MountKind::VirtualFs => {
+                return Err(WslRuntimeError::Policy(format!(
+                    "mount {} ({:?}) is not supported on local WSL runtime",
+                    mount.name, mount.kind
+                )));
+            }
+        }
+    }
+    Ok(scripts)
+}
+
 impl RuntimeControl for WslRuntime {
     type Error = WslRuntimeError;
 
@@ -771,11 +835,8 @@ impl RuntimeControl for WslRuntime {
             "rm -rf '{guest_dir}' && mkdir -p '{guest_dir}/work'"
         ))?;
 
-        for mount in &policy.mounts {
-            if mount.kind == MountKind::Shadow {
-                let script = build_wsl_shadow_mount_script(&guest_dir, mount)?;
-                self.run_wsl_sh(&script)?;
-            }
+        for script in build_wsl_mount_scripts(&self.config.guest_state_root, &guest_dir, policy)? {
+            self.run_wsl_sh(&script)?;
         }
 
         let (proxy_handle, proxy_env) = self.start_proxy(id, &guest_dir, policy)?;
@@ -1472,5 +1533,88 @@ mod tests {
         handle.shutdown();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wsl_mount_scripts_and_launch_error_path_are_strict() {
+        use crate::RuntimeControl as _;
+
+        let mut policy = SandboxPolicy::default();
+        policy
+            .labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        policy.mounts.push(mabox_control::MountSpec {
+            name: "pg".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/var/lib/postgresql/data".to_owned(),
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "pgdata".to_owned(),
+                driver: mabox_core::fsm::volume::VolumeDriverKind::BlockUblk,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: None,
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        policy.mounts.push(mabox_control::MountSpec {
+            name: "tmp".to_owned(),
+            kind: MountKind::Memory,
+            mount_path: "/tmp/scratch".to_owned(),
+            ..mabox_control::MountSpec::default()
+        });
+        policy.mounts.push(mabox_control::MountSpec {
+            name: "src".to_owned(),
+            kind: MountKind::HostPath,
+            source: r"C:\repo".to_owned(),
+            mount_path: "/workspace".to_owned(),
+            ..mabox_control::MountSpec::default()
+        });
+
+        let scripts =
+            super::build_wsl_mount_scripts("/var/lib/mabox", "/var/lib/mabox/sb1", &policy)
+                .expect("wsl mount scripts");
+        assert_eq!(scripts.len(), 3);
+        assert!(scripts[0].contains("/var/lib/mabox/volumes/acme/pgdata"));
+        assert!(scripts[0].contains("/var/lib/mabox/sb1/work/var/lib/postgresql/data"));
+        assert_eq!(scripts[1], "mkdir -p '/var/lib/mabox/sb1/work/tmp/scratch'");
+        assert!(scripts[2].contains("/mnt/c/repo"));
+
+        // Unsupported Block mount fails closed.
+        let mut bad_pol = SandboxPolicy::default();
+        bad_pol.mounts.push(mabox_control::MountSpec {
+            name: "blk".to_owned(),
+            kind: MountKind::Block,
+            mount_path: "/dev/vdb".to_owned(),
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(super::build_wsl_mount_scripts("/s", "/s/sb", &bad_pol).is_err());
+
+        // Missing volume metadata fails closed.
+        let mut no_meta = SandboxPolicy::default();
+        no_meta.mounts.push(mabox_control::MountSpec {
+            name: "vol".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/data".to_owned(),
+            volume: None,
+            ..mabox_control::MountSpec::default()
+        });
+        assert!(super::build_wsl_mount_scripts("/s", "/s/sb", &no_meta).is_err());
+
+        // Calling launch_with_policy with an unreachable wsl binary returns Err (guards Ok(()) mutant).
+        let mut cfg = super::WslRuntimeConfig::new(std::env::temp_dir().join("mabox-wsl-err"));
+        cfg.wsl_bin = std::path::PathBuf::from("/nonexistent/wsl.exe");
+        let mut rt = WslRuntime::new(cfg);
+        let id = super::SandboxId::new("wsl-err-sb").expect("id");
+        let spec = super::SandboxSpec {
+            image_ref: "oci://example/alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: std::time::Duration::from_secs(30),
+        };
+        assert!(rt.launch_with_policy(&id, &spec, &policy).is_err());
     }
 }

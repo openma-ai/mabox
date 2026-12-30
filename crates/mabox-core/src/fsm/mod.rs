@@ -23,6 +23,7 @@ pub mod flat_rootfs_gc;
 pub mod gang_job;
 pub mod guest_vfs;
 pub mod live_migration;
+pub mod local_volume_container;
 pub mod mesh;
 pub mod node;
 pub mod package_cache;

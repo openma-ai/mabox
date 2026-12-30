@@ -395,6 +395,7 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-node/src/lib.rs", "RuntimeInstancePhase"),
         ("crates/mabox-node/src/vz.rs", "VzSlotTableState"),
         ("crates/mabox-node/src/vz.rs", "RuntimeInstancePhase"),
+        ("crates/mabox-node/src/vz.rs", "evaluate_block_volume_mount_action"),
         ("crates/mabox-node/src/crun.rs", "RuntimeInstancePhase"),
         ("crates/mabox-node/src/crun.rs", "evaluate_crun_rootfs_strategy"),
         ("crates/mabox-node/src/gvisor.rs", "RuntimeInstancePhase"),

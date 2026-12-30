@@ -26,7 +26,9 @@ use mabox_firecracker::{
     MachineConfig, MemoryBackend, MemoryBackendType, NetworkInterface, NetworkOverride, PmemDevice,
     RateLimiter, SnapshotCreate, SnapshotLoad, SnapshotType, Vsock, VsockOverride,
 };
-use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
+use mabox_protocol::{
+    DirEntry, Frame, OutputStream, Payload, ServiceProcessStatus, read_frame, write_frame,
+};
 use mabox_proxy::{
     AuditCallback, EgressProxyServer, IngressForwarderHandle, MULTIPLEXED_INGRESS_VSOCK_PORT,
     ProxyAuditEvent, ProxyDecision, ProxyError, ProxyServerHandle, ProxyStatsSnapshot,
@@ -2794,6 +2796,123 @@ pub(crate) fn merged_sandbox_default_env(
         merged.insert(k.clone(), v.clone());
     }
     merged
+}
+
+/// Returns `true` when `policy` requests automatic supervised OCI service
+/// launch (`Payload::StartServiceProcess`) after guest boot.
+#[must_use]
+pub(crate) fn policy_requests_oci_service(policy: &SandboxPolicy) -> bool {
+    policy.labels.contains_key("mabox.service_id")
+        || policy
+            .labels
+            .get("mabox.run_oci_entrypoint")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        || policy
+            .labels
+            .get("mabox.service_cmd")
+            .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Launches the OCI `ENTRYPOINT`/`CMD` (or explicit `mabox.service_cmd` JSON
+/// argv override) via `Payload::StartServiceProcess` inside the guest agent.
+pub(crate) fn maybe_start_oci_service_process(
+    client: &GuestAgentClient,
+    policy: &SandboxPolicy,
+    default_env: &BTreeMap<String, String>,
+) -> Result<Option<u32>, GuestAgentError> {
+    if !policy_requests_oci_service(policy) {
+        return Ok(None);
+    }
+    let port = policy
+        .labels
+        .get("mabox.service_port")
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0);
+    let (program, args) = if let Some(raw_cmd) = policy
+        .labels
+        .get("mabox.service_cmd")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(argv) = serde_json::from_str::<Vec<String>>(raw_cmd) {
+            if let Some((first, rest)) = argv.split_first() {
+                (first.clone(), rest.to_vec())
+            } else {
+                (String::new(), Vec::new())
+            }
+        } else {
+            (
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), raw_cmd.to_owned()],
+            )
+        }
+    } else {
+        (String::new(), Vec::new())
+    };
+    let pid = client.start_service_process(
+        13,
+        program,
+        args,
+        policy.template_workdir.clone(),
+        default_env.clone(),
+        port,
+    )?;
+    Ok(Some(pid))
+}
+
+/// Decides whether the post-boot guest defaults/service thread should configure
+/// defaults and/or launch the OCI service process.
+#[must_use]
+pub(crate) fn evaluate_firecracker_post_boot_guest_actions(
+    default_env: &BTreeMap<String, String>,
+    default_cwd: Option<&str>,
+    policy: &SandboxPolicy,
+) -> (bool, bool) {
+    let has_defaults = !default_env.is_empty() || default_cwd.is_some();
+    let should_start_service = policy_requests_oci_service(policy);
+    (has_defaults, should_start_service)
+}
+
+/// Re-links any persistent `MountKind::Volume` images into
+/// `<sandbox_dir>/mounts/volume_{idx}.img` so Firecracker snapshot restore finds
+/// the attached virtio-blk drives.
+pub(crate) fn relink_firecracker_persistent_volumes(
+    volumes_root: &Path,
+    sandbox_dir: &Path,
+    policy: &SandboxPolicy,
+) -> Result<usize, String> {
+    let tenant = policy
+        .labels
+        .get("mabox.tenant")
+        .map_or("default", String::as_str);
+    let mut linked = 0usize;
+    for (idx, mount) in policy.mounts.iter().enumerate() {
+        if mount.kind != mabox_control::MountKind::Volume {
+            continue;
+        }
+        if let Some(vol_cfg) = &mount.volume {
+            let safe_tenant = storage_mounts::sanitize_volume_path_segment(tenant, "tenant")?;
+            let safe_vol =
+                storage_mounts::sanitize_volume_path_segment(&vol_cfg.volume_id, "volume_id")?;
+            let backing = storage_mounts::resolve_persistent_volume_backing_path(
+                volumes_root,
+                &safe_tenant,
+                &safe_vol,
+            );
+            if backing.is_file() {
+                let mounts_dir = sandbox_dir.join("mounts");
+                let _ = fs::create_dir_all(&mounts_dir);
+                let link_path = mounts_dir.join(format!("volume_{idx}.img"));
+                let _ = fs::remove_file(&link_path);
+                if fs::hard_link(&backing, &link_path).is_err() {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(&backing, &link_path);
+                }
+                linked += 1;
+            }
+        }
+    }
+    Ok(linked)
 }
 
 #[derive(Clone, Debug)]
@@ -6081,6 +6200,51 @@ impl FirecrackerRuntime {
             .map_err(FirecrackerRuntimeError::Policy)
     }
 
+    /// Performs an O(1) `CoW` clone of a persistent volume backing image within the same tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Policy`] if validation or cloning fails.
+    pub fn clone_volume(
+        &self,
+        tenant: &str,
+        src_volume_id: &str,
+        dst_volume_id: &str,
+    ) -> Result<PathBuf, FirecrackerRuntimeError> {
+        let volumes_root = std::env::var_os("MABOX_VOLUMES_DIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| self.storage.root().join("volumes"), PathBuf::from);
+        storage_mounts::clone_persistent_volume_image(
+            &volumes_root,
+            tenant,
+            src_volume_id,
+            dst_volume_id,
+        )
+        .map_err(FirecrackerRuntimeError::Policy)
+    }
+
+    /// Queries the supervised OCI service process status and tail logs from a
+    /// running Firecracker sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError`] if the sandbox is missing or the
+    /// guest agent RPC fails.
+    pub fn get_service_process_status(
+        &self,
+        id: &SandboxId,
+        tail_log_bytes: u32,
+    ) -> Result<ServiceProcessStatus, FirecrackerRuntimeError> {
+        let record = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        record
+            .guest_agent
+            .get_service_process_status(0, Some(tail_log_bytes as usize))
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
     /// Removes only the local checkpoint manifest and temporary migration pin
     /// without touching any remote object store, and runs best-effort local GC.
     ///
@@ -7502,12 +7666,28 @@ impl FirecrackerRuntime {
             .with_boot_ready_window(Duration::from_secs(10));
         let default_env = merged_sandbox_default_env(&normalized_policy, &proxy_env);
         let default_cwd = normalized_policy.template_workdir.clone();
-        if !default_env.is_empty() || default_cwd.is_some() {
+        let (has_defaults, should_start_service) = evaluate_firecracker_post_boot_guest_actions(
+            &default_env,
+            default_cwd.as_deref(),
+            &normalized_policy,
+        );
+        if has_defaults || should_start_service {
             let sync_client = guest_agent.clone();
+            let service_policy = normalized_policy.clone();
             let _ = thread::Builder::new()
                 .name("mabox-guest-defaults".to_owned())
                 .spawn(move || {
-                    let _ = sync_client.configure_defaults(&default_env, default_cwd.as_deref());
+                    if has_defaults {
+                        let _ =
+                            sync_client.configure_defaults(&default_env, default_cwd.as_deref());
+                    }
+                    if should_start_service {
+                        let _ = maybe_start_oci_service_process(
+                            &sync_client,
+                            &service_policy,
+                            &default_env,
+                        );
+                    }
                 });
         }
         let vfs_bridge = if let Some(prepared_bridge) = prepared_vfs_bridge {
@@ -10947,6 +11127,15 @@ impl FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
+        // Re-link any persistent `MountKind::Volume` images into `<sandbox_dir>/mounts/volume_{idx}.img`
+        // so Firecracker's `PUT /snapshot/load` finds the attached virtio-blk drives.
+        let volumes_root = std::env::var_os("MABOX_VOLUMES_DIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| self.storage.root().join("volumes"), PathBuf::from);
+        let _ =
+            relink_firecracker_persistent_volumes(&volumes_root, &sandbox_dir, normalized_policy)
+                .map_err(FirecrackerRuntimeError::Policy)?;
+
         let has_vfs_mounts = storage_mounts::policy_has_vfs_mounts(normalized_policy);
         let restored_vfs_pmem_slab =
             if has_vfs_mounts && self.supports_virtio_pmem_dax_for_kernel(&settings.kernel_image) {
@@ -12520,6 +12709,92 @@ impl GuestAgentClient {
             Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
             _ => Err(GuestAgentError::Protocol(
                 "unexpected guest-agent response to configure_defaults".to_owned(),
+            )),
+        }
+    }
+
+    /// Starts the supervised OCI service process inside the guest microVM.
+    ///
+    /// Passing an empty `program` instructs `mabox-guest-agent` to resolve
+    /// `entrypoint` + `cmd` from `/etc/mabox/image-config.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuestAgentError`] when the guest channel fails or rejects the RPC.
+    pub fn start_service_process(
+        &self,
+        request_id: u64,
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: Option<String>,
+        env: BTreeMap<String, String>,
+        port: Option<u16>,
+    ) -> Result<u32, GuestAgentError> {
+        let frame = Frame::new(
+            request_id,
+            Payload::StartServiceProcess {
+                program: program.into(),
+                args,
+                cwd,
+                env,
+                port,
+            },
+        );
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::ServiceProcessStarted { pid } => Ok(pid),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to start_service_process".to_owned(),
+            )),
+        }
+    }
+
+    /// Queries the supervised OCI service process status and tail stdout/stderr logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuestAgentError`] when the guest channel fails or rejects the RPC.
+    pub fn get_service_process_status(
+        &self,
+        request_id: u64,
+        tail_log_bytes: Option<usize>,
+    ) -> Result<ServiceProcessStatus, GuestAgentError> {
+        let frame = Frame::new(
+            request_id,
+            Payload::GetServiceProcessStatus { tail_log_bytes },
+        );
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::ServiceProcessStatusReport(status) => Ok(status),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to get_service_process_status".to_owned(),
+            )),
+        }
+    }
+
+    /// Stops the supervised OCI service process inside the guest microVM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuestAgentError`] when the guest channel fails or rejects the RPC.
+    pub fn stop_service_process(
+        &self,
+        request_id: u64,
+        signal: mabox_protocol::ExecSignal,
+        grace_ms: u64,
+    ) -> Result<(Option<i32>, bool), GuestAgentError> {
+        let frame = Frame::new(request_id, Payload::StopServiceProcess { signal, grace_ms });
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::ServiceProcessExited {
+                exit_code,
+                oom_killed,
+            } => Ok((exit_code, oom_killed)),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to stop_service_process".to_owned(),
             )),
         }
     }
@@ -21212,5 +21487,313 @@ pub(crate) mod test_script_util {
         assert!(!blk_path.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn policy_oci_service_post_boot_and_relink_volumes_are_strict() {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        use crate::{
+            FirecrackerRuntime, FirecrackerRuntimeConfig,
+            evaluate_firecracker_post_boot_guest_actions, policy_requests_oci_service,
+            relink_firecracker_persistent_volumes, unix_now_ms,
+        };
+        use mabox_control::SandboxPolicy;
+        use mabox_core::SandboxId;
+
+        let mut pol = SandboxPolicy::default();
+        assert!(!policy_requests_oci_service(&pol));
+
+        pol.labels
+            .insert("mabox.service_id".to_owned(), "svc-1".to_owned());
+        assert!(policy_requests_oci_service(&pol));
+
+        pol.labels.clear();
+        pol.labels
+            .insert("mabox.run_oci_entrypoint".to_owned(), "TRUE".to_owned());
+        assert!(policy_requests_oci_service(&pol));
+        pol.labels
+            .insert("mabox.run_oci_entrypoint".to_owned(), "1".to_owned());
+        assert!(policy_requests_oci_service(&pol));
+        pol.labels
+            .insert("mabox.run_oci_entrypoint".to_owned(), "false".to_owned());
+        assert!(!policy_requests_oci_service(&pol));
+
+        pol.labels.clear();
+        pol.labels
+            .insert("mabox.service_cmd".to_owned(), "   ".to_owned());
+        assert!(!policy_requests_oci_service(&pol));
+        pol.labels
+            .insert("mabox.service_cmd".to_owned(), "redis-server".to_owned());
+        assert!(policy_requests_oci_service(&pol));
+
+        let empty_env = BTreeMap::new();
+        assert_eq!(
+            evaluate_firecracker_post_boot_guest_actions(
+                &empty_env,
+                None,
+                &SandboxPolicy::default()
+            ),
+            (false, false)
+        );
+        let mut env_map = BTreeMap::new();
+        env_map.insert("A".to_owned(), "1".to_owned());
+        assert_eq!(
+            evaluate_firecracker_post_boot_guest_actions(&env_map, None, &SandboxPolicy::default()),
+            (true, false)
+        );
+        assert_eq!(
+            evaluate_firecracker_post_boot_guest_actions(&empty_env, Some("/app"), &pol),
+            (true, true)
+        );
+
+        // relink_firecracker_persistent_volumes skips non-Volume mounts and links Volume backing files.
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fc-relink-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let vols_root = root.join("volumes");
+        let backing = vols_root.join("acme").join("pgdata.img");
+        std::fs::create_dir_all(backing.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&backing, b"ext4-bytes").expect("write backing");
+        let sb_dir = root.join("sb-1");
+        std::fs::create_dir_all(&sb_dir).expect("mkdir sb");
+
+        let mut vol_pol = SandboxPolicy::default();
+        vol_pol
+            .labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        vol_pol.mounts.push(mabox_control::MountSpec {
+            name: "hp".to_owned(),
+            kind: mabox_control::MountKind::HostPath,
+            source: "/tmp".to_owned(),
+            mount_path: "/mnt".to_owned(),
+            ..mabox_control::MountSpec::default()
+        });
+        vol_pol.mounts.push(mabox_control::MountSpec {
+            name: "pg".to_owned(),
+            kind: mabox_control::MountKind::Volume,
+            mount_path: "/var/lib/postgresql/data".to_owned(),
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "pgdata".to_owned(),
+                driver: mabox_core::fsm::volume::VolumeDriverKind::BlockUblk,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: None,
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        let linked = relink_firecracker_persistent_volumes(&vols_root, &sb_dir, &vol_pol)
+            .expect("relink volumes");
+        assert_eq!(linked, 1);
+        assert_eq!(
+            std::fs::read(sb_dir.join("mounts/volume_1.img")).expect("read linked"),
+            b"ext4-bytes"
+        );
+
+        // FirecrackerRuntime::clone_volume, get_service_process_status, and error paths.
+        let cfg = FirecrackerRuntimeConfig::new(
+            PathBuf::from("/nonexistent/firecracker"),
+            root.join("missing-vmlinux"),
+            root.join("state"),
+        );
+        let rt = FirecrackerRuntime::new(cfg);
+        let fc_vol = rt
+            .storage
+            .root()
+            .join("volumes")
+            .join("acme")
+            .join("src.img");
+        std::fs::create_dir_all(fc_vol.parent().expect("p")).expect("mkdir");
+        std::fs::write(&fc_vol, b"vol-src").expect("write src");
+        let cloned = rt
+            .clone_volume("acme", "src", "dst")
+            .expect("fc clone_volume");
+        assert_eq!(std::fs::read(&cloned).expect("read clone"), b"vol-src");
+        assert!(
+            rt.get_service_process_status(&SandboxId::new("missing-sb").expect("id"), 128)
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn guest_agent_service_process_rpc_and_maybe_start_oci_service_are_strict() {
+        use std::collections::BTreeMap;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        use crate::{
+            GuestAgentClient, GuestAgentError, maybe_start_oci_service_process, unix_now_ms,
+        };
+        use mabox_control::SandboxPolicy;
+        use mabox_protocol::{
+            ExecSignal, Frame, Payload, ServiceProcessStatus, read_frame, write_frame,
+        };
+
+        let dir = PathBuf::from("/tmp").join(format!(
+            "mbx-svc-rpc-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("guest.vsock");
+        let listener = UnixListener::bind(&sock).expect("bind mock vsock");
+
+        // Scripted server responds to 7 distinct RPCs covering Ok, Error, and unexpected payloads.
+        let server = std::thread::spawn(move || {
+            for round in 0..7 {
+                let (stream, _) = listener.accept().expect("accept");
+                let mut writer = stream.try_clone().expect("clone");
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("handshake");
+                writeln!(writer, "OK 1024").expect("ok");
+                let frame = read_frame(&mut reader).expect("read req");
+                let resp_payload = match (round, frame.payload) {
+                    (
+                        0,
+                        Payload::StartServiceProcess {
+                            program,
+                            args,
+                            port,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(program, "/usr/bin/redis");
+                        assert_eq!(args, vec!["--port".to_owned(), "6379".to_owned()]);
+                        assert_eq!(port, Some(6379));
+                        Payload::ServiceProcessStarted { pid: 4242 }
+                    }
+                    (
+                        1,
+                        Payload::StartServiceProcess {
+                            program,
+                            args,
+                            port,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(program, "/bin/sh");
+                        assert_eq!(args, vec!["-c".to_owned(), "echo ok".to_owned()]);
+                        assert_eq!(port, None);
+                        Payload::Error {
+                            code: "E17".to_owned(),
+                            message: "boom".to_owned(),
+                        }
+                    }
+                    (2, Payload::StartServiceProcess { .. }) => Payload::Accepted,
+                    (3, Payload::GetServiceProcessStatus { .. }) => {
+                        Payload::ServiceProcessStatusReport(ServiceProcessStatus {
+                            state: mabox_protocol::ServiceProcessState::Running,
+                            pid: Some(4242),
+                            exit_code: None,
+                            oom_killed: false,
+                            started_unix_ms: Some(1_000),
+                            exited_unix_ms: None,
+                            recent_logs: b"ready\n".to_vec(),
+                        })
+                    }
+                    (4, Payload::GetServiceProcessStatus { .. }) => Payload::Error {
+                        code: "E2".to_owned(),
+                        message: "no svc".to_owned(),
+                    },
+                    (5, Payload::StopServiceProcess { .. }) => Payload::ServiceProcessExited {
+                        exit_code: Some(143),
+                        oom_killed: false,
+                    },
+                    (6, Payload::StopServiceProcess { .. }) => Payload::Error {
+                        code: "E3".to_owned(),
+                        message: "stop failed".to_owned(),
+                    },
+                    (r, other) => panic!("unexpected round {r} payload {other:?}"),
+                };
+                write_frame(&mut writer, &Frame::new(frame.request_id, resp_payload))
+                    .expect("write resp");
+            }
+        });
+
+        let client = GuestAgentClient::new(&sock, 1024).with_timeout(Duration::from_secs(2));
+        // Non-service policy returns Ok(None) without connecting.
+        assert_eq!(
+            maybe_start_oci_service_process(&client, &SandboxPolicy::default(), &BTreeMap::new())
+                .expect("no service"),
+            None
+        );
+
+        // Round 0: JSON argv + valid port > 0 -> Ok(Some(4242)).
+        let mut pol0 = SandboxPolicy::default();
+        pol0.labels.insert(
+            "mabox.service_cmd".to_owned(),
+            r#"["/usr/bin/redis","--port","6379"]"#.to_owned(),
+        );
+        pol0.labels
+            .insert("mabox.service_port".to_owned(), "6379".to_owned());
+        assert_eq!(
+            maybe_start_oci_service_process(&client, &pol0, &BTreeMap::new())
+                .expect("start json argv"),
+            Some(4242)
+        );
+
+        // Round 1: shell string + port == 0 (filtered to None) -> Remote error 17.
+        let mut pol1 = SandboxPolicy::default();
+        pol1.labels
+            .insert("mabox.service_cmd".to_owned(), "echo ok".to_owned());
+        pol1.labels
+            .insert("mabox.service_port".to_owned(), "0".to_owned());
+        match maybe_start_oci_service_process(&client, &pol1, &BTreeMap::new()) {
+            Err(GuestAgentError::Remote { code, .. }) if code == "E17" => {}
+            other => panic!("expected Remote(E17), got {other:?}"),
+        }
+
+        // Round 2: unexpected Accepted payload -> Protocol error.
+        match client.start_service_process(
+            3,
+            String::new(),
+            Vec::new(),
+            None,
+            BTreeMap::new(),
+            None,
+        ) {
+            Err(GuestAgentError::Protocol(_)) => {}
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+
+        // Round 3 & 4: get_service_process_status Ok & Remote error.
+        let status = client
+            .get_service_process_status(4, Some(1024))
+            .expect("get status");
+        assert_eq!(status.pid, Some(4242));
+        assert_eq!(status.recent_logs, b"ready\n");
+        match client.get_service_process_status(5, None) {
+            Err(GuestAgentError::Remote { code, .. }) if code == "E2" => {}
+            other => panic!("expected Remote(E2), got {other:?}"),
+        }
+
+        // Round 5 & 6: stop_service_process Ok & Remote error.
+        let (code, oom) = client
+            .stop_service_process(6, ExecSignal::Terminate, 500)
+            .expect("stop");
+        assert_eq!(code, Some(143));
+        assert!(!oom);
+        match client.stop_service_process(7, ExecSignal::Terminate, 500) {
+            Err(GuestAgentError::Remote { code, .. }) if code == "E3" => {}
+            other => panic!("expected Remote(E3), got {other:?}"),
+        }
+
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

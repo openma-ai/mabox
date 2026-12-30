@@ -321,7 +321,7 @@ fn resolve_volumes_root(storage: &LayerStore, options: &PrepareMountsOptions) ->
     storage.root().join("volumes")
 }
 
-fn sanitize_volume_path_segment(raw: &str, label: &str) -> Result<String, String> {
+pub(crate) fn sanitize_volume_path_segment(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
@@ -338,7 +338,7 @@ fn sanitize_volume_path_segment(raw: &str, label: &str) -> Result<String, String
     Ok(trimmed.to_owned())
 }
 
-fn resolve_persistent_volume_backing_path(
+pub(crate) fn resolve_persistent_volume_backing_path(
     volumes_root: &Path,
     safe_tenant: &str,
     safe_volume_id: &str,
@@ -481,22 +481,26 @@ fn ensure_persistent_volume_image(
     }
 
     // Publish atomically without clobbering an image raced into existence by another process.
-    match fs::hard_link(&tmp_path, path) {
+    publish_staged_volume_image(&tmp_path, path)
+}
+
+fn publish_staged_volume_image(tmp_path: &Path, path: &Path) -> Result<(), String> {
+    match fs::hard_link(tmp_path, path) {
         Ok(()) => {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(tmp_path);
             Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(tmp_path);
             Ok(())
         }
         Err(_) => {
             if path.exists() {
-                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(tmp_path);
                 Ok(())
             } else {
-                fs::rename(&tmp_path, path).map_err(|err| {
-                    let _ = fs::remove_file(&tmp_path);
+                fs::rename(tmp_path, path).map_err(|err| {
+                    let _ = fs::remove_file(tmp_path);
                     format!(
                         "failed to publish formatted persistent volume {}: {err}",
                         path.display()
@@ -505,6 +509,150 @@ fn ensure_persistent_volume_image(
             }
         }
     }
+}
+
+fn allocate_sparse_volume_if_mke2fs_missing(
+    path: &Path,
+    size_mib: u64,
+    format_result: Result<(), String>,
+) -> Result<bool, String> {
+    match format_result {
+        Ok(()) => Ok(false),
+        Err(err) if err.contains("mke2fs not found on host") => {
+            let parent = path
+                .parent()
+                .ok_or_else(|| format!("volume path {} has no parent directory", path.display()))?;
+            fs::create_dir_all(parent).map_err(|io_err| {
+                format!(
+                    "failed to create persistent volume dir {}: {io_err}",
+                    parent.display()
+                )
+            })?;
+            let effective_mib = size_mib.max(u64::from(MIN_DISK_SIZE_MIB));
+            let target_bytes = effective_mib.checked_mul(MIB).ok_or_else(|| {
+                format!("persistent volume size_mib {effective_mib} overflowed u64")
+            })?;
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("volume.img");
+            let tmp_path = parent.join(format!(
+                ".{file_name}.sparse.{}.{stamp}",
+                std::process::id()
+            ));
+            let file = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|io_err| {
+                    format!(
+                        "failed to create sparse volume image {}: {io_err}",
+                        tmp_path.display()
+                    )
+                })?;
+            if let Err(io_err) = file.set_len(target_bytes) {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "failed to allocate sparse volume image {} ({effective_mib} MiB): {io_err}",
+                    tmp_path.display()
+                ));
+            }
+            drop(file);
+            publish_staged_volume_image(&tmp_path, path)?;
+            Ok(true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Ensures a persistent volume backing image exists at `path`.
+///
+/// Formats the image on the host with `mke2fs`/`mkfs.xfs` when available.
+/// When host formatting tools are absent (common on macOS laptops without
+/// Homebrew `e2fsprogs`), allocates an empty sparse image of `size_mib` and
+/// returns `Ok(true)` so the Linux microVM guest formats it with `mkfs.ext4`
+/// on first mount. Returns `Ok(false)` when the image already existed or was
+/// formatted on the host.
+pub(crate) fn ensure_persistent_volume_image_or_sparse(
+    path: &Path,
+    size_mib: u64,
+    options: &PrepareMountsOptions,
+) -> Result<bool, String> {
+    if path.exists() {
+        return Ok(false);
+    }
+    let res = ensure_persistent_volume_image(path, size_mib, options);
+    allocate_sparse_volume_if_mke2fs_missing(path, size_mib, res)
+}
+
+/// Performs an O(1) copy-on-write clone (APFS `clonefile` / Linux `FICLONE`
+/// with byte-copy fallback) of a persistent volume image from `src_volume_id`
+/// to `dst_volume_id` within the same tenant.
+pub(crate) fn clone_persistent_volume_image(
+    volumes_root: &Path,
+    tenant: &str,
+    src_volume_id: &str,
+    dst_volume_id: &str,
+) -> Result<PathBuf, String> {
+    let safe_tenant = sanitize_volume_path_segment(tenant, "tenant")?;
+    let safe_src = sanitize_volume_path_segment(src_volume_id, "source volume_id")?;
+    let safe_dst = sanitize_volume_path_segment(dst_volume_id, "target volume_id")?;
+    let src_path = resolve_persistent_volume_backing_path(volumes_root, &safe_tenant, &safe_src);
+    if !src_path.is_file() {
+        return Err(format!(
+            "source persistent volume image {} does not exist",
+            src_path.display()
+        ));
+    }
+    let dst_dir = volumes_root.join(&safe_tenant);
+    fs::create_dir_all(&dst_dir).map_err(|err| {
+        format!(
+            "failed to create destination volume directory {}: {err}",
+            dst_dir.display()
+        )
+    })?;
+    let dst_path = dst_dir.join(format!("{safe_dst}.img"));
+    let _ = mabox_storage::clone_file_cow(&src_path, &dst_path).map_err(|err| {
+        format!(
+            "failed to CoW-clone persistent volume {} -> {}: {err}",
+            src_path.display(),
+            dst_path.display()
+        )
+    })?;
+    Ok(dst_path)
+}
+
+/// Removes a persistent volume image (`.img` and legacy `.ext4`) under `volumes_root`.
+pub(crate) fn remove_persistent_volume_image_at_root(
+    volumes_root: &Path,
+    tenant: &str,
+    volume_id: &str,
+) -> Result<bool, String> {
+    let safe_tenant = sanitize_volume_path_segment(tenant, "tenant")?;
+    let safe_vol = sanitize_volume_path_segment(volume_id, "volume_id")?;
+    let tenant_dir = volumes_root.join(&safe_tenant);
+    let mut removed = false;
+    for candidate in [
+        tenant_dir.join(format!("{safe_vol}.img")),
+        tenant_dir.join(format!("{safe_vol}.ext4")),
+    ] {
+        match fs::remove_file(&candidate) {
+            Ok(()) => removed = true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to remove persistent volume image {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Ok(removed)
 }
 
 fn link_persistent_volume_into_sandbox(vol_path: &Path, sandbox_link: &Path) -> Result<(), String> {
@@ -3557,6 +3705,130 @@ done
             None
         );
         assert!(prepared_sp.vfs_mounts[2].read_only);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn persistent_volume_publish_sparse_clone_and_remove_are_strict() {
+        let base = env::temp_dir().join(format!(
+            "mabox-sm-vol-p1-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+
+        // publish_staged_volume_image: fresh publish, AlreadyExists race, and missing tmp error.
+        let tmp1 = base.join(".tmp1");
+        let dst = base.join("vol.img");
+        fs::write(&tmp1, b"first").expect("write tmp1");
+        publish_staged_volume_image(&tmp1, &dst).expect("publish fresh");
+        assert_eq!(fs::read(&dst).expect("read dst"), b"first");
+        assert!(!tmp1.exists());
+
+        let tmp2 = base.join(".tmp2");
+        fs::write(&tmp2, b"second").expect("write tmp2");
+        publish_staged_volume_image(&tmp2, &dst).expect("AlreadyExists race keeps original");
+        assert_eq!(fs::read(&dst).expect("read dst"), b"first");
+        assert!(!tmp2.exists());
+
+        let missing_tmp = base.join(".no-such-tmp");
+        assert!(
+            publish_staged_volume_image(&missing_tmp, &base.join("never.img")).is_err(),
+            "missing tmp with non-existent dst must error"
+        );
+
+        // ensure_persistent_volume_image_or_sparse + allocate_sparse_volume_if_mke2fs_missing:
+        // 1) Existing file returns Ok(false) without modifying.
+        let true_opts = PrepareMountsOptions {
+            volumes_root: Some(base.join("vols")),
+            mke2fs_bin: Some(PathBuf::from("/usr/bin/true")),
+            ..PrepareMountsOptions::default()
+        };
+        assert!(
+            !ensure_persistent_volume_image_or_sparse(&dst, 16, &true_opts)
+                .expect("existing file returns false")
+        );
+        // 2) Host formatter succeeds -> creates image and returns Ok(false).
+        let host_fmt_path = base.join("vols").join("acme").join("formatted.img");
+        assert!(
+            !ensure_persistent_volume_image_or_sparse(&host_fmt_path, 16, &true_opts)
+                .expect("host formatter returns false")
+        );
+        assert!(host_fmt_path.is_file());
+
+        // 3) Deterministic sparse fallback on "mke2fs not found on host" (cross-platform!).
+        let sparse_path = base.join("vols").join("acme").join("pg.img");
+        assert!(
+            !allocate_sparse_volume_if_mke2fs_missing(&sparse_path, 16, Ok(()))
+                .expect("Ok(()) -> Ok(false)")
+        );
+        let created_sparse = allocate_sparse_volume_if_mke2fs_missing(
+            &sparse_path,
+            16,
+            Err("mke2fs not found on host; install e2fsprogs".to_owned()),
+        )
+        .expect("missing mke2fs creates sparse");
+        assert!(created_sparse);
+        assert!(sparse_path.is_file());
+        assert_eq!(
+            fs::metadata(&sparse_path).expect("stat sparse").len(),
+            u64::from(MIN_DISK_SIZE_MIB) * MIB
+        );
+
+        // 4) Non-"mke2fs not found" error propagates Err (guards match guard mutant).
+        let bad_opts = PrepareMountsOptions {
+            volumes_root: Some(base.join("vols")),
+            mke2fs_bin: Some(PathBuf::from("/usr/bin/false")),
+            ..PrepareMountsOptions::default()
+        };
+        let fail_path = base.join("vols").join("acme").join("fail.img");
+        assert!(
+            ensure_persistent_volume_image_or_sparse(&fail_path, 16, &bad_opts).is_err(),
+            "mke2fs exit failure must not silently fall back to sparse"
+        );
+        assert!(
+            allocate_sparse_volume_if_mke2fs_missing(
+                &fail_path,
+                16,
+                Err("disk I/O error".to_owned())
+            )
+            .is_err()
+        );
+
+        // clone_persistent_volume_image: missing src fails, existing src clones.
+        let vols_root = base.join("vols");
+        assert!(clone_persistent_volume_image(&vols_root, "acme", "no-such", "dst").is_err());
+        let cloned =
+            clone_persistent_volume_image(&vols_root, "acme", "pg", "pg-clone").expect("clone pg");
+        assert!(cloned.is_file());
+        assert_eq!(
+            fs::metadata(&cloned).expect("stat clone").len(),
+            u64::from(MIN_DISK_SIZE_MIB) * MIB
+        );
+
+        // remove_persistent_volume_image_at_root: removes .img, removes legacy .ext4, absent -> false, dir -> Err.
+        assert!(remove_persistent_volume_image_at_root(&vols_root, "acme", "pg").expect("rm pg"));
+        assert!(
+            !remove_persistent_volume_image_at_root(&vols_root, "acme", "pg")
+                .expect("rm pg again is false")
+        );
+        let legacy = vols_root.join("acme").join("legacy.ext4");
+        fs::write(&legacy, b"ext4").expect("write legacy");
+        assert!(
+            remove_persistent_volume_image_at_root(&vols_root, "acme", "legacy")
+                .expect("rm legacy")
+        );
+        let dir_obstacle = vols_root.join("acme").join("dirvol.img");
+        fs::create_dir_all(&dir_obstacle).expect("mkdir obstacle");
+        assert!(
+            remove_persistent_volume_image_at_root(&vols_root, "acme", "dirvol").is_err(),
+            "directory at .img path produces non-NotFound error"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

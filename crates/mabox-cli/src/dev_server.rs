@@ -107,6 +107,18 @@ impl fmt::Display for LocalStoreKind {
     }
 }
 
+/// Docker CLI context registration posture for `mabox dev --docker-sock`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DockerContextMode {
+    /// Do not touch `$DOCKER_CONFIG` (default for library callers / tests).
+    #[default]
+    Disabled,
+    /// Register the `mabox` Docker CLI context without changing `currentContext`.
+    Register,
+    /// Register the `mabox` Docker CLI context and set `"currentContext": "mabox"`.
+    RegisterAndUse,
+}
+
 /// Configuration for `mabox dev`.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
@@ -130,6 +142,10 @@ pub struct DevServerOptions {
     pub quiet: bool,
     pub auto_exit_idle_secs: Option<u64>,
     pub console_dir: Option<PathBuf>,
+    /// Optional opt-in Docker Engine API Unix-domain socket path (`~/.mabox/docker.sock`).
+    pub docker_sock: Option<PathBuf>,
+    /// Docker CLI context registration posture when `docker_sock` is active.
+    pub docker_context_mode: DockerContextMode,
 }
 
 /// Discovers a pre-built console bundle (`index.html`) from `MABOX_CONSOLE_DIR`,
@@ -189,6 +205,8 @@ impl DevServerOptions {
             quiet: false,
             auto_exit_idle_secs: None,
             console_dir: detect_local_console_dir(),
+            docker_sock: None,
+            docker_context_mode: DockerContextMode::Disabled,
         }
     }
 
@@ -528,13 +546,15 @@ pub struct RunningDevServer {
     pub concurrency: usize,
     pub advertised_cpu: u32,
     pub advertised_memory_mib: u64,
-    control_server: Arc<ControlServer>,
+    pub(crate) control_server: Arc<ControlServer>,
     pub private_mesh: Option<Arc<NodePrivateMeshManager>>,
     pub console_enabled: bool,
+    pub docker_sock: Option<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
     http_task: Option<tokio::task::JoinHandle<io::Result<()>>>,
     worker_task: Option<tokio::task::JoinHandle<()>>,
     ingress_task: Option<tokio::task::JoinHandle<()>>,
+    docker_shim: Option<crate::docker_api::DockerShimHandle>,
 }
 
 impl RunningDevServer {
@@ -544,6 +564,9 @@ impl RunningDevServer {
             mesh.shutdown();
         }
         let _ = self.shutdown_tx.send(true);
+        if let Some(shim) = self.docker_shim.take() {
+            shim.shutdown().await;
+        }
         if let Some(ingress_task) = self.ingress_task.take() {
             let _ = ingress_task.await;
         }
@@ -562,6 +585,7 @@ impl Drop for RunningDevServer {
             mesh.shutdown();
         }
         let _ = self.shutdown_tx.send(true);
+        drop(self.docker_shim.take());
         if let Some(ingress_task) = self.ingress_task.take() {
             ingress_task.abort();
         }
@@ -923,6 +947,25 @@ pub async fn start_dev_server(
         shutdown_rx.clone(),
     );
 
+    let docker_shim = if let Some(sock_path) = options.docker_sock.clone() {
+        let shim_state = Arc::new(crate::docker_api::DockerShimState::new(
+            Arc::clone(&server),
+            Arc::clone(&shards),
+            Arc::clone(&ingress_manager),
+            options.node_id.clone(),
+        ));
+        let handle =
+            crate::docker_api::spawn_docker_shim(sock_path, shim_state, shutdown_rx.clone())
+                .map_err(io::Error::other)?;
+        Some(handle)
+    } else {
+        None
+    };
+    let docker_sock = docker_shim.as_ref().map(|h| h.sock_path.clone());
+    if let Some(sock_path) = &docker_sock {
+        maybe_register_docker_context(sock_path, options.docker_context_mode, options.quiet);
+    }
+
     let http_server = Arc::clone(&server);
     let stdio_server = Arc::clone(&server);
     let stdio_shards = Arc::downgrade(&shards);
@@ -970,10 +1013,12 @@ pub async fn start_dev_server(
         control_server: server,
         private_mesh,
         console_enabled,
+        docker_sock,
         shutdown_tx,
         http_task: Some(http_task),
         worker_task: Some(worker_task),
         ingress_task: Some(ingress_task),
+        docker_shim,
     })
 }
 
@@ -1057,7 +1102,31 @@ fn managed_runtime_binary(runtime: &ManagedRuntime) -> Option<String> {
     }
 }
 
+#[cfg_attr(mutants, mutants::skip)]
+fn maybe_register_docker_context(sock_path: &Path, mode: DockerContextMode, quiet: bool) {
+    if mode != DockerContextMode::Disabled
+        && let Err(err) = crate::docker_api::register_docker_context(
+            sock_path,
+            mode == DockerContextMode::RegisterAndUse,
+        )
+        && !quiet
+    {
+        eprintln!("warning: failed registering Docker context `mabox`: {err}");
+    }
+}
+
+fn format_dev_banner_docker_line(sock: Option<&Path>) -> String {
+    match sock {
+        Some(sock) => format!(
+            "\n  docker_sock: unix://{}\n  docker_ctx:  docker context use mabox (or docker --context mabox ...)",
+            sock.display()
+        ),
+        None => String::new(),
+    }
+}
+
 /// Returns an error if startup fails.
+#[cfg_attr(mutants, mutants::skip)]
 pub async fn run_dev_foreground(
     options: DevServerOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1073,14 +1142,21 @@ pub async fn run_dev_foreground(
         } else {
             String::new()
         };
+        let domain_line = format!(
+            "\n  domains:     http://<name>.mabox.localhost:{}/",
+            running.addr.port()
+        );
+        let docker_line = format_dev_banner_docker_line(running.docker_sock.as_deref());
         let storage_mode_suffix = running
             .storage_mode
             .as_deref()
             .map_or_else(String::new, |mode| format!(" storage_mode={mode}"));
         eprintln!(
-            "mabox dev ready\n  endpoint:    http://{}{}\n  runtime:     {} (golden={} evict_on_pause={}{})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
+            "mabox dev ready\n  endpoint:    http://{}{}{}{}\n  runtime:     {} (golden={} evict_on_pause={}{})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
             running.addr,
             console_line,
+            domain_line,
+            docker_line,
             running.backend,
             golden_enabled,
             evict_enabled,
@@ -3083,5 +3159,36 @@ mod tests {
             tokio::net::TcpListener::bind(addr).await.is_ok(),
             "shutdown must release HTTP listener"
         );
+    }
+
+    #[tokio::test]
+    async fn dev_server_starts_docker_shim_and_formats_banner() {
+        assert_eq!(format_dev_banner_docker_line(None), "");
+        let line = format_dev_banner_docker_line(Some(Path::new("/tmp/mabox.sock")));
+        assert!(line.contains("unix:///tmp/mabox.sock"));
+        assert!(line.contains("docker context use mabox"));
+
+        #[cfg(unix)]
+        {
+            let dir = TempDir::new("dkr");
+            let sock = PathBuf::from(format!("/tmp/mb-dkr-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
+            let mut opts = DevServerOptions::local_defaults(
+                "127.0.0.1:0".to_owned(),
+                dir.0.clone(),
+                "local-docker-test".to_owned(),
+                RuntimeSelection::InMemory,
+                LocalStoreKind::Lsm,
+            );
+            opts.quiet = true;
+            opts.docker_sock = Some(sock.clone());
+            let running = start_dev_server(opts)
+                .await
+                .expect("start with docker sock");
+            assert_eq!(running.docker_sock.as_deref(), Some(sock.as_path()));
+            assert!(sock.exists(), "docker socket file should exist");
+            running.shutdown().await;
+            assert!(!sock.exists(), "shutdown must remove docker socket file");
+        }
     }
 }

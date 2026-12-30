@@ -370,6 +370,93 @@ const ops = await sb.client.listOperations({
 });
 ```
 
+## Stateful FaaS, Middleware Volumes, `mabox compose`, `Dockerfile` & Docker API Shim
+
+`mabox` runs stateful middleware (Postgres, Redis, MinIO) and multi-service stacks identically on laptops (`apple-vz`, `linux-ns`, `wsl`) and cloud KVM (`firecracker`):
+
+### Persistent Volumes & Scale-to-Zero OCI Services
+
+```bash
+# Manage persistent CoW volumes (ext4/xfs block disks on apple-vz & firecracker)
+mabox volume create pgdata --size-mib 2048
+mabox volume ls
+
+# Launch an OCI middleware service with persistent volume, port publishing, and idle autopause
+# Incoming TCP connections to 127.0.0.1:5432 auto-wake paused sandboxes transparently
+mabox create --id pg-dev \
+  --image postgres:16-alpine \
+  --service \
+  --env POSTGRES_PASSWORD=secret \
+  --volume pgdata:/var/lib/postgresql/data \
+  --publish 5432:5432 \
+  --autopause 60s
+
+# Inspect live supervised service logs or fork the entire stateful VM + volume in O(1) CoW
+mabox logs pg-dev
+mabox pause pg-dev
+mabox fork pg-dev --id pg-branch
+```
+
+### Zero-`sudo` `vsock` `PrivateMesh` & `mabox compose`
+
+Services in a compose stack share a host-managed `PrivateMesh` over `virtio-vsock` (`HOST_MESH_VSOCK_PORT = 1030`) with zero guest NIC and zero `sudo`, preserving memory snapshot portability across `pause` / `resume` / `fork`:
+
+```bash
+mabox compose -f compose.yaml up
+mabox compose ps
+mabox compose logs app
+mabox compose exec postgres psql -U postgres
+
+# Checkpoint or branch an entire multi-service stack (PrivateMesh + VMs + CoW volumes)
+mabox compose snapshot baseline
+mabox compose fork baseline --as experiment-1
+mabox compose down -v
+```
+
+### Native `Dockerfile` Builds (`mabox template build -f`)
+
+```bash
+# Default native zero-daemon frontend (works on macOS apple-vz & Linux without Docker/BuildKit)
+mabox template build my-app -f ./Dockerfile --context . --build-arg PY_VER=3.12
+
+# Optional isolated BuildKit runner VM on Linux Firecracker hosts
+mabox template build my-app -f ./Dockerfile --build-engine buildkit
+```
+
+### Opt-In Docker Engine API Shim (`~/.mabox/docker.sock`) & Zero-Config `*.mabox.localhost`
+
+`mabox dev` remains zero-config by default. Pass `--docker-sock` (or run `mabox docker-shim`) to expose a scoped Docker Engine API Unix socket and automatically register the `mabox` Docker CLI context (`--use-context` also sets it as the active context):
+
+```bash
+# Start local dev server with Docker Engine API socket & register `mabox` Docker context
+mabox docker-shim
+# Or make `mabox` your active Docker context immediately:
+# mabox docker-shim --use-context
+
+# Switch once with standard Docker CLI (no per-shell DOCKER_HOST needed)
+docker context use mabox
+
+# Standard Docker workflow: build, tag, run, attach/logs -f, pause/unpause, restart, prune
+docker build -t my-app:dev .
+docker run -d --name redis -p 6379:6379 -v redis-data:/data redis:7-alpine
+docker run --rm alpine:3.20 echo "hello from mabox"
+docker ps
+docker exec redis redis-cli ping
+docker logs -f redis
+docker pause redis && docker unpause redis   # backed by native mabox memory pause/resume
+docker restart redis
+docker stop redis && docker container prune
+
+# Zero-config local domains (RFC 6761, zero /etc/hosts, zero sudo, auto-wakes paused sandboxes)
+curl http://my-app.mabox.localhost:8080/
+curl http://8080-my-app.mabox.localhost:8080/
+
+# Mix Docker CLI with mabox-native O(1) CoW branching by Docker container name
+mabox fork redis --id redis-branch
+```
+
+Unsupported privileged or host-namespace options (`--privileged`, `--network=host`, `--pid=host`, `--cap-add`, `docker.sock` DinD bind mounts, Swarm, and `docker push`) fail closed with `501 Not Implemented`.
+
 
 
 

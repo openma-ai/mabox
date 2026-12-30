@@ -10167,4 +10167,13 @@ mod tests {
             "missing child_sandbox: {req}"
         );
     }
+
+    #[tokio::test]
+    async fn cmd_port_forward_requires_sandbox_and_port_mapping() {
+        let mut globals = GlobalOpts::from_env();
+        let err = cmd_port_forward(&mut globals, &[])
+            .await
+            .expect_err("missing sandbox arg must fail");
+        assert!(err.contains("mabox port-forward"));
+    }
 }

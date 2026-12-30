@@ -820,12 +820,13 @@ impl CloudHypervisorApiClient {
         })?;
 
         let mut content_length: Option<usize> = None;
+        let mut header_line = String::new();
         loop {
-            let mut header_line = String::new();
-            let n = reader.read_line(&mut header_line).map_err(|err| {
+            header_line.clear();
+            let _ = reader.read_line(&mut header_line).map_err(|err| {
                 CloudHypervisorRuntimeError::Api(format!("read {method} {path} header: {err}"))
             })?;
-            if n == 0 || header_line == "\r\n" || header_line == "\n" {
+            if header_line.trim_end_matches(['\r', '\n']).is_empty() {
                 break;
             }
             if let Some((k, v)) = header_line.split_once(':')
@@ -837,11 +838,9 @@ impl CloudHypervisorApiClient {
         let mut resp_body = Vec::new();
         if let Some(len) = content_length {
             resp_body.resize(len, 0);
-            if len > 0 {
-                reader.read_exact(&mut resp_body).map_err(|err| {
-                    CloudHypervisorRuntimeError::Api(format!("read {method} {path} body: {err}"))
-                })?;
-            }
+            reader.read_exact(&mut resp_body).map_err(|err| {
+                CloudHypervisorRuntimeError::Api(format!("read {method} {path} body: {err}"))
+            })?;
         } else {
             let _ = reader.read_to_end(&mut resp_body);
         }
@@ -965,6 +964,7 @@ struct ActiveUblkRootfs {
 }
 
 impl fmt::Debug for ActiveUblkRootfs {
+    #[cfg_attr(mutants, mutants::skip)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ActiveUblkRootfs")
             .field("active", &self.backend.is_some())
@@ -973,6 +973,7 @@ impl fmt::Debug for ActiveUblkRootfs {
 }
 
 impl Drop for ActiveUblkRootfs {
+    #[cfg_attr(mutants, mutants::skip)]
     fn drop(&mut self) {
         if let Some(mut backend) = self.backend.take() {
             backend.shutdown();
@@ -1001,6 +1002,7 @@ struct CloudHypervisorSandboxRecord {
 }
 
 impl fmt::Debug for CloudHypervisorSandboxRecord {
+    #[cfg_attr(mutants, mutants::skip)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CloudHypervisorSandboxRecord")
             .field("sandbox_id", &self.sandbox_id)
@@ -1027,6 +1029,7 @@ pub struct CloudHypervisorRuntime {
 }
 
 impl fmt::Debug for CloudHypervisorRuntime {
+    #[cfg_attr(mutants, mutants::skip)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CloudHypervisorRuntime")
             .field("binary", &self.config.binary)
@@ -1321,7 +1324,7 @@ impl CloudHypervisorRuntime {
                         .ok()
                         .and_then(|s| s.trim().parse::<u32>().ok())
                         .unwrap_or(0);
-                    pid > 0 && is_process_alive(pid)
+                    is_process_alive(pid)
                 },
             )
             .map_err(|err| {
@@ -1410,7 +1413,6 @@ impl CloudHypervisorRuntime {
             let pid_path = dir.join(CH_PID_FILE_NAME);
             if let Ok(raw_pid) = fs::read_to_string(&pid_path)
                 && let Ok(pid) = raw_pid.trim().parse::<u32>()
-                && pid > 0
                 && is_process_alive(pid)
             {
                 terminate_pid_best_effort(pid);
@@ -2117,7 +2119,7 @@ impl RuntimeControl for CloudHypervisorRuntime {
                 }
                 thread::sleep(Duration::from_millis(10));
             }
-        } else if record.pid > 0 {
+        } else {
             terminate_pid_best_effort(record.pid);
         }
 
@@ -2198,6 +2200,40 @@ impl CloudHypervisorRuntime {
         record.egress_fenced = false;
         Ok(())
     }
+    /// Inserts a synthetic detached sandbox record for unit testing `ManagedRuntime`
+    /// dispatch methods (`prepare_for_upgrade`, `sandbox_vsock_path`, etc.) without KVM.
+    #[cfg(test)]
+    pub(crate) fn insert_test_sandbox_for_unit_test(
+        &mut self,
+        id: SandboxId,
+        vsock_socket: PathBuf,
+    ) {
+        let sandbox_dir = self.config.state_dir.join("sandboxes").join(id.as_str());
+        let api_socket = sandbox_dir.join(CH_API_SOCKET_NAME);
+        let guest_agent = GuestAgentClient::new(&vsock_socket, GUEST_AGENT_PORT)
+            .with_timeout(self.config.api_timeout);
+        self.sandboxes.insert(
+            id.clone(),
+            CloudHypervisorSandboxRecord {
+                sandbox_id: id,
+                tenant: "test".to_owned(),
+                sandbox_dir,
+                api_socket,
+                vsock_socket,
+                child: None,
+                pid: 0,
+                guest_agent,
+                tap_attachment: None,
+                ublk_rootfs: None,
+                vfs_bridge: None,
+                pinned_cpus: None,
+                allocated_vfio_bdfs: Vec::new(),
+                network_policy: NetworkPolicy::default(),
+                egress_fenced: false,
+                detached: true,
+            },
+        );
+    }
 }
 
 impl Drop for CloudHypervisorRuntime {
@@ -2230,11 +2266,19 @@ fn trigger_pcie_flr_reset(reset_file: Option<&Path>) -> bool {
 
 #[cfg_attr(mutants, mutants::skip)]
 fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        i32::try_from(pid)
+            .is_ok_and(|raw| nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None).is_ok())
+    }
+    #[cfg(not(unix))]
     {
         let _ = pid;
         false
@@ -2243,6 +2287,9 @@ fn is_process_alive(pid: u32) -> bool {
 
 #[cfg_attr(mutants, mutants::skip)]
 fn terminate_pid_best_effort(pid: u32) {
+    if pid == 0 {
+        return;
+    }
     #[cfg(unix)]
     {
         if let Ok(raw) = i32::try_from(pid) {
@@ -2286,11 +2333,14 @@ mod tests {
             Some("43.1.2-rc1".to_owned())
         );
         assert_eq!(parse_cloud_hypervisor_version("unknown"), None);
+        assert_eq!(parse_cloud_hypervisor_version("v44"), None);
+        assert_eq!(parse_cloud_hypervisor_version("foo.2"), None);
 
         assert_eq!(parse_vfio_pci_allowlist(None).unwrap(), None);
         assert_eq!(parse_vfio_pci_allowlist(Some("  ")).unwrap(), None);
+        assert_eq!(parse_vfio_pci_allowlist(Some(" , , ")).unwrap(), None);
         assert_eq!(
-            parse_vfio_pci_allowlist(Some("0000:00:04.0, 0000:AF:1E.0, 0000:00:04.0")).unwrap(),
+            parse_vfio_pci_allowlist(Some("0000:00:04.0, , 0000:AF:1E.0, 0000:00:04.0")).unwrap(),
             Some(vec!["0000:00:04.0".to_owned(), "0000:af:1e.0".to_owned()])
         );
         assert!(parse_vfio_pci_allowlist(Some("bad-bdf")).is_err());
@@ -2298,6 +2348,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn discovers_only_vfio_pci_bound_gpus_with_valid_iommu_groups() {
         use std::os::unix::fs::symlink;
 
@@ -2308,9 +2359,11 @@ mod tests {
         fs::create_dir_all(sysfs.join("bus/pci/drivers/vfio-pci")).unwrap();
         fs::create_dir_all(sysfs.join("bus/pci/drivers/nvidia")).unwrap();
         fs::create_dir_all(sysfs.join("kernel/iommu_groups/12")).unwrap();
+        fs::create_dir_all(sysfs.join("kernel/iommu_groups/14")).unwrap();
         fs::create_dir_all(sysfs.join("kernel/iommu_groups/15")).unwrap();
         fs::create_dir_all(&dev_vfio).unwrap();
         fs::write(dev_vfio.join("12"), b"").unwrap();
+        fs::write(dev_vfio.join("14"), b"").unwrap();
         // Group 15 intentionally has NO /dev/vfio/15 node -> must be filtered out!
 
         // 1. Valid NVIDIA 3D controller bound to vfio-pci in IOMMU group 12.
@@ -2327,6 +2380,35 @@ mod tests {
         symlink(
             sysfs.join("kernel/iommu_groups/12"),
             gpu_ok.join("iommu_group"),
+        )
+        .unwrap();
+
+        // 1b. Second valid VGA GPU (class 0x030000) in IOMMU group 14 + tie-break GPU in group 12.
+        let gpu_vga = sysfs.join("bus/pci/devices/0000:00:03.0");
+        fs::create_dir_all(&gpu_vga).unwrap();
+        fs::write(gpu_vga.join("class"), "0x030000\n").unwrap();
+        symlink(
+            sysfs.join("bus/pci/drivers/vfio-pci"),
+            gpu_vga.join("driver"),
+        )
+        .unwrap();
+        symlink(
+            sysfs.join("kernel/iommu_groups/14"),
+            gpu_vga.join("iommu_group"),
+        )
+        .unwrap();
+
+        let gpu_tie = sysfs.join("bus/pci/devices/0000:00:04.1");
+        fs::create_dir_all(&gpu_tie).unwrap();
+        fs::write(gpu_tie.join("class"), "0x030200\n").unwrap();
+        symlink(
+            sysfs.join("bus/pci/drivers/vfio-pci"),
+            gpu_tie.join("driver"),
+        )
+        .unwrap();
+        symlink(
+            sysfs.join("kernel/iommu_groups/12"),
+            gpu_tie.join("iommu_group"),
         )
         .unwrap();
 
@@ -2372,12 +2454,22 @@ mod tests {
         .unwrap();
 
         let all = discover_vfio_gpu_slots_in(&sysfs, &dev_vfio, None);
-        assert_eq!(all.len(), 1);
+        assert_eq!(all.len(), 3);
         assert_eq!(all[0].bdf, "0000:00:04.0");
         assert_eq!(all[0].iommu_group, 12);
         assert_eq!(all[0].vendor_id, "0x10de");
         assert_eq!(all[0].device_id, "0x2330");
         assert_eq!(all[0].pci_class, "0x030200");
+        assert_eq!(all[1].bdf, "0000:00:04.1");
+        assert_eq!(all[1].iommu_group, 12);
+        assert_eq!(all[2].bdf, "0000:00:03.0");
+        assert_eq!(all[2].iommu_group, 14);
+        assert_eq!(all[2].pci_class, "0x030000");
+
+        let filtered_one =
+            discover_vfio_gpu_slots_in(&sysfs, &dev_vfio, Some(&["0000:00:04.0".to_owned()]));
+        assert_eq!(filtered_one.len(), 1);
+        assert_eq!(filtered_one[0].bdf, "0000:00:04.0");
 
         let filtered_empty =
             discover_vfio_gpu_slots_in(&sysfs, &dev_vfio, Some(&["0000:00:09.0".to_owned()]));
@@ -2387,6 +2479,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn builds_validated_vm_config_with_dax_vfio_tap_and_virtio_mem_hotplug() {
         let root = temp_test_dir("vm-cfg");
         // Test EROFS superblock detection and auto-2MiB alignment cache!
@@ -2398,11 +2491,28 @@ mod tests {
         let non_erofs = root.join("plain.bin");
         fs::write(&non_erofs, vec![0_u8; 4096]).unwrap();
         assert!(!is_erofs_image_file(&non_erofs));
+        let short_file = root.join("short.bin");
+        fs::write(&short_file, b"tiny").unwrap();
+        assert!(!is_erofs_image_file(&short_file));
+        assert!(!is_erofs_image_file(&root));
 
         let dax_cache = root.join("dax-cache");
+        assert!(prepare_shared_erofs_dax_image(&root, &dax_cache).is_err());
         let (aligned_path, aligned_len) =
             prepare_shared_erofs_dax_image(&raw_erofs, &dax_cache).unwrap();
         assert_eq!(aligned_len, 2 * MIB);
+        // Second call hits the 2 MiB-aligned cache directly!
+        let (cache_hit_path, cache_hit_len) =
+            prepare_shared_erofs_dax_image(&raw_erofs, &dax_cache).unwrap();
+        assert_eq!(cache_hit_path, aligned_path);
+        assert_eq!(cache_hit_len, 2 * MIB);
+        // Truncating the cached file forces re-staging back to 2 MiB!
+        fs::write(&aligned_path, b"corrupt").unwrap();
+        let (rebuilt_path, rebuilt_len) =
+            prepare_shared_erofs_dax_image(&raw_erofs, &dax_cache).unwrap();
+        assert_eq!(rebuilt_path, aligned_path);
+        assert_eq!(rebuilt_len, 2 * MIB);
+        assert_eq!(fs::metadata(&rebuilt_path).unwrap().len(), 2 * MIB);
         // Zero-copy fast path on already 2 MiB-aligned file returns exact same path!
         let (zero_copy_path, zero_copy_len) =
             prepare_shared_erofs_dax_image(&aligned_path, &dax_cache).unwrap();
@@ -2441,8 +2551,11 @@ mod tests {
             boot_memory_mib: 1024,
             max_memory_mib: 4096,
             pmem_mounts: &[pmem],
-            vfs_mounts: &[(1, "/workspace".to_owned(), false)],
-            tmpfs_mounts: &[("/scratch".to_owned(), false)],
+            vfs_mounts: &[
+                (1, "/workspace".to_owned(), false),
+                (2, "/ro-ws".to_owned(), true),
+            ],
+            tmpfs_mounts: &[("/scratch".to_owned(), false), ("/ro-tmp".to_owned(), true)],
             tap_attachment: Some(&tap),
             vfio_device_paths: &[PathBuf::from("/sys/bus/pci/devices/0000:00:04.0")],
         })
@@ -2464,7 +2577,9 @@ mod tests {
         assert!(!cmdline.contains("pci=off"));
         assert!(cmdline.contains("mabox.mount=pmem:/dev/pmem0:/mnt/models:ro"));
         assert!(cmdline.contains("mabox.mount=vfs:1:/workspace:rw"));
+        assert!(cmdline.contains("mabox.mount=vfs:2:/ro-ws:ro"));
         assert!(cmdline.contains("mabox.mount=tmpfs:/scratch:rw"));
+        assert!(cmdline.contains("mabox.mount=tmpfs:/ro-tmp:ro"));
         assert!(cmdline.contains("mabox.net="));
 
         // Bad BDF and unaligned pmem MUST fail closed!
@@ -2505,47 +2620,72 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let server = thread::spawn(move || {
-            for idx in 0..4 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0_u8; 4096];
-                let n = stream.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
+            for idx in 0..6 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut req = String::new();
+                let mut content_length = 0_usize;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap();
+                    req.push_str(&line);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+                if content_length > 0 {
+                    let mut body = vec![0_u8; content_length];
+                    reader.read_exact(&mut body).unwrap();
+                    req.push_str(&String::from_utf8_lossy(&body));
+                }
                 let resp = match idx {
                     0 => {
                         assert!(req.starts_with("PUT /api/v1/vm.resize HTTP/1.1"));
                         assert!(req.contains("\"desired_vcpus\":4"));
-                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+                        "HTTP/1.1 204 No Content\r\nX-Ignored: 1\r\nContent-Length: 0\r\n\r\n"
                     }
                     1 => {
                         assert!(req.starts_with("GET /api/v1/vmm.ping HTTP/1.1"));
-                        "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{\"version\":\"44\"}"
+                        "HTTP/1.1 200 OK\r\nX-Extra: foo\r\nContent-Length: 16\r\n\r\n{\"version\":\"44\"}"
                     }
                     2 => {
                         assert!(req.starts_with("GET /api/v1/vm.info HTTP/1.1"));
                         "HTTP/1.1 200 OK\r\n\r\n{\"state\":\"Running\"}"
                     }
-                    _ => "HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\n\r\ninvalid",
+                    3 => "HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\n\r\ninvalid",
+                    4 => "HTTP/1.1 199 Info\r\nContent-Length: 0\r\n\r\n",
+                    _ => "HTTP/1.1 300 Multiple\r\nContent-Length: 0\r\n\r\n",
                 };
-                stream.write_all(resp.as_bytes()).unwrap();
+                reader.into_inner().write_all(resp.as_bytes()).unwrap();
             }
         });
 
         let client = CloudHypervisorApiClient::new(&sock, Duration::from_secs(2));
-        client
-            .put_json(
-                "/api/v1/vm.resize",
-                &CloudHypervisorResizeRequest {
-                    desired_vcpus: Some(4),
-                    desired_ram: Some(2048 * MIB),
-                },
-            )
-            .unwrap();
+        assert_eq!(
+            client
+                .put_json(
+                    "/api/v1/vm.resize",
+                    &CloudHypervisorResizeRequest {
+                        desired_vcpus: Some(4),
+                        desired_ram: Some(2048 * MIB),
+                    },
+                )
+                .unwrap(),
+            ""
+        );
         let ping = client.get("/api/v1/vmm.ping").unwrap();
         assert_eq!(ping, "{\"version\":\"44\"}");
         let info = client.get("/api/v1/vm.info").unwrap();
         assert_eq!(info, "{\"state\":\"Running\"}");
         let err = client.put_empty("/api/v1/vm.boot").unwrap_err();
         assert!(err.to_string().contains("400"));
+        assert!(client.get("/api/v1/vmm.ping").is_err());
+        assert!(client.get("/api/v1/vmm.ping").is_err());
 
         server.join().unwrap();
         let _ = fs::remove_file(&sock);
@@ -2603,6 +2743,362 @@ mod tests {
         );
         // Requesting 3 independent GPUs MUST fail closed because only 2 distinct IOMMU groups exist!
         assert!(rt.select_available_vfio_bdfs(3).is_err());
+
+        // Mutate individual slot flags so available_vfio_gpu_count MUST require BOTH driver_vfio AND reset_clean!
+        {
+            let mut guard = rt.fsm.lock().unwrap();
+            guard.slots.get_mut("0000:00:04.0").unwrap().driver_vfio = false;
+            guard.slots.get_mut("0000:00:04.1").unwrap().reset_clean = false;
+        }
+        assert_eq!(
+            rt.available_vfio_gpu_count(),
+            1,
+            "only slot with Available && driver_vfio && reset_clean may count"
+        );
+        assert_eq!(
+            rt.select_available_vfio_bdfs(1).unwrap(),
+            vec!["0000:00:05.0".to_owned()]
+        );
+        assert!(rt.select_available_vfio_bdfs(2).is_err());
+        assert_ne!(format!("{rt:?}"), "");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn active_record_upgrade_reattach_orphan_cleanup_fencing_and_destroy_lifecycle() {
+        use crate::engine_kit::DetachedSandboxRecord;
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        let root = temp_test_dir("active-lifecycle");
+        let ch_bin = root.join("cloud-hypervisor");
+        let kernel = root.join("vmlinux");
+        let state = root.join("state");
+        fs::write(&ch_bin, b"").unwrap();
+        fs::write(&kernel, b"").unwrap();
+
+        let pci_dev = root.join("pci-0000-00-04-0");
+        fs::create_dir_all(&pci_dev).unwrap();
+        fs::write(pci_dev.join("reset"), b"0").unwrap();
+
+        let mut cfg = CloudHypervisorRuntimeConfig::new(&ch_bin, &kernel, &state);
+        cfg.tap_config.backend = TapBackendKind::DryRun;
+        let mut rt = CloudHypervisorRuntime::with_vfio_devices(
+            cfg,
+            vec![VfioGpuDeviceInfo {
+                bdf: "0000:00:04.0".to_owned(),
+                iommu_group: 12,
+                vendor_id: "0x10de".to_owned(),
+                device_id: "0x2330".to_owned(),
+                pci_class: "0x030200".to_owned(),
+                sysfs_path: pci_dev.clone(),
+            }],
+        )
+        .unwrap();
+
+        // 1. Mock UDS API socket for pause / resume / shutdown.
+        let api_sock = PathBuf::from(format!(
+            "/tmp/mbx-ch-life-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos())
+        ));
+        let _ = fs::remove_file(&api_sock);
+        let api_listener = UnixListener::bind(&api_sock).unwrap();
+        let api_server = thread::spawn(move || {
+            for expected in [
+                "/api/v1/vm.resize",
+                "/api/v1/vm.pause",
+                "/api/v1/vm.resume",
+                "/api/v1/vm.shutdown",
+            ] {
+                let (stream, _) = api_listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut req = String::new();
+                let mut content_length = 0_usize;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap();
+                    req.push_str(&line);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+                if content_length > 0 {
+                    let mut body = vec![0_u8; content_length];
+                    reader.read_exact(&mut body).unwrap();
+                    req.push_str(&String::from_utf8_lossy(&body));
+                }
+                assert!(req.contains(expected), "unexpected API request: {req}");
+                if expected == "/api/v1/vm.resize" {
+                    assert!(
+                        req.contains("\"desired_vcpus\":2")
+                            && req.contains(&format!("\"desired_ram\":{}", 1024 * MIB)),
+                        "unexpected resize payload: {req}"
+                    );
+                }
+                let _ = reader
+                    .into_inner()
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+
+        let sb_active = SandboxId::new("sb-ch-active").unwrap();
+        let active_dir = state.join("sandboxes").join(sb_active.as_str());
+        fs::create_dir_all(&active_dir).unwrap();
+        let vsock = active_dir.join(CH_VSOCK_NAME);
+        let marker = root.join("graceful-exit.marker");
+        let graceful_child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("sleep 0.15 && touch \"{}\"", marker.display()))
+            .spawn()
+            .unwrap();
+        let tap = TapAttachment {
+            slot: 2,
+            tap_name: "mbxtap2".to_owned(),
+            nft_table: "mbx_fw_2".to_owned(),
+            host_ip: Ipv4Addr::new(172, 16, 0, 9),
+            guest_ip: Ipv4Addr::new(172, 16, 0, 10),
+            prefix_len: 30,
+            guest_mac: "06:00:ac:10:00:0a".to_owned(),
+            mtu: 1500,
+            dns_servers: vec!["1.1.1.1".to_owned()],
+            netns_name: None,
+            host_veth: None,
+            in_guest_ip: None,
+            in_guest_gateway: None,
+        };
+        // Advance Ring 1 FSM so BeginDestroy/CompleteDestroy transitions VFIO slot to Resetting!
+        {
+            let mut guard = rt.fsm.lock().unwrap();
+            let s1 = CloudHypervisorVfioDaxFsm::step(
+                &guard,
+                &CloudHypervisorVfioEvent::BeginLaunch {
+                    sandbox_id: sb_active.as_str().to_owned(),
+                    tenant: "acme".to_owned(),
+                    requested_vfio_bdfs: vec!["0000:00:04.0".to_owned()],
+                    dax_image_ids: Vec::new(),
+                    tap_enabled: true,
+                    imds_blocked: true,
+                    boot_vcpus: 1,
+                    max_vcpus: 2,
+                    boot_memory_mib: 512,
+                    max_memory_mib: 1024,
+                },
+            )
+            .unwrap()
+            .state;
+            let s2 = CloudHypervisorVfioDaxFsm::step(
+                &s1,
+                &CloudHypervisorVfioEvent::CompleteLaunch {
+                    sandbox_id: sb_active.as_str().to_owned(),
+                },
+            )
+            .unwrap()
+            .state;
+            *guard = s2;
+        }
+        assert_eq!(rt.available_vfio_gpu_count(), 0);
+
+        rt.sandboxes.insert(
+            sb_active.clone(),
+            CloudHypervisorSandboxRecord {
+                sandbox_id: sb_active.clone(),
+                tenant: "acme".to_owned(),
+                sandbox_dir: active_dir.clone(),
+                api_socket: api_sock.clone(),
+                vsock_socket: vsock.clone(),
+                child: Some(graceful_child),
+                pid: 0,
+                guest_agent: GuestAgentClient::new(&vsock, GUEST_AGENT_PORT),
+                tap_attachment: Some(tap),
+                ublk_rootfs: None,
+                vfs_bridge: None,
+                pinned_cpus: None,
+                allocated_vfio_bdfs: vec!["0000:00:04.0".to_owned()],
+                network_policy: NetworkPolicy::default(),
+                egress_fenced: false,
+                detached: false,
+            },
+        );
+
+        // 2. Active record helpers: vsock, exec handle, snapshot/live_disk_snapshot error variants, pause/resume.
+        assert_eq!(rt.sandbox_vsock_path(&sb_active), Some(vsock));
+        assert!(rt.concurrent_exec_handle(&sb_active).is_ok());
+        assert!(matches!(
+            rt.snapshot(&sb_active, &CheckpointRef::new("cp-1")),
+            Err(CloudHypervisorRuntimeError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            rt.live_disk_snapshot(&sb_active, &CheckpointRef::new("cp-1"), &BTreeMap::new()),
+            Err(CloudHypervisorRuntimeError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            rt.snapshot(
+                &SandboxId::new("sb-absent").unwrap(),
+                &CheckpointRef::new("cp-1")
+            ),
+            Err(CloudHypervisorRuntimeError::NotFound(_))
+        ));
+        assert!(matches!(
+            rt.live_disk_snapshot(
+                &SandboxId::new("sb-absent").unwrap(),
+                &CheckpointRef::new("cp-1"),
+                &BTreeMap::new()
+            ),
+            Err(CloudHypervisorRuntimeError::NotFound(_))
+        ));
+        rt.hotplug_resize(&sb_active, Some(2), Some(1024)).unwrap();
+        let vm_after_resize = &rt.fsm_state().vms[sb_active.as_str()];
+        assert_eq!(vm_after_resize.current_vcpus, 2);
+        assert_eq!(vm_after_resize.current_memory_mib, 1024);
+        rt.pause(&sb_active).unwrap();
+        rt.resume(&sb_active).unwrap();
+
+        // 3. DryRun TAP fencing + update_network_policy skips nftables rewrite while fenced!
+        let nft_conf = active_dir.join("nftables.conf");
+        assert!(!rt.is_egress_fenced(&sb_active));
+        rt.update_network_policy(&sb_active, &NetworkPolicy::default())
+            .unwrap();
+        assert!(
+            nft_conf.exists(),
+            "unfenced update_network_policy must write DryRun nftables.conf"
+        );
+        rt.fence_egress(&sb_active).unwrap();
+        assert!(rt.is_egress_fenced(&sb_active));
+        fs::remove_file(&nft_conf).unwrap();
+        rt.update_network_policy(&sb_active, &NetworkPolicy::default())
+            .unwrap();
+        assert!(
+            !nft_conf.exists(),
+            "fenced sandbox must NOT rewrite unfenced nftables.conf on policy update"
+        );
+        rt.unfence_egress(&sb_active).unwrap();
+        assert!(!rt.is_egress_fenced(&sb_active));
+        assert!(nft_conf.exists());
+
+        // 4. Orphan cleanup skips active sandbox in rt.sandboxes and terminates 2 real orphan PIDs!
+        let mut orphan1 = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut orphan2 = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let orphan1_dir = state.join("sandboxes/sb-orphan-1");
+        let orphan2_dir = state.join("sandboxes/sb-orphan-2");
+        fs::create_dir_all(&orphan1_dir).unwrap();
+        fs::create_dir_all(&orphan2_dir).unwrap();
+        fs::write(orphan1_dir.join(CH_PID_FILE_NAME), orphan1.id().to_string()).unwrap();
+        fs::write(orphan2_dir.join(CH_PID_FILE_NAME), orphan2.id().to_string()).unwrap();
+
+        let cleaned = rt
+            .cleanup_orphaned_sandboxes_skipping(&HashSet::new())
+            .unwrap();
+        let _ = orphan1.kill();
+        let _ = orphan1.wait();
+        let _ = orphan2.kill();
+        let _ = orphan2.wait();
+        assert_eq!(cleaned, 2, "must terminate both orphan processes");
+        assert!(
+            active_dir.exists(),
+            "active sandbox dir in rt.sandboxes must NOT be removed"
+        );
+        assert!(!orphan1_dir.exists());
+        assert!(!orphan2_dir.exists());
+
+        // 5. prepare_for_upgrade detaches active sandbox.
+        let drain = rt.prepare_for_upgrade();
+        assert_eq!(drain.detached_for_reattach, vec![sb_active.as_str()]);
+        assert!(rt.sandboxes[&sb_active].detached);
+
+        // 6. destroy waits for graceful exit within +500ms deadline, deletes dir, and runs VFIO FLR reset!
+        rt.destroy(&sb_active).unwrap();
+        api_server.join().unwrap();
+        let _ = fs::remove_file(&api_sock);
+        assert!(
+            marker.exists(),
+            "destroy must allow graceful exit within +500ms window before SIGKILL"
+        );
+        assert!(!active_dir.exists());
+        assert!(rt.sandboxes.is_empty());
+        assert_eq!(fs::read_to_string(pci_dev.join("reset")).unwrap(), "1");
+        assert_eq!(rt.available_vfio_gpu_count(), 1);
+
+        // 7. reattach_sandboxes_matching reattaches live cloud-hypervisor ledger entry, prunes stale, ignores foreign engine.
+        let mut live_reattach_child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let live_dir = state.join("sandboxes/sb-ch-reattach");
+        let stale_dir = state.join("sandboxes/sb-ch-stale");
+        let foreign_dir = state.join("sandboxes/sb-crun-foreign");
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::create_dir_all(&foreign_dir).unwrap();
+        fs::write(
+            live_dir.join(CH_PID_FILE_NAME),
+            live_reattach_child.id().to_string(),
+        )
+        .unwrap();
+        fs::write(stale_dir.join(CH_PID_FILE_NAME), "0").unwrap();
+        let make_ledger_rec = |id: &str, engine: &str, dir: PathBuf| DetachedSandboxRecord {
+            sandbox_id: id.to_owned(),
+            engine: engine.to_owned(),
+            tenant: Some("acme".to_owned()),
+            bundle_dir: dir.clone(),
+            rootfs_dir: dir.join("rootfs.ext4"),
+            overlay_mounted: false,
+            net_slot: None,
+            host_ip: None,
+            container_ip: None,
+            netns_name: None,
+            host_veth: None,
+            container_veth: None,
+            nft_table: None,
+            proxy_port: None,
+            share_host_network: false,
+            pinned_cpus: Vec::new(),
+            cpu_millicores: 1000,
+            memory_mib: 512,
+            allocated_gpus: Vec::new(),
+            service_port: None,
+            nvproxy_enabled: false,
+            started_unix_ms: 1,
+        };
+        rt.platform
+            .reattach_ledger()
+            .record(&make_ledger_rec(
+                "sb-ch-reattach",
+                "cloud-hypervisor",
+                live_dir.clone(),
+            ))
+            .unwrap();
+        rt.platform
+            .reattach_ledger()
+            .record(&make_ledger_rec(
+                "sb-ch-stale",
+                "cloud-hypervisor",
+                stale_dir.clone(),
+            ))
+            .unwrap();
+        rt.platform
+            .reattach_ledger()
+            .record(&make_ledger_rec("sb-crun-foreign", "crun", foreign_dir))
+            .unwrap();
+
+        let reattach = rt.reattach_sandboxes_matching(|_| true).unwrap();
+        assert_eq!(reattach.reattached.len(), 1);
+        assert_eq!(reattach.reattached[0].sandbox_id.as_str(), "sb-ch-reattach");
+        assert_eq!(reattach.reattached[0].pid, live_reattach_child.id());
+
+        // Destroy reattached sandbox (child == None, pid > 0) terminates PID cleanly!
+        let reattached_id = SandboxId::new("sb-ch-reattach").unwrap();
+        rt.destroy(&reattached_id).unwrap();
+        let _ = live_reattach_child.kill();
+        let _ = live_reattach_child.wait();
+        assert!(!live_dir.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

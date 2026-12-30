@@ -4487,6 +4487,11 @@ Pages occupied by compressor:                 200000.
         vz_managed
             .launch(&mac_id, &mac_spec)
             .expect("launch mock macos vz");
+        assert_eq!(
+            vz_managed.vz_checkpoints_root(),
+            Some(vz_root.join("work").join("checkpoints"))
+        );
+        assert!(vz_managed.sandbox_vsock_path(&mac_id).is_some());
         let mac_handle = vz_managed
             .concurrent_exec_handle(&mac_id)
             .expect("vz exec_handle")
@@ -4496,7 +4501,41 @@ Pages occupied by compressor:                 200000.
             "macOS AppleVz handle with slot lease MUST NOT be cacheable"
         );
         drop(mac_handle);
+        // Launch 2 more macOS VMs (exceeding APPLE_MAX_CONCURRENT_MACOS_VMS = 2) so `mac_id`
+        // is LRU-evicted and `ensure_slot_resident(&mac_id)` swaps it back in -> Ok(true)!
+        let mac_id_2 = SandboxId::new("sb-mac-slot-2").expect("id");
+        let mac_id_3 = SandboxId::new("sb-mac-slot-3").expect("id");
+        vz_managed
+            .launch(&mac_id_2, &mac_spec)
+            .expect("launch mock macos vz 2");
+        vz_managed
+            .launch(&mac_id_3, &mac_spec)
+            .expect("launch mock macos vz 3");
+        assert!(
+            vz_managed
+                .ensure_slot_resident(&mac_id)
+                .expect("ensure_slot_resident swap-in"),
+            "LRU-evicted macOS VM must swap back in via ensure_slot_resident -> Ok(true)"
+        );
         vz_managed.destroy(&mac_id).expect("destroy mock macos vz");
+        vz_managed
+            .destroy(&mac_id_2)
+            .expect("destroy mock macos vz 2");
+        vz_managed
+            .destroy(&mac_id_3)
+            .expect("destroy mock macos vz 3");
+
+        // Exercise AppleVz::prewarm_golden returning Err (non-default) when helper is absent.
+        let mut vz_golden_cfg = crate::AppleVzRuntimeConfig::new(
+            vz_root.join("work-golden"),
+            &dummy_kernel,
+            &dummy_rootfs,
+        );
+        vz_golden_cfg.golden_snapshots = true;
+        vz_golden_cfg.helper_bin = Some(vz_root.join("missing-vz-helper"));
+        let mut vz_golden =
+            ManagedRuntime::AppleVz(Box::new(crate::AppleVzRuntime::new(vz_golden_cfg)));
+        assert!(vz_golden.prewarm_golden(1, 256).is_err());
 
         // 2. ManagedRuntime::LinuxNamespace covers ConcurrentExecHandle::{is_cacheable, signal_exec,
         //    archive_upload}, reclaim_stale_orphan_sandbox_dirs, local_pipe_exec_spec, copy_host_file.
@@ -4540,6 +4579,13 @@ Pages occupied by compressor:                 200000.
             renewal_window: Duration::from_secs(30),
         };
         lns_managed.launch(&lns_id, &lns_spec).expect("launch lns");
+        assert!(lns_managed.sandbox_rootfs_dir(&lns_id).is_some());
+        assert!(
+            lns_managed
+                .remove_checkpoint("sb-lns-rt", "cp-none")
+                .expect("lns remove_checkpoint")
+                .is_some()
+        );
         let lns_handle = lns_managed
             .concurrent_exec_handle(&lns_id)
             .expect("lns exec_handle")
@@ -5068,6 +5114,39 @@ Pages occupied by compressor:                 200000.
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[derive(Debug)]
+    struct BlockingObjectStore {
+        gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl mabox_storage::ObjectStore for BlockingObjectStore {
+        fn put(
+            &self,
+            _key: &str,
+            source: &std::path::Path,
+        ) -> Result<u64, mabox_storage::StorageError> {
+            let (lock, cv) = &*self.gate;
+            let mut open = lock.lock().expect("lock gate");
+            while !*open {
+                open = cv.wait(open).expect("wait gate");
+            }
+            Ok(std::fs::metadata(source).map_or(0, |m| m.len()))
+        }
+        fn get(
+            &self,
+            _key: &str,
+            _destination: &std::path::Path,
+        ) -> Result<u64, mabox_storage::StorageError> {
+            Err(mabox_storage::StorageError::Backend("none".into()))
+        }
+        fn delete(&self, _key: &str) -> Result<(), mabox_storage::StorageError> {
+            Ok(())
+        }
+        fn list(&self, _prefix: &str) -> Result<Vec<String>, mabox_storage::StorageError> {
+            Ok(Vec::new())
+        }
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn cloud_hypervisor_selection_capabilities_and_managed_dispatch_issue_107() {
@@ -5189,7 +5268,10 @@ Pages occupied by compressor:                 200000.
         assert_eq!(managed.backend_kind(), RuntimeBackendKind::CloudHypervisor);
         assert!(managed.shared_storage().is_some());
         assert!(managed.shared_layer_store().is_some());
-        assert!(managed.storage_root().is_some());
+        assert_eq!(
+            managed.storage_root(),
+            Some(dir.join("ch-state").join("storage"))
+        );
         assert_eq!(managed.cleanup_orphans().expect("cleanup"), 0);
         assert_eq!(
             managed
@@ -5361,6 +5443,207 @@ Pages occupied by compressor:                 200000.
             );
             assert!(resolved.overcommit.cpu_ratio >= 1.0);
         }
+
+        // Exercise non-default outcomes on ManagedRuntime dispatchers touched by CloudHypervisor
+        // variant addition so dynamic mutation tests verify every arm cleanly:
+        // 1. CloudHypervisor: prepare_for_upgrade, sandbox_vsock_path, cleanup_orphans_skipping_with_slots.
+        let ch_test_id = SandboxId::new("sb-ch-rt-test").expect("id");
+        let ch_vsock = dir.join("ch-state/sandboxes/sb-ch-rt-test/guest.vsock");
+        if let ManagedRuntime::CloudHypervisor(ref mut inner) = managed {
+            inner.insert_test_sandbox_for_unit_test(ch_test_id.clone(), ch_vsock.clone());
+        }
+        assert_eq!(
+            managed.sandbox_vsock_path(&ch_test_id),
+            Some(ch_vsock.clone())
+        );
+        assert_eq!(
+            managed.prepare_for_upgrade().detached_for_reattach,
+            vec!["sb-ch-rt-test"]
+        );
+        #[cfg(unix)]
+        {
+            let mut orphan = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn orphan sleep");
+            let orphan_dir = dir.join("ch-state/sandboxes/sb-ch-rt-orphan");
+            std::fs::create_dir_all(&orphan_dir).expect("mkdir orphan");
+            std::fs::write(
+                orphan_dir.join("cloud-hypervisor.pid"),
+                orphan.id().to_string(),
+            )
+            .expect("write pid");
+            let cleaned = managed
+                .cleanup_orphans_skipping_with_slots(
+                    &HashSet::new(),
+                    &std::collections::BTreeSet::new(),
+                )
+                .expect("cleanup orphan");
+            let _ = orphan.kill();
+            let _ = orphan.wait();
+            assert_eq!(cleaned, 1);
+        }
+
+        // 2. InMemory: update_sandbox_fence_metadata updates sandbox_policy labels.
+        let mut in_mem = ManagedRuntime::InMemory(Box::default());
+        let mem_id = SandboxId::new("sb-mem-fence").expect("id");
+        in_mem.launch(&mem_id, &spec).expect("launch in_mem");
+        in_mem.update_sandbox_fence_metadata(&mem_id, 7, 99);
+        let mem_pol = in_mem.sandbox_policy(&mem_id).expect("mem policy");
+        assert_eq!(
+            mem_pol.labels.get("mabox.generation").map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(
+            mem_pol.labels.get("mabox.fence_token").map(String::as_str),
+            Some("99")
+        );
+
+        // 3. Crun reattach: sandbox_memory_limit_bytes + sandbox_rootfs_dir (non-None).
+        #[cfg(unix)]
+        {
+            let fake_crun = dir.join("fake-crun.sh");
+            crate::test_script_util::write_executable_test_script(
+                &fake_crun,
+                "#!/bin/sh\nif [ \"$1\" = \"--root\" ]; then shift 2; fi\nif [ \"$1\" = \"state\" ]; then echo '{\"status\":\"running\",\"pid\":12345}'; fi\nexit 0\n",
+            );
+            let mut crun_cfg =
+                crate::CrunRuntimeConfig::new(dir.join("crun-base"), dir.join("crun-rt"))
+                    .with_overlayfs(false);
+            crun_cfg.crun_bin = fake_crun;
+            crun_cfg.network_backend = crate::CrunNetworkBackend::DryRun;
+            let crun_rt = crate::CrunRuntime::new(crun_cfg).expect("crun rt");
+            let crun_rootfs = dir.join("crun-rt/sandboxes/sb-crun-mem/rootfs");
+            std::fs::create_dir_all(&crun_rootfs).expect("mkdir crun rootfs");
+            crun_rt
+                .shared_platform()
+                .reattach_ledger()
+                .record(&crate::engine_kit::DetachedSandboxRecord {
+                    sandbox_id: "sb-crun-mem".to_owned(),
+                    engine: "crun".to_owned(),
+                    tenant: Some("acme".to_owned()),
+                    bundle_dir: dir.join("crun-rt/sandboxes/sb-crun-mem"),
+                    rootfs_dir: crun_rootfs.clone(),
+                    overlay_mounted: false,
+                    net_slot: None,
+                    host_ip: None,
+                    container_ip: None,
+                    netns_name: None,
+                    host_veth: None,
+                    container_veth: None,
+                    nft_table: None,
+                    proxy_port: None,
+                    share_host_network: false,
+                    pinned_cpus: Vec::new(),
+                    cpu_millicores: 1000,
+                    memory_mib: 512,
+                    allocated_gpus: Vec::new(),
+                    service_port: None,
+                    nvproxy_enabled: false,
+                    started_unix_ms: 1,
+                })
+                .expect("record crun ledger");
+            let mut crun_managed = ManagedRuntime::Crun(Box::new(crun_rt));
+            let rep = crun_managed.reattach_sandboxes().expect("crun reattach");
+            assert_eq!(rep.reattached.len(), 1);
+            let crun_sb = SandboxId::new("sb-crun-mem").expect("id");
+            assert_eq!(
+                crun_managed.sandbox_memory_limit_bytes(&crun_sb),
+                Some(512 * 1024 * 1024)
+            );
+            assert_eq!(crun_managed.sandbox_rootfs_dir(&crun_sb), Some(crun_rootfs));
+            let _ = crun_managed.prepare_for_upgrade();
+        }
+
+        // 4. Firecracker: host_compat_class_id, active_tap_slots, take_last_checkpoint_upload_pending,
+        //    run_remote_gc_with_authoritative_live_set, remove_checkpoint, wait_for_pending_uploads.
+        let mut tap_cfg = crate::TapNetworkConfig {
+            enabled: true,
+            backend: crate::TapBackendKind::DryRun,
+            ..crate::TapNetworkConfig::default()
+        };
+        tap_cfg.pool.enabled = true;
+        tap_cfg.pool.new_slots_target = 1;
+        let tap_pool = crate::TapSlotPool::new(tap_cfg).expect("dry-run tap pool");
+        let wait_pool = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tap_pool.active_slot_ids().is_empty() && std::time::Instant::now() < wait_pool {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let blocking_backend: std::sync::Arc<dyn mabox_storage::ArtifactBackend> =
+            std::sync::Arc::new(mabox_storage::ObjectArtifactBackend::new(
+                BlockingObjectStore {
+                    gate: std::sync::Arc::clone(&gate),
+                },
+            ));
+        let blocking_store = mabox_storage::LayerStore::with_backend(
+            dir.join("fc-block-store"),
+            mabox_storage::LayerStoreConfig::default(),
+            blocking_backend,
+        );
+        let blob_src = dir.join("blob.bin");
+        std::fs::write(&blob_src, b"pending-upload-blob").expect("write blob");
+        let blob_ref = blocking_store
+            .put_file_local_only(&blob_src)
+            .expect("put local blob");
+        let uploader = mabox_storage::CheckpointUploadManager::new(
+            blocking_store.clone(),
+            mabox_storage::CheckpointUploadConfig::default(),
+        );
+        uploader
+            .enqueue_raw_blob("sb-up", "pack-1", &blob_ref.digest, blob_ref.bytes)
+            .expect("enqueue raw blob");
+
+        let mut fc_rt = crate::FirecrackerRuntime::new_with_shared_resources(
+            crate::FirecrackerRuntimeConfig::new(
+                dir.join("fc"),
+                dir.join("vmlinux"),
+                dir.join("fc-state"),
+            ),
+            blocking_store,
+            Some(uploader.clone()),
+            Some(tap_pool),
+        );
+        let fc_sb = SandboxId::new("sb-fc-pending").expect("id");
+        fc_rt
+            .last_checkpoint_upload_pending
+            .insert(fc_sb.clone(), true);
+        let mut fc_managed = ManagedRuntime::Firecracker(Box::new(fc_rt));
+        assert!(fc_managed.host_compat_class_id().is_some());
+        assert_ne!(fc_managed.active_tap_slots(), Vec::<u32>::new());
+        assert!(fc_managed.take_last_checkpoint_upload_pending(&fc_sb));
+        assert!(
+            fc_managed
+                .wait_for_pending_uploads(std::time::Duration::from_millis(5))
+                .is_err(),
+            "blocked upload must cause wait_for_pending_uploads to time out"
+        );
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().expect("unlock gate") = true;
+            cv.notify_all();
+        }
+        fc_managed
+            .wait_for_pending_uploads(std::time::Duration::from_secs(5))
+            .expect("released upload drains cleanly");
+        uploader.shutdown();
+        assert!(
+            fc_managed
+                .run_remote_gc_with_authoritative_live_set(
+                    &std::collections::BTreeSet::new(),
+                    SystemTime::now()
+                )
+                .expect("remote gc")
+                .is_some()
+        );
+        assert!(
+            fc_managed
+                .remove_checkpoint("sb-none", "cp-none")
+                .expect("fc remove_checkpoint")
+                .is_some()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

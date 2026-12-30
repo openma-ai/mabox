@@ -1940,6 +1940,15 @@ mod tests {
         c.vms.get_mut("sb-1").unwrap().phase = CloudHypervisorVmPhase::Starting;
         assert!(CloudHypervisorVfioDaxFsm::check_invariants(&c).is_ok());
 
+        // With valid Starting owner VM present, BOTH `!driver_vfio` alone AND `!reset_clean` alone MUST fail!
+        c.slots.get_mut("0000:00:04.0").unwrap().driver_vfio = false;
+        assert!(CloudHypervisorVfioDaxFsm::check_invariants(&c).is_err());
+        c.slots.get_mut("0000:00:04.0").unwrap().driver_vfio = true;
+        c.slots.get_mut("0000:00:04.0").unwrap().reset_clean = false;
+        assert!(CloudHypervisorVfioDaxFsm::check_invariants(&c).is_err());
+        c.slots.get_mut("0000:00:04.0").unwrap().reset_clean = true;
+        assert!(CloudHypervisorVfioDaxFsm::check_invariants(&c).is_ok());
+
         // Split IOMMU group across two Reserved slots -> error!
         let mut sl2 = VfioGpuSlotState::available("0000:00:04.1", 1).unwrap();
         sl2.phase = VfioSlotPhase::Reserved;

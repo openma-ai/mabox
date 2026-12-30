@@ -1,0 +1,495 @@
+// First-Principles ILVM v1.0 specification: Zero-Invasion External AI/RL Adapters
+// (mabox-kv-connector, mabox-torch DCP, mabox-rl-bridge — Issue #237,
+// INV-S47 / INV-L35 / INV-SEC13).
+//
+// Proves all mandatory safety, security, and liveness invariants:
+//   1. INV_SKI_RENTAL_AND_PREFETCH_GEN (INV-S47):
+//      - 2-Competitive Ski-Rental KV Offload: HBM -> Tier-1/Tier-2 offload NEVER
+//        starts before the break-even idle threshold (`idle_ticks >= 2`, modeling
+//        ~250 ms), so short sandbox tool calls stay in HBM without thrashing.
+//      - Deterministic `ExecExited -> Prefetch` & Generation Fence: stale-generation
+//        KV trajectories (`traj_gen < current_gen`) are NEVER prefetched back into
+//        HBM unless partial-rollout admission is explicitly enabled.
+//   2. INV_SHARED_PREFIX_PIN_SURVIVAL (INV-S47):
+//      - Shared prompt prefix blocks holding `shared_prefix_pins > 0` MUST remain
+//        resident under Tier-2 LRU eviction pressure.
+//   3. INV_ATOMIC_DCP_MANIFEST_BARRIER (INV-S47):
+//      - `mabox-torch` NEVER publishes `step_N.manifest.json` until ALL ranks
+//        (`dcp_staged_ranks == 2`) stage verified shards; a Spot `SIGTERM` /
+//        `Evacuate` interruption mid-save aborts cleanly without corrupting the
+//        last committed step.
+//   4. INV_TENANT_NAMESPACE_ISOLATION (INV-SEC13):
+//      - Every KV, DCP, and Replay Buffer operation fails closed unless the
+//        gateway-enforced `(tenant_id, cache_salt)` namespace is valid.
+//   5. Liveness (INV-L35):
+//      - `LIVE_OFFLOADING_CONVERGES`, `LIVE_PREFETCHING_CONVERGES`,
+//        `LIVE_DCP_STAGING_CONVERGES`, `LIVE_RECONCILE_CONVERGES`.
+
+module ai_rl_adapter_lifecycle version 1
+
+type TrajPhase = enum {
+  Decoding,
+  InToolCall,
+  Offloading,
+  Offloaded,
+  Prefetching,
+  Reclaimed
+}
+
+type DcpPhase = enum {
+  Idle,
+  Staging,
+  Committed,
+  Aborted
+}
+
+state AiRlAdapterLifecycle {
+  // RL trajectory KV offload + ExecExited prefetch state.
+  traj_phase: TrajPhase = Decoding,
+  idle_ticks: u64 = 0,
+  traj_gen: u64 = 1,
+  current_gen: u64 = 1,
+  partial_rollout_allowed: bool = false,
+  kv_in_tier2: bool = false,
+
+  // Shared prompt prefix Pin(ref_count) vs Tier-2 LRU eviction pressure.
+  shared_prefix_pins: u64 = 0,
+  shared_prefix_resident: bool = true,
+
+  // Multi-rank PyTorch DCP atomic step_N.manifest.json barrier (world_size = 2).
+  dcp_phase: DcpPhase = Idle,
+  dcp_staged_ranks: u64 = 0,
+  dcp_committed_step: u64 = 0,
+
+  // Gateway-enforced (tenant_id, cache_salt) namespace validity & reconcile latch.
+  tenant_salt_valid: bool = true,
+  needs_reconcile: bool = false,
+  offload_acked: bool = false,
+  prefetch_acked: bool = false,
+  dcp_commit_acked: bool = false,
+
+  // Safety & security violation latches (must stay false in every reachable state).
+  ever_premature_offload: bool = false,
+  ever_stale_gen_prefetch: bool = false,
+  ever_pinned_prefix_evicted: bool = false,
+  ever_partial_dcp_manifest: bool = false,
+  ever_cross_tenant_kv_leak: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  // BulkMemory BatchPut offloading idle trajectory KV from HBM to Tier-1/Tier-2.
+  mutating driver_bulk_kv_offload_put(gen: u64) -> ()
+    apply {
+      if traj_phase == Offloading {
+        if tenant_salt_valid == false {
+          ever_cross_tenant_kv_leak = true;
+        } else {
+          if idle_ticks < 2 {
+            ever_premature_offload = true;
+          } else {
+            kv_in_tier2 = true;
+            traj_phase = Offloaded;
+          }
+        }
+      }
+    };
+
+  // BulkMemory Prefetch warming offloaded trajectory KV back to HBM on ExecExited.
+  mutating driver_bulk_kv_prefetch_load(gen: u64) -> ()
+    apply {
+      if traj_phase == Prefetching {
+        if tenant_salt_valid == false {
+          ever_cross_tenant_kv_leak = true;
+        } else {
+          if gen < current_gen && partial_rollout_allowed == false {
+            ever_stale_gen_prefetch = true;
+          } else {
+            traj_phase = Decoding;
+            idle_ticks = 0;
+          }
+        }
+      }
+    };
+
+  // Crash-safe atomic write-temp + fsync + rename of step_N.manifest.json.
+  mutating driver_dcp_atomic_manifest_commit(next_step: u64) -> ()
+    apply {
+      if dcp_phase == Staging {
+        if tenant_salt_valid == false {
+          ever_cross_tenant_kv_leak = true;
+        } else {
+          if dcp_staged_ranks < 2 {
+            ever_partial_dcp_manifest = true;
+          } else {
+            dcp_committed_step = next_step;
+            dcp_staged_ranks = 0;
+            dcp_phase = Committed;
+          }
+        }
+      }
+    };
+}
+
+invariant INV_SKI_RENTAL_AND_PREFETCH_GEN "Ski-rental threshold prevents premature offload and stale generations are never prefetched without partial rollout" {
+  ever_premature_offload == false &&
+  ever_stale_gen_prefetch == false &&
+  ever_illegal_transition == false &&
+  idle_ticks <= 2 &&
+  traj_gen >= 1 && traj_gen <= 2 &&
+  current_gen >= 1 && current_gen <= 2 &&
+  traj_gen <= current_gen &&
+  ((traj_phase == Offloading || traj_phase == Offloaded) => idle_ticks >= 2) &&
+  (traj_phase == Offloaded => kv_in_tier2 == true) &&
+  (traj_phase == Prefetching => kv_in_tier2 == true && (traj_gen == current_gen || partial_rollout_allowed == true)) &&
+  (offload_acked == true => kv_in_tier2 == true) &&
+  (prefetch_acked == true => traj_phase == Decoding)
+}
+
+invariant INV_SHARED_PREFIX_PIN_SURVIVAL "Pinned shared prompt prefix blocks survive Tier-2 LRU eviction pressure" {
+  ever_pinned_prefix_evicted == false &&
+  shared_prefix_pins <= 2 &&
+  (shared_prefix_pins > 0 => shared_prefix_resident == true)
+}
+
+invariant INV_ATOMIC_DCP_MANIFEST_BARRIER "DCP manifest commits strictly after all world_size ranks stage shards with zero partial-manifest corruption" {
+  ever_partial_dcp_manifest == false &&
+  dcp_staged_ranks <= 2 &&
+  dcp_committed_step <= 2 &&
+  (dcp_phase == Committed => dcp_staged_ranks == 0 && dcp_committed_step >= 1) &&
+  (dcp_phase == Aborted => dcp_staged_ranks == 0) &&
+  (dcp_commit_acked == true => dcp_phase == Committed && dcp_committed_step >= 1)
+}
+
+invariant INV_TENANT_NAMESPACE_ISOLATION "All KV, DCP, and Replay Buffer mutations enforce valid gateway tenant cache_salt" {
+  ever_cross_tenant_kv_leak == false &&
+  (tenant_salt_valid == false => traj_phase != Offloading && traj_phase != Prefetching && dcp_phase != Staging)
+}
+
+eventually strong_fair LIVE_OFFLOADING_CONVERGES "Every in-flight KV offload settles cleanly to Offloaded or InToolCall" {
+  traj_phase == Offloading ~> (traj_phase == Offloaded || traj_phase == InToolCall)
+}
+
+eventually strong_fair LIVE_PREFETCHING_CONVERGES "Every in-flight ExecExited KV prefetch settles cleanly to Decoding or Offloaded" {
+  traj_phase == Prefetching ~> (traj_phase == Decoding || traj_phase == Offloaded)
+}
+
+eventually strong_fair LIVE_DCP_STAGING_CONVERGES "Every staged DCP barrier settles cleanly to Committed or Aborted" {
+  dcp_phase == Staging ~> (dcp_phase == Committed || dcp_phase == Aborted)
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES "Every ambiguous BulkMemory or DCP manifest RPC reconciles cleanly" {
+  needs_reconcile == true ~> needs_reconcile == false
+}
+
+// ============================================================================
+// 1. Ski-Rental KV Offload (~250ms threshold) & ExecExited -> Prefetch Pipeline
+// ============================================================================
+
+flow start_tool_call()
+  requires traj_phase == Decoding && needs_reconcile == false
+{
+  if traj_phase != Decoding || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_start_tool_call");
+  }
+  traj_phase = InToolCall;
+  idle_ticks = 0;
+  offload_acked = false;
+  prefetch_acked = false;
+  return Ok();
+}
+
+flow tick_tool_idle()
+  requires traj_phase == InToolCall && idle_ticks < 2 && needs_reconcile == false
+{
+  if traj_phase != InToolCall || idle_ticks >= 2 || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_tick_tool_idle");
+  }
+  idle_ticks = idle_ticks + 1;
+  return Ok();
+}
+
+flow finish_short_tool_call()
+  requires traj_phase == InToolCall && idle_ticks < 2 && needs_reconcile == false
+{
+  if traj_phase != InToolCall || idle_ticks >= 2 || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_finish_short_tool_call");
+  }
+  traj_phase = Decoding;
+  idle_ticks = 0;
+  return Ok();
+}
+
+flow begin_ski_rental_offload()
+  requires traj_phase == InToolCall && idle_ticks >= 2 && tenant_salt_valid == true && needs_reconcile == false
+{
+  if traj_phase != InToolCall || idle_ticks < 2 || tenant_salt_valid != true || needs_reconcile != false {
+    ever_premature_offload = true;
+    return Err("illegal_ski_rental_offload");
+  }
+  traj_phase = Offloading;
+  needs_reconcile = true;
+  let g = traj_gen;
+
+  @kv_offload_put
+  perform driver_bulk_kv_offload_put(g) on {
+    Rejected => {
+      if traj_phase == Offloading {
+        traj_phase = InToolCall;
+        needs_reconcile = false;
+      }
+      return Err("kv_offload_rejected");
+    },
+    Ambiguous => {
+      return Err("kv_offload_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  offload_acked = true;
+  return Ok();
+}
+
+flow exec_exited_trigger_prefetch()
+  requires traj_phase == Offloaded && kv_in_tier2 == true && tenant_salt_valid == true && needs_reconcile == false
+{
+  if traj_phase != Offloaded || kv_in_tier2 != true || tenant_salt_valid != true || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_exec_exited_prefetch");
+  }
+  if traj_gen < current_gen && partial_rollout_allowed == false {
+    // Stale generation suppressed immediately without prefetching into HBM.
+    kv_in_tier2 = false;
+    offload_acked = false;
+    traj_phase = Reclaimed;
+    idle_ticks = 0;
+    return Ok();
+  }
+  traj_phase = Prefetching;
+  needs_reconcile = true;
+  let g = traj_gen;
+
+  @kv_prefetch_load
+  perform driver_bulk_kv_prefetch_load(g) on {
+    Rejected => {
+      if traj_phase == Prefetching {
+        traj_phase = Offloaded;
+        needs_reconcile = false;
+      }
+      return Err("kv_prefetch_rejected");
+    },
+    Ambiguous => {
+      return Err("kv_prefetch_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  prefetch_acked = true;
+  return Ok();
+}
+
+flow toggle_partial_rollout()
+  requires traj_phase == Decoding && needs_reconcile == false
+{
+  if traj_phase != Decoding || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_toggle_partial_rollout");
+  }
+  if partial_rollout_allowed == true {
+    partial_rollout_allowed = false;
+  } else {
+    partial_rollout_allowed = true;
+  }
+  return Ok();
+}
+
+flow sync_policy_weights_evict_tag()
+  requires current_gen == 1 && traj_phase != Prefetching && needs_reconcile == false
+{
+  if current_gen != 1 || traj_phase == Prefetching || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_sync_policy_weights");
+  }
+  current_gen = 2;
+  if traj_phase == Offloaded && traj_gen < 2 && partial_rollout_allowed == false {
+    kv_in_tier2 = false;
+    offload_acked = false;
+    traj_phase = Reclaimed;
+    idle_ticks = 0;
+  }
+  return Ok();
+}
+
+flow restart_reclaimed_trajectory()
+  requires traj_phase == Reclaimed && needs_reconcile == false
+{
+  if traj_phase != Reclaimed || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_restart_reclaimed");
+  }
+  traj_gen = current_gen;
+  traj_phase = Decoding;
+  idle_ticks = 0;
+  return Ok();
+}
+
+// ============================================================================
+// 2. Shared-Prefix Pin(ref_count) & Tier-2 LRU Eviction Pressure
+// ============================================================================
+
+flow pin_shared_prefix()
+  requires tenant_salt_valid == true && shared_prefix_resident == true && shared_prefix_pins < 2
+{
+  if tenant_salt_valid != true || shared_prefix_resident != true || shared_prefix_pins >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_pin_shared_prefix");
+  }
+  shared_prefix_pins = shared_prefix_pins + 1;
+  return Ok();
+}
+
+flow unpin_shared_prefix()
+  requires shared_prefix_pins > 0
+{
+  if shared_prefix_pins == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_unpin_shared_prefix");
+  }
+  shared_prefix_pins = shared_prefix_pins - 1;
+  return Ok();
+}
+
+flow lru_pressure_evict_shared_prefix()
+  requires shared_prefix_resident == true && shared_prefix_pins == 0
+{
+  if shared_prefix_resident != true || shared_prefix_pins != 0 {
+    ever_pinned_prefix_evicted = true;
+    return Err("illegal_lru_evict_pinned");
+  }
+  shared_prefix_resident = false;
+  return Ok();
+}
+
+flow reload_shared_prefix()
+  requires tenant_salt_valid == true && shared_prefix_resident == false
+{
+  if tenant_salt_valid != true || shared_prefix_resident != false {
+    ever_illegal_transition = true;
+    return Err("illegal_reload_shared_prefix");
+  }
+  shared_prefix_resident = true;
+  return Ok();
+}
+
+// ============================================================================
+// 3. Multi-Rank PyTorch DCP Atomic step_N.manifest.json Barrier & Spot Evacuate
+// ============================================================================
+
+flow stage_dcp_rank()
+  requires tenant_salt_valid == true && needs_reconcile == false && dcp_committed_step < 2 && dcp_staged_ranks < 2
+{
+  if tenant_salt_valid != true || needs_reconcile != false || dcp_committed_step >= 2 || dcp_staged_ranks >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_stage_dcp_rank");
+  }
+  dcp_phase = Staging;
+  dcp_commit_acked = false;
+  dcp_staged_ranks = dcp_staged_ranks + 1;
+  return Ok();
+}
+
+flow commit_dcp_manifest()
+  requires tenant_salt_valid == true && needs_reconcile == false && dcp_phase == Staging && dcp_staged_ranks == 2 && dcp_committed_step < 2
+{
+  if tenant_salt_valid != true || needs_reconcile != false || dcp_phase != Staging || dcp_staged_ranks != 2 || dcp_committed_step >= 2 {
+    ever_partial_dcp_manifest = true;
+    return Err("illegal_commit_dcp_manifest");
+  }
+  needs_reconcile = true;
+  let next_step = dcp_committed_step + 1;
+
+  @dcp_manifest_commit
+  perform driver_dcp_atomic_manifest_commit(next_step) on {
+    Rejected => {
+      if dcp_phase == Staging {
+        dcp_staged_ranks = 0;
+        dcp_phase = Aborted;
+        needs_reconcile = false;
+      }
+      return Err("dcp_manifest_commit_rejected");
+    },
+    Ambiguous => {
+      return Err("dcp_manifest_commit_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  dcp_commit_acked = true;
+  return Ok();
+}
+
+flow spot_sigterm_abort_partial_dcp()
+  requires dcp_phase == Staging && dcp_staged_ranks < 2 && needs_reconcile == false
+{
+  if dcp_phase != Staging || dcp_staged_ranks >= 2 || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_spot_abort_dcp");
+  }
+  dcp_staged_ranks = 0;
+  dcp_phase = Aborted;
+  return Ok();
+}
+
+// ============================================================================
+// 4. Reconcile Ambiguous/Cancelled RPC & Fail-Closed Invalid Tenant Salt
+// ============================================================================
+
+flow reconcile_ambiguous_rpc()
+  requires needs_reconcile == true
+{
+  if needs_reconcile != true {
+    ever_illegal_transition = true;
+    return Err("illegal_reconcile");
+  }
+  if traj_phase == Offloading {
+    if kv_in_tier2 == true {
+      traj_phase = Offloaded;
+    } else {
+      traj_phase = InToolCall;
+    }
+  }
+  if traj_phase == Prefetching {
+    traj_phase = Offloaded;
+  }
+  if dcp_phase == Staging {
+    dcp_staged_ranks = 0;
+    dcp_phase = Aborted;
+  }
+  needs_reconcile = false;
+  return Ok();
+}
+
+flow reject_missing_or_invalid_tenant_salt()
+  requires needs_reconcile == false && traj_phase == Decoding && dcp_phase != Staging && tenant_salt_valid == true
+{
+  if needs_reconcile != false || traj_phase != Decoding || dcp_phase == Staging || tenant_salt_valid != true {
+    ever_cross_tenant_kv_leak = true;
+    return Err("illegal_drop_tenant_salt");
+  }
+  tenant_salt_valid = false;
+  return Ok();
+}
+
+flow restore_valid_tenant_salt()
+  requires tenant_salt_valid == false
+{
+  if tenant_salt_valid != false {
+    ever_illegal_transition = true;
+    return Err("illegal_restore_tenant_salt");
+  }
+  tenant_salt_valid = true;
+  return Ok();
+}

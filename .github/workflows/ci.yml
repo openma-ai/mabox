@@ -76,6 +76,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: scripts/ci.sh test
+      - name: Run external Rust adapter tests (mabox-kv-connector)
+        run: cargo test --manifest-path adapters/mabox-kv-connector/Cargo.toml
 
   dependency-audit:
     name: dependency audit
@@ -499,7 +501,7 @@ jobs:
         run: npm test
 
   python-sdk:
-    name: Python SDK tests
+    name: Python SDK & AI/RL adapter tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -509,3 +511,8 @@ jobs:
       - name: Run mabox Python SDK test suite
         working-directory: sdk/python
         run: python3 -m unittest discover -s tests -v
+      - name: Run external AI/RL adapter test suites (Issue #237)
+        run: |
+          PYTHONPATH=adapters/mabox-kv-connector/python python3 -m unittest discover -s adapters/mabox-kv-connector/tests -v
+          PYTHONPATH=adapters/mabox-torch:adapters/mabox-kv-connector/python python3 -m unittest discover -s adapters/mabox-torch/tests -v
+          PYTHONPATH=adapters/mabox-rl-bridge:adapters/mabox-kv-connector/python python3 -m unittest discover -s adapters/mabox-rl-bridge/tests -v

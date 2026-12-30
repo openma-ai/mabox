@@ -15,3 +15,9 @@ git-console/dist/
 # Lean 4 Lake build cache
 formal/lean/.lake/
 formal/lean/lake-manifest.json
+
+# External zero-invasion AI/RL adapters build artifacts
+adapters/*/target/
+adapters/*/Cargo.lock
+adapters/**/__pycache__/
+adapters/**/*.egg-info/

@@ -1,0 +1,32 @@
+[package]
+name = "mabox-kv-connector"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "Zero-invasion Rust + PyO3 KV cache connector bridging SGLang HiCache L3 and vLLM KVConnectorBase_V1 to mabox Tier-1/Tier-2 VolatileCache + BulkMemory (Issue #237)."
+
+[lib]
+name = "mabox_kv_connector"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+extension-module = ["dep:pyo3"]
+
+[dependencies]
+mabox-core = { path = "../../crates/mabox-core" }
+mabox-node = { path = "../../crates/mabox-node" }
+mabox-protocol = { path = "../../crates/mabox-protocol" }
+mabox-storage = { path = "../../crates/mabox-storage" }
+mabox-ublk = { path = "../../crates/mabox-ublk" }
+pyo3 = { version = "0.23", optional = true, features = ["extension-module"] }
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

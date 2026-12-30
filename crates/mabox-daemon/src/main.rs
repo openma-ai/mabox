@@ -27,13 +27,14 @@ use mabox_control::{
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_node::{
-    AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
-    CrunNetworkMode, CrunRuntime, CrunRuntimeConfig, ExecRequest, FirecrackerRuntime,
-    FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
-    GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
-    IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
-    ManagedRuntime, NodeAgent, RuntimeBackendKind, RuntimeSelection, TapNetworkConfig, WslRuntime,
-    WslRuntimeConfig, probe_host_runtime_report, require_firecracker_host,
+    AppleVzRuntime, AppleVzRuntimeConfig, CloudHypervisorRuntime, CloudHypervisorRuntimeConfig,
+    ContainerRuntime, ContainerRuntimeConfig, CrunNetworkMode, CrunRuntime, CrunRuntimeConfig,
+    ExecRequest, FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform,
+    GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind,
+    IsolateRuntime, IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime,
+    LoopbackNode, ManagedRuntime, NodeAgent, RuntimeBackendKind, RuntimeSelection,
+    TapNetworkConfig, WslRuntime, WslRuntimeConfig, discover_cloud_hypervisor_bin,
+    parse_vfio_pci_allowlist, probe_host_runtime_report, require_firecracker_host,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -457,6 +458,36 @@ impl Daemon {
                 );
                 config.profiles = profiles;
                 ManagedRuntime::Firecracker(Box::new(FirecrackerRuntime::new(config)))
+            }
+            RuntimeBackendKind::CloudHypervisor => {
+                let ch_bin = env::var_os("MABOX_CLOUD_HYPERVISOR_BIN")
+                    .map(PathBuf::from)
+                    .or_else(|| host_report.cloud_hypervisor.binary.clone())
+                    .or_else(discover_cloud_hypervisor_bin)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "cloud-hypervisor binary not found; set MABOX_CLOUD_HYPERVISOR_BIN",
+                        )
+                    })?;
+                let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
+                let ch_state_dir = state_dir.join("cloud-hypervisor");
+                let mut config =
+                    CloudHypervisorRuntimeConfig::new(ch_bin, kernel_image, &ch_state_dir);
+                config.storage_config = mabox_node::layer_store_config_from_env();
+                config.tap_config = TapNetworkConfig::from_env()
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                config.vfio_pci_allowlist =
+                    parse_vfio_pci_allowlist(env::var("MABOX_VFIO_PCI_DEVICES").ok().as_deref())
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                let rt = CloudHypervisorRuntime::new(config)
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                tracing::info!(
+                    runtime = "cloud-hypervisor",
+                    vfio_gpus = rt.total_vfio_gpu_count(),
+                    "mabox-daemon ready"
+                );
+                ManagedRuntime::CloudHypervisor(Box::new(rt))
             }
             RuntimeBackendKind::AppleVz => {
                 let kernel = host_report.apple_vz.kernel_path.clone().ok_or_else(|| {

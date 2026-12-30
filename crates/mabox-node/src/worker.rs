@@ -4964,7 +4964,9 @@ fn cloud_remote_oci_mode(backend: crate::RuntimeBackendKind) -> CloudRemoteOciMo
         crate::RuntimeBackendKind::Crun
         | crate::RuntimeBackendKind::GVisor
         | crate::RuntimeBackendKind::Isolate => CloudRemoteOciMode::AnyRegistryRef,
-        crate::RuntimeBackendKind::Firecracker => CloudRemoteOciMode::ExplicitOciSchemeOnly,
+        crate::RuntimeBackendKind::Firecracker | crate::RuntimeBackendKind::CloudHypervisor => {
+            CloudRemoteOciMode::ExplicitOciSchemeOnly
+        }
         _ => CloudRemoteOciMode::Disabled,
     }
 }
@@ -11808,6 +11810,10 @@ mod tests {
         );
         assert_eq!(
             cloud_remote_oci_mode(crate::RuntimeBackendKind::Firecracker),
+            CloudRemoteOciMode::ExplicitOciSchemeOnly
+        );
+        assert_eq!(
+            cloud_remote_oci_mode(crate::RuntimeBackendKind::CloudHypervisor),
             CloudRemoteOciMode::ExplicitOciSchemeOnly
         );
         assert_eq!(

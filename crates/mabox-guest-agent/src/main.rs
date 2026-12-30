@@ -26,6 +26,8 @@ use mabox_guest_agent::GuestAgent;
 use mabox_guest_agent::cgroup::{
     CGROUP2_MOUNT_POINT, CgroupMountOutcome, mount_cgroup_v2_hierarchy_with,
 };
+#[cfg(any(target_os = "linux", test))]
+use mabox_guest_agent::detect_block_fs_type;
 #[cfg(target_os = "linux")]
 use mabox_protocol::GUEST_VFS_VSOCK_PORT;
 #[cfg(unix)]
@@ -354,20 +356,6 @@ fn grow_root_ext4_online() {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn detect_block_fs_type(device: &str) -> &'static str {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(device) else {
-        return "ext4";
-    };
-    let mut magic = [0_u8; 4];
-    if file.read_exact(&mut magic).is_ok() && &magic == b"XFSB" {
-        "xfs"
-    } else {
-        "ext4"
-    }
-}
-
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines)]
 fn mount_guest_blk_directive(idx: usize, device: &str, mount_path: &str, mode: GuestBlkMode) {
@@ -501,30 +489,22 @@ fn mount_guest_blk_directive(idx: usize, device: &str, mount_path: &str, mode: G
 }
 
 #[cfg(target_os = "linux")]
+// Live Linux guest PID 1 `mount(2)` syscall for `/dev/pmem*`; verified on real KVM microVMs.
+#[cfg_attr(mutants, mutants::skip)]
 fn mount_guest_pmem_directive(idx: usize, device: &str, mount_path: &str, ephemeral: bool) {
     use nix::mount::MsFlags;
 
+    let fs_type = detect_block_fs_type(device);
     let ro_flags = MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
     let mount_dax_or_ro = |target: &str| -> Result<(), nix::errno::Errno> {
-        match nix::mount::mount(
-            Some(device),
-            target,
-            Some("ext4"),
-            ro_flags,
-            Some("dax=always"),
-        ) {
-            Ok(()) | Err(nix::errno::Errno::EBUSY) => Ok(()),
-            Err(_) => match nix::mount::mount(
-                Some(device),
-                target,
-                Some("ext4"),
-                ro_flags,
-                Option::<&str>::None,
-            ) {
-                Ok(()) | Err(nix::errno::Errno::EBUSY) => Ok(()),
-                Err(err) => Err(err),
-            },
+        for opts in [Some("dax=always"), Some("dax"), None] {
+            match nix::mount::mount(Some(device), target, Some(fs_type), ro_flags, opts) {
+                Ok(()) | Err(nix::errno::Errno::EBUSY) => return Ok(()),
+                Err(_) if opts.is_some() => {}
+                Err(err) => return Err(err),
+            }
         }
+        Ok(())
     };
 
     if !ephemeral {
@@ -1628,12 +1608,20 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let xfs_file = dir.join("vol.xfs");
         let ext4_file = dir.join("vol.ext4");
+        let erofs_file = dir.join("vol.erofs");
         std::fs::write(&xfs_file, b"XFSB\x00\x00\x10\x00").expect("write xfs magic");
         std::fs::write(&ext4_file, b"\x00\x00\x00\x00ext4").expect("write ext4 bytes");
+        let mut erofs_buf = vec![0_u8; 1028];
+        erofs_buf[1024..1028].copy_from_slice(&0xE0F5_E1E2_u32.to_le_bytes());
+        std::fs::write(&erofs_file, &erofs_buf).expect("write erofs magic");
 
         assert_eq!(
             super::detect_block_fs_type(xfs_file.to_str().unwrap()),
             "xfs"
+        );
+        assert_eq!(
+            super::detect_block_fs_type(erofs_file.to_str().unwrap()),
+            "erofs"
         );
         assert_eq!(
             super::detect_block_fs_type(ext4_file.to_str().unwrap()),

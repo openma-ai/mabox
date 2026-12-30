@@ -103,6 +103,14 @@ pub fn resolve_local_vsock_socket(
                 .join("vsock.sock");
             candidate.exists().then_some(candidate)
         }
+        RuntimeBackendKind::CloudHypervisor => {
+            let candidate = state_dir
+                .join("cloud-hypervisor")
+                .join("sandboxes")
+                .join(sandbox_id)
+                .join("guest.vsock");
+            candidate.exists().then_some(candidate)
+        }
         _ => None,
     }
 }
@@ -1197,6 +1205,24 @@ mod tests {
         assert!(missing.is_err(), "HTTP 404 must fail closed");
 
         server.await.expect("server join");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_local_vsock_socket_locates_cloud_hypervisor_guest_vsock() {
+        let dir = env::temp_dir().join(format!("mabox-ch-vsock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sock = dir.join("cloud-hypervisor/sandboxes/sb-1/guest.vsock");
+        fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        assert_eq!(
+            resolve_local_vsock_socket(&dir, RuntimeBackendKind::CloudHypervisor, "sb-1"),
+            None
+        );
+        fs::write(&sock, b"").unwrap();
+        assert_eq!(
+            resolve_local_vsock_socket(&dir, RuntimeBackendKind::CloudHypervisor, "sb-1"),
+            Some(sock)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4825,7 +4825,9 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
     }
 
     match meta.runtime {
-        RuntimeBackendKind::AppleVz | RuntimeBackendKind::Firecracker => {
+        RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::CloudHypervisor => {
             let vsock_socket =
                 local_attach::resolve_local_vsock_socket(&state_dir, meta.runtime, &sandbox_id)
                     .ok_or_else(|| {
@@ -5198,7 +5200,9 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
     };
 
     match meta.runtime {
-        RuntimeBackendKind::AppleVz | RuntimeBackendKind::Firecracker => {
+        RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::CloudHypervisor => {
             let vsock_socket =
                 local_attach::resolve_local_vsock_socket(&state_dir, meta.runtime, &sandbox_id)
                     .ok_or_else(|| {
@@ -5409,7 +5413,9 @@ async fn cmd_port_forward(globals: &mut GlobalOpts, args: &[String]) -> Result<(
     }
 
     match meta.runtime {
-        RuntimeBackendKind::AppleVz | RuntimeBackendKind::Firecracker => {
+        RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::CloudHypervisor => {
             let vsock_socket =
                 local_attach::resolve_local_vsock_socket(&state_dir, meta.runtime, &sandbox_id)
                     .ok_or_else(|| {
@@ -10160,5 +10166,14 @@ mod tests {
             req.contains("\"child_sandbox\":\"c\""),
             "missing child_sandbox: {req}"
         );
+    }
+
+    #[tokio::test]
+    async fn cmd_port_forward_requires_sandbox_and_port_mapping() {
+        let mut globals = GlobalOpts::from_env();
+        let err = cmd_port_forward(&mut globals, &[])
+            .await
+            .expect_err("missing sandbox arg must fail");
+        assert!(err.contains("mabox port-forward"));
     }
 }

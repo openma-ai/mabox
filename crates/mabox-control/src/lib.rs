@@ -21285,6 +21285,159 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn cloud_hypervisor_capability_routing_separates_vfio_dax_from_firecracker_checkpoint() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        // L3 Firecracker node: MemoryCheckpoint + CrossSandboxFork, NO VfioGpu / L3Dax.
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-firecracker").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 16,
+                    physical_memory_mib: 32_768,
+                    capacity_cpu_millicores: 16_000,
+                    isolation_classes: vec![IsolationClass::MicroVm],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::Pty,
+                        RuntimeCapability::MemoryCheckpoint,
+                        RuntimeCapability::CrossSandboxFork,
+                        RuntimeCapability::TapNetworking,
+                        RuntimeCapability::GuestFuse,
+                    ],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb firecracker");
+        // L3 Cloud Hypervisor node: L3Dax + VfioGpu + GpuNvidia, NO MemoryCheckpoint.
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-cloud-hypervisor").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 16,
+                    physical_memory_mib: 32_768,
+                    capacity_cpu_millicores: 16_000,
+                    capacity_gpus: 2,
+                    isolation_classes: vec![IsolationClass::MicroVm],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::Pty,
+                        RuntimeCapability::TapNetworking,
+                        RuntimeCapability::GuestFuse,
+                        RuntimeCapability::L3Dax,
+                        RuntimeCapability::VfioGpu,
+                        RuntimeCapability::GpuNvidia,
+                    ],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb cloud-hypervisor");
+
+        let state = plane.state().expect("state");
+        let base_req = SchedulingRequirements {
+            tenant: "acme",
+            cpu_millicores: 2_000,
+            memory_mib: 4_096,
+            gpu_count: 0,
+            gpu_vram_mib: None,
+            gpu_scheduling_class: mabox_core::fsm::node::GpuSchedulingClass::Interactive,
+            gpu_model: None,
+            min_cuda_driver: None,
+            isolation: IsolationRequirement::default(),
+            required_compat_class: None,
+            gpu_checkpoint_compat: None,
+            cloud_policy: None,
+            anti_affinity: None,
+            exclude_sandbox: None,
+        };
+
+        // 1) L3 VFIO GPU workload routes strictly to n-cloud-hypervisor.
+        let vfio_req = SchedulingRequirements {
+            gpu_count: 1,
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::MicroVm,
+                max_class: Some(IsolationClass::MicroVm),
+                upgrade_policy: IsolationUpgradePolicy::PinExact,
+                required_capabilities: vec![
+                    RuntimeCapability::VfioGpu,
+                    RuntimeCapability::GpuNvidia,
+                ],
+            },
+            ..base_req.clone()
+        };
+        let picked_vfio = state
+            .select_node_for_requirements(
+                &vfio_req,
+                1_100,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                None,
+                &[],
+            )
+            .expect("vfio gpu selects cloud-hypervisor");
+        assert_eq!(picked_vfio.id, "n-cloud-hypervisor");
+
+        // 2) L3 virtio-pmem DAX (.erofs) workload routes strictly to n-cloud-hypervisor.
+        let dax_req = SchedulingRequirements {
+            memory_mib: 1_024,
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::MicroVm,
+                max_class: Some(IsolationClass::MicroVm),
+                upgrade_policy: IsolationUpgradePolicy::PinExact,
+                required_capabilities: vec![RuntimeCapability::L3Dax],
+            },
+            ..base_req.clone()
+        };
+        let picked_dax = state
+            .select_node_for_requirements(
+                &dax_req,
+                1_100,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                None,
+                &[],
+            )
+            .expect("l3_dax selects cloud-hypervisor");
+        assert_eq!(picked_dax.id, "n-cloud-hypervisor");
+
+        // 3) Standard CPU memory-checkpoint/fork workload routes strictly to n-firecracker.
+        let fc_req = SchedulingRequirements {
+            memory_mib: 1_024,
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::MicroVm,
+                max_class: Some(IsolationClass::MicroVm),
+                upgrade_policy: IsolationUpgradePolicy::PinExact,
+                required_capabilities: vec![
+                    RuntimeCapability::MemoryCheckpoint,
+                    RuntimeCapability::CrossSandboxFork,
+                ],
+            },
+            ..base_req
+        };
+        let picked_fc = state
+            .select_node_for_requirements(
+                &fc_req,
+                1_100,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                None,
+                &[],
+            )
+            .expect("memory checkpoint selects firecracker");
+        assert_eq!(picked_fc.id, "n-firecracker");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn container_isolation_enforces_hard_tenant_gate() {
         let mut plane = ControlPlane::new(MemoryStore::default());
         plane

@@ -28,9 +28,10 @@ use mabox_node::engine_kit::{
 };
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
-    CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport, CrunRuntime,
-    CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_PEER_MAX_CONCURRENCY, DormantFsHandler,
-    FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
+    CloudHypervisorRuntime, CloudHypervisorRuntimeConfig, CloudRuntimePolicy, ContainerRuntime,
+    ContainerRuntimeConfig, ControlTransport, CrunRuntime, CrunRuntimeConfig,
+    DEFAULT_DRAIN_CONCURRENCY, DEFAULT_PEER_MAX_CONCURRENCY, DormantFsHandler, FirecrackerRuntime,
+    FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
     GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset, HostZramStatus,
     HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
     IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
@@ -41,9 +42,10 @@ use mabox_node::{
     RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest,
     WorkerPollResponse, WslRuntime, WslRuntimeConfig, auto_worker_concurrency, auto_worker_shards,
     cleanup_sharded_orphans, detect_host_memory, detect_local_host_memory_mib,
-    probe_firecracker_capabilities, probe_host_runtime_report, probe_lazy_memory_capabilities,
-    reattach_sharded_sandboxes, require_firecracker_host, resolve_availability_zone,
-    run_sharded_worker, start_peer_artifact_server,
+    discover_cloud_hypervisor_bin, parse_vfio_pci_allowlist, probe_firecracker_capabilities,
+    probe_host_runtime_report, probe_lazy_memory_capabilities, reattach_sharded_sandboxes,
+    require_firecracker_host, resolve_availability_zone, run_sharded_worker,
+    start_peer_artifact_server,
 };
 #[cfg(test)]
 use mabox_node::{CheckpointRef, RuntimeControl};
@@ -955,6 +957,62 @@ fn build_control_backend_runtime(
             }
             let runtime = ManagedRuntime::Firecracker(Box::new(fc_runtime));
             Ok((runtime, profiles, overcommit, None))
+        }
+        RuntimeBackendKind::CloudHypervisor => {
+            let ch_bin = env::var_os("MABOX_CLOUD_HYPERVISOR_BIN")
+                .map(PathBuf::from)
+                .or_else(|| host_report.cloud_hypervisor.binary.clone())
+                .or_else(discover_cloud_hypervisor_bin)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "cloud-hypervisor binary not found; install cloud-hypervisor or set MABOX_CLOUD_HYPERVISOR_BIN",
+                    )
+                })?;
+            let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
+            let profiles = ProfileCatalog::from_env()?;
+            let host_settings = resolve_engine_host_settings(RuntimeBackendKind::CloudHypervisor)?;
+            let overcommit = host_settings.overcommit;
+            let host_mem = detect_host_memory();
+            let (initial_cpu, initial_memory_mib) = advertised_node_capacity(
+                overcommit,
+                physical_cpu,
+                explicit_capacity_cpu,
+                explicit_capacity_memory_mib,
+                host_mem.as_ref(),
+                0,
+            );
+            let ch_state_dir = state_dir.join("cloud-hypervisor");
+            let mut cfg = CloudHypervisorRuntimeConfig::new(ch_bin, kernel_image, &ch_state_dir);
+            cfg.initramfs = env::var_os("MABOX_INITRAMFS_IMAGE").map(PathBuf::from);
+            cfg.storage_config = mabox_node::layer_store_config_from_env();
+            cfg.tap_config = mabox_node::TapNetworkConfig::from_env()
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            cfg.host_preset = host_settings.host_preset;
+            cfg.vfio_pci_allowlist =
+                parse_vfio_pci_allowlist(env::var("MABOX_VFIO_PCI_DEVICES").ok().as_deref())
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            let ch_runtime = CloudHypervisorRuntime::new(cfg)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=cloud-hypervisor version={} preset={} node_id={node_id} pool={node_pool} edge_tunnels={edge_tunnel_count} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} vfio_gpus={} profiles={}",
+                    host_report
+                        .cloud_hypervisor
+                        .version
+                        .as_deref()
+                        .unwrap_or("unknown"),
+                    host_settings.host_preset.as_str(),
+                    ch_runtime.total_vfio_gpu_count(),
+                    profiles.list().len(),
+                );
+            }
+            Ok((
+                ManagedRuntime::CloudHypervisor(Box::new(ch_runtime)),
+                profiles,
+                overcommit,
+                None,
+            ))
         }
         RuntimeBackendKind::AppleVz => {
             let kernel = host_report
@@ -2200,7 +2258,7 @@ fn serve_control(
     let capacity_gpus = env::var("MABOX_CAPACITY_GPUS")
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+        .unwrap_or_else(|| mabox_node::default_advertised_gpu_capacity(backend_kind, &host_report));
     let gpu_model = env::var("MABOX_GPU_MODEL")
         .ok()
         .map(|value| value.trim().to_owned())
@@ -4805,6 +4863,9 @@ fn node_shared_layer_store_root(
         state_dir.join("storage")
     } else {
         match backend_kind {
+            RuntimeBackendKind::CloudHypervisor => {
+                state_dir.join("cloud-hypervisor").join("storage")
+            }
             RuntimeBackendKind::GVisor => state_dir.join("gvisor").join("storage"),
             RuntimeBackendKind::Crun => state_dir.join("crun").join("cas"),
             RuntimeBackendKind::Isolate => state_dir.join("isolate").join("cas"),
@@ -6795,6 +6856,14 @@ MemAvailable:   12000000 kB
             false
         ));
 
+        assert_eq!(
+            super::node_shared_layer_store_root(
+                super::RuntimeBackendKind::CloudHypervisor,
+                false,
+                &base
+            ),
+            base.join("cloud-hypervisor").join("storage")
+        );
         assert_eq!(
             super::node_shared_layer_store_root(super::RuntimeBackendKind::GVisor, false, &base),
             base.join("gvisor").join("storage")

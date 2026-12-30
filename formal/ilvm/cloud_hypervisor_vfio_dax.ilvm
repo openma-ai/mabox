@@ -1,0 +1,527 @@
+// First-Principles ILVM v1.0 specification: Cloud Hypervisor L3 Backend
+// VFIO PCIe Physical GPU Passthrough, Shared Read-Only EROFS virtio-pmem DAX,
+// Mandatory TAP IMDS Firewall Fence, & Bounded vCPU/virtio-mem Hotplug
+// (Issue #107, INV-S46 / INV-SEC12 / INV-L34).
+//
+// Proves all mandatory safety, security, and liveness invariants:
+//   1. INV_EXCLUSIVE_VFIO_OWNERSHIP: At most one microVM ever owns a physical
+//      VFIO PCIe GPU / IOMMU group at any time (`!(vm_a_has_vfio && vm_b_has_vfio)`),
+//      `slot_owner` matches the owning VM, and a VM never boots with VFIO
+//      unless `vfio-pci` driver validation passed (`ever_dual_vfio_owner == false`).
+//   2. INV_CROSS_TENANT_FLR_RESET_FENCE: A released VFIO PCIe GPU MUST complete
+//      PCIe Function-Level Reset (`Resetting -> Available` with `slot_reset_clean == true`)
+//      before ANY other tenant may acquire it; failed FLR enters fail-closed
+//      `Faulted` and is never leased (`ever_unreset_cross_tenant_vfio == false &&
+//      ever_faulted_slot_reused == false`).
+//   3. INV_IMDS_BLOCKED_AND_READONLY_DAX: Every TAP-attached Cloud Hypervisor
+//      VM enforces host `nftables` IMDS drop (`169.254.169.254`, `fd00:ec2::254`)
+//      strictly before `vm.boot` (`vm_a_tap_attached => vm_a_imds_blocked`), and
+//      every shared `.erofs` `virtio-pmem` DAX attachment is strictly read-only
+//      (`dax_discard_writes == true`, exact refcount match `dax_refs == active DAX VMs`).
+//   4. INV_BOUNDED_HOTPLUG_AND_ACK_SOUNDNESS: Optional vCPU / `virtio-mem`
+//      hotplug stays within `[1, 2]` bounds only while `Running`, and post-effect
+//      acks (`boot_a_acked`, `flr_reset_acked`) always match committed state.
+//   5. Liveness (`LIVE_STARTING_CONVERGES`, `LIVE_RESETTING_CONVERGES`,
+//      `LIVE_RECONCILE_CONVERGES`): Under fair scheduling, every starting/stopping
+//      VM, resetting VFIO slot, and ambiguous VMM RPC converges cleanly with zero
+//      zombie GPU slot or DAX refcount leaks.
+
+module cloud_hypervisor_vfio_dax version 1
+
+type VmPhase = enum {
+  Absent,
+  Starting,
+  Running,
+  Stopping,
+  Destroyed
+}
+
+type VfioSlotPhase = enum {
+  Available,
+  Reserved,
+  Attached,
+  Resetting,
+  Faulted
+}
+
+state CloudHypervisorVfioDax {
+  // VM A (Tenant 1) lifecycle, VFIO, DAX, TAP/IMDS, and bounded hotplug state.
+  vm_a_phase: VmPhase = Absent,
+  vm_a_tenant: u64 = 0,
+  vm_a_has_vfio: bool = false,
+  vm_a_has_dax: bool = false,
+  vm_a_tap_attached: bool = false,
+  vm_a_imds_blocked: bool = false,
+  vm_a_vcpus: u64 = 0,
+  vm_a_mem_units: u64 = 0,
+
+  // VM B (Tenant 2) lifecycle competing for the same physical VFIO GPU & shared EROFS DAX.
+  vm_b_phase: VmPhase = Absent,
+  vm_b_has_vfio: bool = false,
+  vm_b_has_dax: bool = false,
+
+  // Physical VFIO PCIe GPU slot (IOMMU group) ownership & cross-tenant FLR reset fence.
+  slot_phase: VfioSlotPhase = Available,
+  slot_owner: u64 = 0,
+  slot_reset_clean: bool = true,
+  slot_driver_vfio: bool = true,
+
+  // Shared read-only EROFS virtio-pmem DAX refcount (0..=2).
+  dax_refs: u64 = 0,
+  dax_discard_writes: bool = true,
+
+  // Pre-RPC uncertainty latch & post-effect acknowledgment flags.
+  needs_reconcile: bool = false,
+  boot_a_acked: bool = false,
+  destroy_a_acked: bool = false,
+  flr_reset_acked: bool = false,
+
+  // Safety & security violation latches (must stay false in every reachable state).
+  ever_dual_vfio_owner: bool = false,
+  ever_unreset_cross_tenant_vfio: bool = false,
+  ever_faulted_slot_reused: bool = false,
+  ever_tap_without_imds_block: bool = false,
+  ever_writable_dax_violation: bool = false,
+  ever_hotplug_oob: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  // Cloud Hypervisor REST `PUT /api/v1/vm.create` + `PUT /api/v1/vm.boot` for VM A.
+  mutating driver_ch_boot_vm_a(use_vfio: bool, use_dax: bool, use_tap: bool) -> ()
+    apply {
+      if vm_a_phase == Starting {
+        if use_tap == true && vm_a_imds_blocked == false {
+          ever_tap_without_imds_block = true;
+        } else {
+          if use_dax == true && dax_discard_writes == false {
+            ever_writable_dax_violation = true;
+          } else {
+            if use_vfio == true && (slot_phase != Reserved || slot_owner != 1 || slot_driver_vfio == false || slot_reset_clean == false || vm_b_has_vfio == true) {
+              ever_dual_vfio_owner = true;
+            } else {
+              if use_vfio == true {
+                slot_phase = Attached;
+                slot_reset_clean = false;
+                flr_reset_acked = false;
+                vm_a_has_vfio = true;
+              }
+              if use_dax == true {
+                vm_a_has_dax = true;
+                dax_refs = dax_refs + 1;
+              }
+              vm_a_tap_attached = use_tap;
+              vm_a_vcpus = 1;
+              vm_a_mem_units = 1;
+              vm_a_phase = Running;
+            }
+          }
+        }
+      }
+    };
+
+  // Cloud Hypervisor REST `PUT /api/v1/vm.shutdown` + process kill + TAP/VFIO detach for VM A.
+  mutating driver_ch_destroy_vm_a() -> ()
+    apply {
+      if vm_a_phase == Stopping {
+        if vm_a_has_dax == true {
+          dax_refs = dax_refs - 1;
+          vm_a_has_dax = false;
+        }
+        if vm_a_has_vfio == true {
+          vm_a_has_vfio = false;
+          slot_owner = 0;
+          slot_phase = Resetting;
+          slot_reset_clean = false;
+          flr_reset_acked = false;
+        }
+        vm_a_tap_attached = false;
+        vm_a_imds_blocked = false;
+        vm_a_vcpus = 0;
+        vm_a_mem_units = 0;
+        boot_a_acked = false;
+        vm_a_phase = Destroyed;
+      }
+    };
+
+  // Linux PCIe Function-Level Reset (`/sys/bus/pci/devices/<bdf>/reset`) before cross-tenant reuse.
+  mutating driver_pcie_flr_reset() -> ()
+    apply {
+      if slot_phase == Resetting {
+        if slot_owner != 0 || vm_a_has_vfio == true || vm_b_has_vfio == true {
+          ever_dual_vfio_owner = true;
+        } else {
+          slot_phase = Available;
+          slot_reset_clean = true;
+        }
+      }
+    };
+}
+
+invariant INV_EXCLUSIVE_VFIO_OWNERSHIP "At most one VM holds the physical VFIO PCIe GPU slot at a time" {
+  ever_dual_vfio_owner == false &&
+  ever_illegal_transition == false &&
+  !(vm_a_has_vfio == true && vm_b_has_vfio == true) &&
+  (vm_a_has_vfio == true => slot_phase == Attached && slot_owner == 1 && vm_a_phase != Absent && vm_a_phase != Destroyed) &&
+  (vm_b_has_vfio == true => slot_phase == Attached && slot_owner == 2 && vm_b_phase == Running) &&
+  (slot_phase == Attached => (slot_owner == 1 && vm_a_has_vfio == true) || (slot_owner == 2 && vm_b_has_vfio == true)) &&
+  (slot_phase == Reserved => slot_owner == 1 && vm_a_phase == Starting && vm_a_has_vfio == false && vm_b_has_vfio == false) &&
+  (slot_phase == Available => slot_owner == 0 && vm_a_has_vfio == false && vm_b_has_vfio == false)
+}
+
+invariant INV_CROSS_TENANT_FLR_RESET_FENCE "VFIO PCIe GPU completes FLR reset before reuse and Faulted slots are never leased" {
+  ever_unreset_cross_tenant_vfio == false &&
+  ever_faulted_slot_reused == false &&
+  (slot_phase == Available => slot_reset_clean == true) &&
+  (slot_phase == Reserved => slot_reset_clean == true && slot_driver_vfio == true) &&
+  (slot_phase == Faulted => slot_owner == 0 && slot_reset_clean == false && vm_a_has_vfio == false && vm_b_has_vfio == false) &&
+  (slot_phase == Resetting => slot_owner == 0 && vm_a_has_vfio == false && vm_b_has_vfio == false)
+}
+
+invariant INV_IMDS_BLOCKED_AND_READONLY_DAX "TAP VMs always block cloud IMDS and shared EROFS virtio-pmem DAX is strictly read-only with exact refcount" {
+  ever_tap_without_imds_block == false &&
+  ever_writable_dax_violation == false &&
+  dax_discard_writes == true &&
+  dax_refs <= 2 &&
+  (vm_a_tap_attached == true => vm_a_imds_blocked == true) &&
+  ((vm_a_has_dax == false && vm_b_has_dax == false) => dax_refs == 0) &&
+  ((vm_a_has_dax == true && vm_b_has_dax == false) => dax_refs == 1) &&
+  ((vm_a_has_dax == false && vm_b_has_dax == true) => dax_refs == 1) &&
+  ((vm_a_has_dax == true && vm_b_has_dax == true) => dax_refs == 2)
+}
+
+invariant INV_BOUNDED_HOTPLUG_AND_ACK_SOUNDNESS "vCPU/virtio-mem hotplug respects bounds and post-effect acks match committed state" {
+  ever_hotplug_oob == false &&
+  vm_a_vcpus <= 2 &&
+  vm_a_mem_units <= 2 &&
+  (vm_a_phase == Running => vm_a_vcpus >= 1 && vm_a_mem_units >= 1) &&
+  (vm_a_phase != Running && vm_a_phase != Stopping => vm_a_vcpus == 0 && vm_a_mem_units == 0) &&
+  (boot_a_acked == true => vm_a_phase == Running || vm_a_phase == Stopping) &&
+  (destroy_a_acked == true => vm_a_phase == Destroyed && vm_a_has_vfio == false && vm_a_has_dax == false && vm_a_tap_attached == false) &&
+  (flr_reset_acked == true => slot_phase == Available && slot_reset_clean == true)
+}
+
+eventually strong_fair LIVE_STARTING_CONVERGES "Every starting or stopping VM settles cleanly without pinning VFIO slots" {
+  (vm_a_phase == Starting || vm_a_phase == Stopping) ~> (vm_a_phase == Running || vm_a_phase == Destroyed || vm_a_phase == Absent)
+}
+
+eventually strong_fair LIVE_RESETTING_CONVERGES "Every VFIO slot in Resetting settles to Available or fail-closed Faulted" {
+  slot_phase == Resetting ~> (slot_phase == Available || slot_phase == Faulted)
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES "Every ambiguous VMM or FLR RPC reconciles cleanly" {
+  needs_reconcile == true ~> needs_reconcile == false
+}
+
+// --- 1. Launch VM A (Tenant 1) with VFIO PCIe GPU + Read-Only EROFS virtio-pmem DAX + TAP/IMDS ---
+
+flow start_vm_a_vfio_dax_tap()
+  requires vm_a_phase == Absent && needs_reconcile == false && slot_phase == Available && slot_reset_clean == true && slot_driver_vfio == true
+{
+  if vm_a_phase != Absent || needs_reconcile != false || slot_phase != Available || slot_reset_clean != true || slot_driver_vfio != true {
+    ever_illegal_transition = true;
+    return Err("illegal_start_vm_a_vfio");
+  }
+  vm_a_phase = Starting;
+  vm_a_tenant = 1;
+  slot_phase = Reserved;
+  slot_owner = 1;
+  flr_reset_acked = false;
+  // Install host nftables IMDS drop STRICTLY BEFORE vm.boot!
+  vm_a_imds_blocked = true;
+  needs_reconcile = true;
+
+  @boot_vm_a_vfio
+  perform driver_ch_boot_vm_a(true, true, true) on {
+    Rejected => {
+      if vm_a_phase == Starting {
+        needs_reconcile = false;
+        slot_phase = Available;
+        slot_owner = 0;
+        vm_a_imds_blocked = false;
+        vm_a_tenant = 0;
+        vm_a_phase = Absent;
+      }
+      return Err("vm_a_vfio_boot_rejected");
+    },
+    Ambiguous => {
+      return Err("vm_a_vfio_boot_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  boot_a_acked = true;
+  return Ok();
+}
+
+// --- 2. Launch VM A (Tenant 1) with Shared EROFS virtio-pmem DAX Only (No VFIO) ---
+
+flow start_vm_a_dax_only()
+  requires vm_a_phase == Absent && needs_reconcile == false
+{
+  if vm_a_phase != Absent || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_start_vm_a_dax");
+  }
+  vm_a_phase = Starting;
+  vm_a_tenant = 1;
+  vm_a_imds_blocked = true;
+  needs_reconcile = true;
+
+  @boot_vm_a_dax
+  perform driver_ch_boot_vm_a(false, true, true) on {
+    Rejected => {
+      if vm_a_phase == Starting {
+        needs_reconcile = false;
+        vm_a_imds_blocked = false;
+        vm_a_tenant = 0;
+        vm_a_phase = Absent;
+      }
+      return Err("vm_a_dax_boot_rejected");
+    },
+    Ambiguous => {
+      return Err("vm_a_dax_boot_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  boot_a_acked = true;
+  return Ok();
+}
+
+// --- 3. Bounded vCPU & virtio-mem Hotplug (`PUT /api/v1/vm.resize`) ---
+
+flow hotplug_scale_up_vm_a()
+  requires vm_a_phase == Running && needs_reconcile == false && vm_a_vcpus < 2 && vm_a_mem_units < 2
+{
+  if vm_a_phase != Running || needs_reconcile != false || vm_a_vcpus >= 2 || vm_a_mem_units >= 2 {
+    ever_hotplug_oob = true;
+    return Err("illegal_hotplug");
+  }
+  vm_a_vcpus = vm_a_vcpus + 1;
+  vm_a_mem_units = vm_a_mem_units + 1;
+  return Ok();
+}
+
+flow hotplug_scale_down_vm_a()
+  requires vm_a_phase == Running && needs_reconcile == false && vm_a_vcpus > 1 && vm_a_mem_units > 1
+{
+  if vm_a_phase != Running || needs_reconcile != false || vm_a_vcpus <= 1 || vm_a_mem_units <= 1 {
+    ever_hotplug_oob = true;
+    return Err("illegal_hotplug_down");
+  }
+  vm_a_vcpus = vm_a_vcpus - 1;
+  vm_a_mem_units = vm_a_mem_units - 1;
+  return Ok();
+}
+
+// --- 4. Destroy VM A -> Releases DAX Refcount & Moves VFIO Slot to Resetting ---
+
+flow destroy_vm_a()
+  requires vm_a_phase == Running && needs_reconcile == false
+{
+  if vm_a_phase != Running || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_destroy_vm_a");
+  }
+  vm_a_phase = Stopping;
+  needs_reconcile = true;
+
+  @destroy_vm_a
+  perform driver_ch_destroy_vm_a() on {
+    Rejected => {
+      if vm_a_phase == Stopping {
+        needs_reconcile = false;
+        vm_a_phase = Running;
+      }
+      return Err("vm_a_destroy_rejected");
+    },
+    Ambiguous => {
+      return Err("vm_a_destroy_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  destroy_a_acked = true;
+  return Ok();
+}
+
+flow recycle_destroyed_vm_a()
+  requires vm_a_phase == Destroyed && needs_reconcile == false
+{
+  if vm_a_phase != Destroyed || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_recycle_vm_a");
+  }
+  vm_a_tenant = 0;
+  destroy_a_acked = false;
+  vm_a_phase = Absent;
+  return Ok();
+}
+
+// --- 5. Mandatory PCIe FLR Reset Fence Before Cross-Tenant VFIO Reuse ---
+
+flow reset_vfio_slot_flr()
+  requires slot_phase == Resetting && needs_reconcile == false
+{
+  if slot_phase != Resetting || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_flr_reset");
+  }
+  needs_reconcile = true;
+
+  @flr_reset
+  perform driver_pcie_flr_reset() on {
+    Rejected => {
+      // Fail closed: a GPU that fails PCIe FLR enters Faulted and is NEVER leased!
+      if slot_phase == Resetting {
+        needs_reconcile = false;
+        slot_phase = Faulted;
+        slot_reset_clean = false;
+        flr_reset_acked = false;
+      }
+      return Err("flr_reset_failed_quarantined");
+    },
+    Ambiguous => {
+      return Err("flr_reset_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  flr_reset_acked = true;
+  return Ok();
+}
+
+flow operator_recover_faulted_vfio_slot()
+  requires slot_phase == Faulted && needs_reconcile == false
+{
+  if slot_phase != Faulted || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_recover_faulted");
+  }
+  // Host PCIe secondary bus reset moves Faulted -> Resetting (must still pass clean FLR!).
+  slot_phase = Resetting;
+  return Ok();
+}
+
+// --- 6. Tenant 2 (VM B) Cross-Tenant VFIO + Shared EROFS DAX Competition ---
+
+flow launch_vm_b_tenant2_vfio_and_dax()
+  requires vm_b_phase == Absent && slot_phase == Available && slot_reset_clean == true && slot_driver_vfio == true && vm_a_has_vfio == false
+{
+  if vm_b_phase != Absent || slot_phase != Available || slot_reset_clean != true || slot_driver_vfio != true || vm_a_has_vfio != false {
+    ever_unreset_cross_tenant_vfio = true;
+    return Err("illegal_vm_b_vfio");
+  }
+  slot_phase = Attached;
+  slot_owner = 2;
+  slot_reset_clean = false;
+  flr_reset_acked = false;
+  vm_b_has_vfio = true;
+  vm_b_has_dax = true;
+  dax_refs = dax_refs + 1;
+  vm_b_phase = Running;
+  return Ok();
+}
+
+flow destroy_vm_b_tenant2()
+  requires vm_b_phase == Running
+{
+  if vm_b_phase != Running {
+    ever_illegal_transition = true;
+    return Err("illegal_destroy_vm_b");
+  }
+  if vm_b_has_dax == true {
+    dax_refs = dax_refs - 1;
+    vm_b_has_dax = false;
+  }
+  if vm_b_has_vfio == true {
+    vm_b_has_vfio = false;
+    slot_owner = 0;
+    slot_phase = Resetting;
+    slot_reset_clean = false;
+    flr_reset_acked = false;
+  }
+  vm_b_phase = Absent;
+  return Ok();
+}
+
+// --- 7. Reconcile Ambiguous VMM / FLR Outcomes ---
+
+flow reconcile_ambiguous_rpc()
+  requires needs_reconcile == true
+{
+  if needs_reconcile != true {
+    ever_illegal_transition = true;
+    return Err("not_reconciling");
+  }
+  // Probe VMM (`GET /api/v1/vm.info`) and sysfs PCIe slot state:
+  // If boot never applied (`vm_a_phase == Starting`), unwind reservation cleanly.
+  if vm_a_phase == Starting {
+    if slot_phase == Reserved && slot_owner == 1 {
+      slot_phase = Available;
+      slot_owner = 0;
+    }
+    vm_a_imds_blocked = false;
+    vm_a_tenant = 0;
+    vm_a_phase = Absent;
+  } else {
+    if vm_a_phase == Stopping {
+      // Destroy RPC did not apply; VM A is still Running and can retry destroy.
+      vm_a_phase = Running;
+    }
+  }
+  // If boot DID apply (`vm_a_phase == Running`), sync ack.
+  if vm_a_phase == Running {
+    boot_a_acked = true;
+  }
+  if vm_a_phase == Destroyed {
+    destroy_a_acked = true;
+  }
+  // If FLR DID apply (`slot_phase == Available && slot_reset_clean == true`), sync ack.
+  if slot_phase == Available && slot_reset_clean == true {
+    flr_reset_acked = true;
+  }
+  needs_reconcile = false;
+  return Ok();
+}
+
+// --- 8. Adversarial Fail-Closed Probes & Driver Unbind/Rebind ---
+
+flow unbind_vfio_driver_when_idle()
+  requires slot_phase == Available && slot_driver_vfio == true && needs_reconcile == false
+{
+  slot_driver_vfio = false;
+  return Ok();
+}
+
+flow rebind_vfio_driver_when_idle()
+  requires slot_phase == Available && slot_driver_vfio == false && needs_reconcile == false
+{
+  if slot_phase != Available || slot_driver_vfio != false || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_rebind_vfio");
+  }
+  slot_driver_vfio = true;
+  return Ok();
+}
+
+flow attempt_vm_b_steal_non_available_vfio()
+  requires vm_b_phase == Absent && (slot_phase != Available || slot_reset_clean == false || slot_driver_vfio == false)
+{
+  if slot_phase == Available && slot_reset_clean == true && slot_driver_vfio == true {
+    ever_faulted_slot_reused = true;
+    return Err("unexpected_available");
+  }
+  return Err("vfio_slot_unavailable_fail_closed");
+}
+
+flow attempt_hotplug_while_not_running()
+  requires vm_a_phase != Running
+{
+  if vm_a_phase == Running {
+    ever_hotplug_oob = true;
+    return Err("unexpected_running");
+  }
+  return Err("hotplug_requires_running_fail_closed");
+}

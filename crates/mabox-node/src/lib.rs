@@ -55,6 +55,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod buildkit;
 pub mod bulk_memory;
+pub mod cloud_hypervisor;
 mod container;
 pub mod cpu_pinning;
 pub mod crun;
@@ -88,6 +89,17 @@ mod vz;
 mod worker;
 mod wsl;
 
+pub use cloud_hypervisor::{
+    CloudHypervisorCapabilities, CloudHypervisorCpuConfig, CloudHypervisorDeviceConfig,
+    CloudHypervisorDiskConfig, CloudHypervisorMemoryConfig, CloudHypervisorNetConfig,
+    CloudHypervisorPayloadConfig, CloudHypervisorPmemConfig, CloudHypervisorResizeRequest,
+    CloudHypervisorRuntime, CloudHypervisorRuntimeConfig, CloudHypervisorRuntimeError,
+    CloudHypervisorVmBuildInputs, CloudHypervisorVmConfig, CloudHypervisorVsockConfig,
+    PreparedErofsPmemDax, VfioGpuDeviceInfo, build_cloud_hypervisor_vm_config,
+    discover_cloud_hypervisor_bin, discover_vfio_gpu_slots_in, is_erofs_image_file,
+    parse_cloud_hypervisor_version, parse_vfio_pci_allowlist, prepare_shared_erofs_dax_image,
+    probe_cloud_hypervisor_capabilities,
+};
 pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAllocator};
 pub use crun::{
     CrunCapabilities, CrunExecHandle, CrunNetworkAttachment, CrunNetworkBackend, CrunNetworkMode,
@@ -229,9 +241,9 @@ pub use mabox_uffd::{
 pub use runtime::{
     CloudRuntimePolicy, ConcurrentExecHandle, EgressHostsReader, FirecrackerHostReport,
     GVisorCapabilities, HostRuntimeReport, LazyMemoryReport, LocalPipeExecSpec, ManagedRuntime,
-    ManagedRuntimeError, RuntimeBackendKind, RuntimeSelection, detect_local_host_memory_info,
-    detect_local_host_memory_mib, parse_macos_vm_stat, probe_gvisor_capabilities,
-    probe_host_runtime_report,
+    ManagedRuntimeError, RuntimeBackendKind, RuntimeSelection, default_advertised_gpu_capacity,
+    detect_local_host_memory_info, detect_local_host_memory_mib, parse_macos_vm_stat,
+    probe_gvisor_capabilities, probe_host_runtime_report,
 };
 pub use vz::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeConfig,
@@ -11886,6 +11898,21 @@ pub struct FirecrackerExecHandle {
 }
 
 impl FirecrackerExecHandle {
+    #[must_use]
+    pub(crate) fn from_guest_agent(
+        sandbox_id: SandboxId,
+        guest_agent: GuestAgentClient,
+        proxy_env: BTreeMap<String, String>,
+        default_cwd: Option<String>,
+    ) -> Self {
+        Self {
+            sandbox_id,
+            guest_agent,
+            proxy_env,
+            default_cwd,
+        }
+    }
+
     /// Executes one command over the microVM's pooled vsock guest-agent channel.
     ///
     /// # Errors

@@ -2921,11 +2921,6 @@ mod tests {
         fs::create_dir_all(&active_dir).unwrap();
         let vsock = active_dir.join(CH_VSOCK_NAME);
         let marker = root.join("graceful-exit.marker");
-        let graceful_child = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(format!("sleep 0.15 && touch \"{}\"", marker.display()))
-            .spawn()
-            .unwrap();
         let tap = TapAttachment {
             slot: 2,
             tap_name: "mbxtap2".to_owned(),
@@ -2981,7 +2976,7 @@ mod tests {
                 sandbox_dir: active_dir.clone(),
                 api_socket: api_sock.clone(),
                 vsock_socket: vsock.clone(),
-                child: Some(graceful_child),
+                child: None,
                 pid: 0,
                 guest_agent: GuestAgentClient::new(&vsock, GUEST_AGENT_PORT),
                 tap_attachment: Some(tap),
@@ -3080,7 +3075,14 @@ mod tests {
         assert_eq!(drain.detached_for_reattach, vec![sb_active.as_str()]);
         assert!(rt.sandboxes[&sb_active].detached);
 
-        // 6. destroy waits for graceful exit within +500ms deadline, deletes dir, and runs VFIO FLR reset!
+        // 6. Spawn graceful-exit child immediately before destroy so +500ms grace waits for marker,
+        //    while mutated `- 500ms` kills at t=0ms before the marker can be written.
+        let graceful_child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("sleep 0.20 && touch \"{}\"", marker.display()))
+            .spawn()
+            .unwrap();
+        rt.sandboxes.get_mut(&sb_active).unwrap().child = Some(graceful_child);
         rt.destroy(&sb_active).unwrap();
         api_done.store(true, std::sync::atomic::Ordering::Release);
         let api_handled = api_server.join().unwrap();

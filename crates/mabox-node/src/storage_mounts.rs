@@ -490,10 +490,6 @@ fn publish_staged_volume_image(tmp_path: &Path, path: &Path) -> Result<(), Strin
             let _ = fs::remove_file(tmp_path);
             Ok(())
         }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(tmp_path);
-            Ok(())
-        }
         Err(_) => {
             if path.exists() {
                 let _ = fs::remove_file(tmp_path);

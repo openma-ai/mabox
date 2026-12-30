@@ -15650,6 +15650,15 @@ fn command_fork_should_auto_assign(node_id: Option<&str>, count: Option<usize>) 
     node_id.is_some() || count.is_some_and(|c| c > 1)
 }
 
+/// Returns `true` only when a fresh fork without an explicit `policy_override`
+/// should auto-branch persistent RWO `MountKind::Volume` mounts.
+const fn should_branch_fork_rwo_volumes(
+    is_primary_replay: bool,
+    has_policy_override: bool,
+) -> bool {
+    !is_primary_replay && !has_policy_override
+}
+
 /// Computes a per-child forked policy and child volume creation requests when
 /// `source_policy` attaches one or more persistent RWO (non-`SharedPosix`)
 /// `MountKind::Volume` mounts. Returns `None` when no RWO volume mounts exist.
@@ -15985,7 +15994,10 @@ async fn execute_fork_request_async(
         // Branch persistent RWO `MountKind::Volume` mounts cleanly for each forked
         // child so RWO volumes never conflict with the live parent sandbox (RWX
         // `SharedPosix` mounts remain shared across parent and children).
-        let child_branched_policy = if !is_primary_replay && params.policy_override.is_none() {
+        let child_branched_policy = if should_branch_fork_rwo_volumes(
+            is_primary_replay,
+            params.policy_override.is_some(),
+        ) {
             if let Some((mut eff_policy, create_reqs)) = source_sb_after.as_ref().and_then(|sb| {
                 branch_fork_rwo_volume_policy(
                     &sb.policy,
@@ -39837,6 +39849,10 @@ mod tests {
             "pg-vol-f-sb-child"
         );
         // Replay with same idempotency_key returns existing child cleanly.
+        assert!(super::should_branch_fork_rwo_volumes(false, false));
+        assert!(!super::should_branch_fork_rwo_volumes(true, false));
+        assert!(!super::should_branch_fork_rwo_volumes(false, true));
+        assert!(!super::should_branch_fork_rwo_volumes(true, true));
         let replay_resp = server
             .dispatch_async("POST", "/v1/command", None, fork_body.as_bytes())
             .await;

@@ -4288,14 +4288,19 @@ impl RuntimeControl for AppleVzRuntime {
             sandbox.lifecycle.is_paused(),
             &sandbox.volume_disks,
         ) {
-            let _ = sandbox.guest_agent.exec_with_options(
-                0,
-                "/bin/sh",
-                vec!["-c".to_owned(), cmd],
-                None,
-                BTreeMap::new(),
-                Some(2_000),
-            );
+            let _ = sandbox
+                .guest_agent
+                .clone()
+                .with_boot_ready_window(Duration::ZERO)
+                .with_timeout(Duration::from_secs(2))
+                .exec_with_options(
+                    0,
+                    "/bin/sh",
+                    vec!["-c".to_owned(), cmd],
+                    None,
+                    BTreeMap::new(),
+                    Some(2_000),
+                );
         }
         sandbox.lifecycle.mark_destroyed();
         if let Some(handle) = &sandbox.proxy_handle {
@@ -6710,6 +6715,11 @@ testWatchdogMain()
             }),
             ..mabox_control::MountSpec::default()
         });
+        // Pre-seed the backing image so same-sandbox restore (`!is_fork`) is distinguished
+        // from a fork colliding with an existing volume file.
+        let existing_vol_path = vols_root.join("acme").join("restored-vol.img");
+        fs::create_dir_all(existing_vol_path.parent().expect("parent")).expect("mkdir vol");
+        fs::write(&existing_vol_path, b"old-vol").expect("seed old vol");
         let r1 = super::materialize_restored_vz_volume_disks(
             &cp_dir,
             &sb_dir,
@@ -6721,8 +6731,30 @@ testWatchdogMain()
         )
         .expect("restore in-place");
         assert_eq!(r1.len(), 1);
-        assert!(r1[0].host_path.starts_with(&vols_root));
-        assert_eq!(fs::read(&r1[0].host_path).expect("read"), b"snap-vol");
+        assert_eq!(r1[0].host_path, existing_vol_path);
+        assert_eq!(fs::read(&r1[0].host_path).expect("read"), b"old-vol");
+
+        // Same-sandbox restore (`!is_fork`) when the backing image does not yet exist clones it.
+        let mut unseeded_pol = rest_pol.clone();
+        unseeded_pol.mounts[0].volume.as_mut().expect("v").volume_id = "unseeded-vol".to_owned();
+        let r1_unseeded = super::materialize_restored_vz_volume_disks(
+            &cp_dir,
+            &sb_dir,
+            &vols_root,
+            &unseeded_pol,
+            &snap_disks,
+            "sb-1",
+            "sb-1",
+        )
+        .expect("restore unseeded in-place");
+        assert_eq!(
+            r1_unseeded[0].host_path,
+            vols_root.join("acme").join("unseeded-vol.img")
+        );
+        assert_eq!(
+            fs::read(&r1_unseeded[0].host_path).expect("read unseeded"),
+            b"snap-vol"
+        );
 
         // Fork to existing volume path falls back to local sandbox_dir/forked_vol_0.img.
         let r2 = super::materialize_restored_vz_volume_disks(

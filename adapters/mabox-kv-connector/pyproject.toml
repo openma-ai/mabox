@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mabox-kv-connector"
+version = "0.1.0"
+description = "Zero-invasion SGLang HiCache L3 and vLLM KVConnectorBase_V1 adapter over mabox Tier-1/Tier-2 VolatileCache + BulkMemory"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+pyo3 = ["maturin>=1.7"]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["mabox_kv_connector*"]
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+python-source = "python"
+module-name = "mabox_kv_connector._native"
+features = ["extension-module"]

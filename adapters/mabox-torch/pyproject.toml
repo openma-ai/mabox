@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mabox-torch"
+version = "0.1.0"
+description = "Zero-invasion PyTorch Distributed Checkpoint (DCP) StorageWriter/StorageReader over mabox BulkMemory + Tier-2 WriteBack with atomic step_N.manifest.json barriers and Spot SIGTERM Evacuate hook"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = ["mabox-kv-connector>=0.1.0"]
+
+[project.optional-dependencies]
+torch = ["torch>=2.3"]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mabox_torch*"]

@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "module": "ai_rl_adapter_lifecycle",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-30T01:55:00Z",
+  "updated_at_utc": "2026-12-30T01:55:00Z",
+  "spec_path": "formal/ilvm/ai_rl_adapter_lifecycle.ilvm",
+  "rust_fsm_path": "adapters/mabox-kv-connector/src/fsm.rs",
+  "paper_tracks": ["ilvm", "security", "ai_rl", "storage"],
+  "issue": 237,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S47 (INV_SKI_RENTAL_AND_PREFETCH_GEN)",
+      "INV-S47 (INV_SHARED_PREFIX_PIN_SURVIVAL)",
+      "INV-S47 (INV_ATOMIC_DCP_MANIFEST_BARRIER)",
+      "INV-SEC13 (INV_TENANT_NAMESPACE_ISOLATION)"
+    ],
+    "liveness": [
+      "INV-L35 (LIVE_OFFLOADING_CONVERGES)",
+      "INV-L35 (LIVE_PREFETCHING_CONVERGES)",
+      "INV-L35 (LIVE_DCP_STAGING_CONVERGES)",
+      "INV-L35 (LIVE_RECONCILE_CONVERGES)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 10940,
+    "edges_explored": 43444,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "dcp_manifest_commit",
+      "kv_offload_put",
+      "kv_prefetch_load"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 24,
+      "total": 24
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/ai_rl_adapter_lifecycle.ilvm --mutate && cargo test --manifest-path adapters/mabox-kv-connector/Cargo.toml && python3 scripts/check_fvdd.py"
+}

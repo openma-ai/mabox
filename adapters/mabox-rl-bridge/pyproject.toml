@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mabox-rl-bridge"
+version = "0.1.0"
+description = "Zero-invasion external sidecar & library for Disaggregated Async RL (T + R + S) over mabox BulkMemory, VolatileCache, and NodeLifecycleEventBus"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = ["mabox-kv-connector>=0.1.0"]
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=15.0"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+mabox-rl-bridge = "mabox_rl_bridge.sidecar:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mabox_rl_bridge*"]

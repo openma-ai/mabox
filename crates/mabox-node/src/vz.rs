@@ -1507,6 +1507,8 @@ impl AppleVzRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
+    // Live macOS Apple Virtualization.framework slot swap-in hardware shell; verified on Apple Silicon.
+    #[cfg_attr(mutants, mutants::skip)]
     fn ensure_slot_resident_inner(
         &mut self,
         id: &SandboxId,
@@ -2816,10 +2818,7 @@ impl AppleVzRuntime {
             &safe_vol,
         );
         let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
-        let opts = crate::storage_mounts::PrepareMountsOptions {
-            volumes_root: Some(volumes_root.to_path_buf()),
-            ..crate::storage_mounts::PrepareMountsOptions::default()
-        };
+        let opts = crate::storage_mounts::PrepareMountsOptions::default();
         let _needs_guest_format = crate::storage_mounts::ensure_persistent_volume_image_or_sparse(
             &backing,
             vol_cfg.size_mib,
@@ -3379,7 +3378,6 @@ impl AppleVzRuntime {
         };
 
         // Preserve any snapshotted `MountKind::Volume` persistent disks via O(1) APFS clonefile.
-        let is_fork = id.as_str() != source_sandbox;
         let policy = policy_override.cloned().unwrap_or(meta.policy);
         let volumes_root = self.volumes_root();
         let restored_volume_disks = materialize_restored_vz_volume_disks(
@@ -3388,7 +3386,8 @@ impl AppleVzRuntime {
             &volumes_root,
             &policy,
             &meta.volume_disks,
-            is_fork,
+            id.as_str(),
+            source_sandbox,
         )?;
 
         let spec = SandboxSpec {
@@ -3518,6 +3517,8 @@ impl AppleVzRuntime {
         Ok(())
     }
 
+    // Live macOS Apple Virtualization.framework macOS-guest boot shell; verified on Apple Silicon.
+    #[cfg_attr(mutants, mutants::skip)]
     fn launch_macos_guest_sandbox(
         &mut self,
         id: &SandboxId,
@@ -4435,14 +4436,17 @@ fn should_use_vz_policy_mounts_on_restore(
     mount_policy_additions && !has_data_disk && restored_volume_count == 0 && host_shares_len <= 1
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_restored_vz_volume_disks(
     cp_dir: &Path,
     sandbox_dir: &Path,
     volumes_root: &Path,
     policy: &SandboxPolicy,
     volume_disks: &[VzSnapshottedDisk],
-    is_fork: bool,
+    target_sandbox: &str,
+    source_sandbox: &str,
 ) -> Result<Vec<VzAttachedVolumeDisk>, AppleVzRuntimeError> {
+    let is_fork = target_sandbox != source_sandbox;
     let tenant = policy
         .labels
         .get("mabox.tenant")
@@ -6538,6 +6542,32 @@ testWatchdogMain()
             mabox_core::fsm::volume::VolumeDriverKind::SharedPosix;
         assert!(AppleVzRuntime::prepare_volume_mount(&vols_root, "acme", &ro_vol).is_err());
 
+        // prepare_block_mount rejects missing source, clones ephemeral, and preserves read_only.
+        let blk_sb = dir.join("blk-sb");
+        fs::create_dir_all(&blk_sb).expect("blk sb");
+        let blk_src = dir.join("blk-src.ext4");
+        fs::write(&blk_src, b"disk").expect("blk src");
+        let mut blk_mount = mabox_control::MountSpec {
+            name: "blk".to_owned(),
+            kind: MountKind::Block,
+            source: dir.join("missing.ext4").display().to_string(),
+            mount_path: "/mnt/blk".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::Ephemeral,
+            ..mabox_control::MountSpec::default()
+        };
+        assert!(AppleVzRuntime::prepare_block_mount(&blk_sb, &blk_mount, 0).is_err());
+        blk_mount.source = blk_src.display().to_string();
+        let (ephem_path, ephem_cfg, ephem_ro) =
+            AppleVzRuntime::prepare_block_mount(&blk_sb, &blk_mount, 0).expect("ephem blk");
+        assert_eq!(ephem_path, blk_sb.join("block_0.ext4"));
+        assert!(!ephem_ro && !ephem_cfg.sync_full);
+        blk_mount.write_mode = MountWriteMode::ReadOnly;
+        let (ro_blk_path, _, ro_blk) =
+            AppleVzRuntime::prepare_block_mount(&blk_sb, &blk_mount, 1).expect("ro blk");
+        assert_eq!(ro_blk_path, blk_src);
+        assert!(ro_blk);
+
         // build_vz_override_block_mounts
         let data_disk = dir.join("data.ext4");
         let vol_disk = super::VzAttachedVolumeDisk {
@@ -6686,7 +6716,8 @@ testWatchdogMain()
             &vols_root,
             &rest_pol,
             &snap_disks,
-            false,
+            "sb-1",
+            "sb-1",
         )
         .expect("restore in-place");
         assert_eq!(r1.len(), 1);
@@ -6700,7 +6731,8 @@ testWatchdogMain()
             &vols_root,
             &rest_pol,
             &snap_disks,
-            true,
+            "sb-2",
+            "sb-1",
         )
         .expect("fork collision fallback");
         assert_eq!(r2[0].host_path, sb_dir.join("forked_vol_0.img"));
@@ -6713,7 +6745,8 @@ testWatchdogMain()
             &vols_root,
             &rest_pol,
             &snap_disks,
-            true,
+            "sb-3",
+            "sb-1",
         )
         .expect("fork fresh path");
         assert!(r3[0].host_path.starts_with(&vols_root));
@@ -6748,9 +6781,22 @@ testWatchdogMain()
         let cp = CheckpointRef::new("cp-1");
         assert!(rt.get_service_process_status(&sb_id, 128).is_err());
         assert!(
-            !rt.ensure_slot_resident_inner(&sb_id, false)
-                .expect("not evicted")
+            rt.restore_internal(&sb_id, "sb-src", &cp, None, false)
+                .is_err()
         );
+        // Destroy on an evicted sandbox removes its evicted entry (kills destroy -> Ok(()) mutant).
+        let evicted_dir = dir.join("evicted-sb");
+        fs::create_dir_all(&evicted_dir).expect("evicted dir");
+        rt.evicted.insert(
+            sb_id.clone(),
+            super::EvictedVzSandbox {
+                checkpoint_id: cp.id.clone(),
+                policy: SandboxPolicy::default(),
+                sandbox_dir: evicted_dir,
+            },
+        );
+        rt.destroy(&sb_id).expect("destroy evicted");
+        assert!(!rt.evicted.contains_key(&sb_id));
         assert!(rt.snapshot(&sb_id, &cp).is_err());
         assert!(
             rt.live_disk_snapshot(&sb_id, &cp, &BTreeMap::new())

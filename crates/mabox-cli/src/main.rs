@@ -5659,7 +5659,7 @@ fn parse_create_flags(
             }
             "--service" => {
                 flags.service_mode = true;
-                i += 1;
+                i = i.saturating_add(1);
             }
             "--service-cmd" => {
                 let raw = take_value(args, &mut i, "--service-cmd")?;

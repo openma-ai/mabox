@@ -590,6 +590,24 @@ pub(crate) fn ensure_persistent_volume_image_or_sparse(
     allocate_sparse_volume_if_mke2fs_missing(path, size_mib, res)
 }
 
+/// Resolves the persistent volumes root directory from an optional
+/// `MABOX_VOLUMES_DIR` environment override, falling back to `fallback_dir`.
+pub(crate) fn resolve_volumes_root_from_env(
+    env_override: Option<&std::ffi::OsStr>,
+    fallback_dir: &Path,
+) -> PathBuf {
+    env_override
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| fallback_dir.to_path_buf(), PathBuf::from)
+}
+
+/// Resolves the host persistent volumes root directory from `MABOX_VOLUMES_DIR`
+/// or `fallback_dir`.
+pub(crate) fn resolve_volumes_root_with_fallback(fallback_dir: &Path) -> PathBuf {
+    let env_val = std::env::var_os("MABOX_VOLUMES_DIR");
+    resolve_volumes_root_from_env(env_val.as_deref(), fallback_dir)
+}
+
 /// Performs an O(1) copy-on-write clone (APFS `clonefile` / Linux `FICLONE`
 /// with byte-copy fallback) of a persistent volume image from `src_volume_id`
 /// to `dst_volume_id` within the same tenant.
@@ -3800,8 +3818,20 @@ done
             .is_err()
         );
 
-        // clone_persistent_volume_image: missing src fails, existing src clones.
+        // resolve_volumes_root_from_env respects non-empty override and falls back on None/empty.
         let vols_root = base.join("vols");
+        assert_eq!(resolve_volumes_root_from_env(None, &vols_root), vols_root);
+        assert_eq!(
+            resolve_volumes_root_from_env(Some(std::ffi::OsStr::new("")), &vols_root),
+            vols_root
+        );
+        let custom_vols = base.join("custom-vols");
+        assert_eq!(
+            resolve_volumes_root_from_env(Some(custom_vols.as_os_str()), &vols_root),
+            custom_vols
+        );
+
+        // clone_persistent_volume_image: missing src fails, existing src clones.
         assert!(clone_persistent_volume_image(&vols_root, "acme", "no-such", "dst").is_err());
         let cloned =
             clone_persistent_volume_image(&vols_root, "acme", "pg", "pg-clone").expect("clone pg");

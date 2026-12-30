@@ -2867,10 +2867,14 @@ pub(crate) fn evaluate_firecracker_post_boot_guest_actions(
     default_env: &BTreeMap<String, String>,
     default_cwd: Option<&str>,
     policy: &SandboxPolicy,
-) -> (bool, bool) {
+) -> Option<(bool, bool)> {
     let has_defaults = !default_env.is_empty() || default_cwd.is_some();
     let should_start_service = policy_requests_oci_service(policy);
-    (has_defaults, should_start_service)
+    if has_defaults || should_start_service {
+        Some((has_defaults, should_start_service))
+    } else {
+        None
+    }
 }
 
 /// Re-links any persistent `MountKind::Volume` images into
@@ -6211,9 +6215,9 @@ impl FirecrackerRuntime {
         src_volume_id: &str,
         dst_volume_id: &str,
     ) -> Result<PathBuf, FirecrackerRuntimeError> {
-        let volumes_root = std::env::var_os("MABOX_VOLUMES_DIR")
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| self.storage.root().join("volumes"), PathBuf::from);
+        let volumes_root = storage_mounts::resolve_volumes_root_with_fallback(
+            &self.storage.root().join("volumes"),
+        );
         storage_mounts::clone_persistent_volume_image(
             &volumes_root,
             tenant,
@@ -7666,12 +7670,13 @@ impl FirecrackerRuntime {
             .with_boot_ready_window(Duration::from_secs(10));
         let default_env = merged_sandbox_default_env(&normalized_policy, &proxy_env);
         let default_cwd = normalized_policy.template_workdir.clone();
-        let (has_defaults, should_start_service) = evaluate_firecracker_post_boot_guest_actions(
-            &default_env,
-            default_cwd.as_deref(),
-            &normalized_policy,
-        );
-        if has_defaults || should_start_service {
+        if let Some((has_defaults, should_start_service)) =
+            evaluate_firecracker_post_boot_guest_actions(
+                &default_env,
+                default_cwd.as_deref(),
+                &normalized_policy,
+            )
+        {
             let sync_client = guest_agent.clone();
             let service_policy = normalized_policy.clone();
             let _ = thread::Builder::new()
@@ -11129,9 +11134,9 @@ impl FirecrackerRuntime {
 
         // Re-link any persistent `MountKind::Volume` images into `<sandbox_dir>/mounts/volume_{idx}.img`
         // so Firecracker's `PUT /snapshot/load` finds the attached virtio-blk drives.
-        let volumes_root = std::env::var_os("MABOX_VOLUMES_DIR")
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| self.storage.root().join("volumes"), PathBuf::from);
+        let volumes_root = storage_mounts::resolve_volumes_root_with_fallback(
+            &self.storage.root().join("volumes"),
+        );
         let _ =
             relink_firecracker_persistent_volumes(&volumes_root, &sandbox_dir, normalized_policy)
                 .map_err(FirecrackerRuntimeError::Policy)?;
@@ -21536,17 +21541,21 @@ pub(crate) mod test_script_util {
                 None,
                 &SandboxPolicy::default()
             ),
-            (false, false)
+            None
         );
         let mut env_map = BTreeMap::new();
         env_map.insert("A".to_owned(), "1".to_owned());
         assert_eq!(
             evaluate_firecracker_post_boot_guest_actions(&env_map, None, &SandboxPolicy::default()),
-            (true, false)
+            Some((true, false))
+        );
+        assert_eq!(
+            evaluate_firecracker_post_boot_guest_actions(&empty_env, None, &pol),
+            Some((false, true))
         );
         assert_eq!(
             evaluate_firecracker_post_boot_guest_actions(&empty_env, Some("/app"), &pol),
-            (true, true)
+            Some((true, true))
         );
 
         // relink_firecracker_persistent_volumes skips non-Volume mounts and links Volume backing files.

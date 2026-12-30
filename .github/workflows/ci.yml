@@ -511,8 +511,9 @@ jobs:
       - name: Run mabox Python SDK test suite
         working-directory: sdk/python
         run: python3 -m unittest discover -s tests -v
-      - name: Run external AI/RL adapter test suites (Issue #237)
+      - name: Run external AI/RL adapter test suites (Issue #237, #116)
         run: |
           PYTHONPATH=adapters/mabox-kv-connector/python python3 -m unittest discover -s adapters/mabox-kv-connector/tests -v
           PYTHONPATH=adapters/mabox-torch:adapters/mabox-kv-connector/python python3 -m unittest discover -s adapters/mabox-torch/tests -v
           PYTHONPATH=adapters/mabox-rl-bridge:adapters/mabox-kv-connector/python python3 -m unittest discover -s adapters/mabox-rl-bridge/tests -v
+          PYTHONPATH=adapters/mabox-lance python3 -m unittest discover -s adapters/mabox-lance/tests -v

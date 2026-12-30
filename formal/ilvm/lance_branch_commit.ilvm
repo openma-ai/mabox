@@ -1,0 +1,523 @@
+// First-Principles ILVM v1.0 specification: Serverless LanceDB over mabox-vfs
+// & AZ Peer CAS — Optimistic Versioned Commits, O(1) Isolated Branching, and
+// Shared Peer CAS Read Safety (Issue #116, INV-S48 / INV-L36 / INV-SEC14).
+//
+// Proves all mandatory safety, security, and liveness invariants:
+//   1. INV_FRAGMENT_DURABLE_BEFORE_MANIFEST (INV-S48):
+//      - No Lance `_versions/{v}.manifest` is ever committed before its immutable
+//        `.lance` data/index fragment is durably persisted in OSS/R2 via WORM
+//        `mabox-vfs` `WriteThrough` (`fragment_durable == true`).
+//   2. INV_OPTIMISTIC_CAS_NO_LOST_UPDATE (INV-S48):
+//      - Concurrent writers targeting `main` use conditional optimistic commits
+//        (`If-None-Match: *` on `_versions/{base+1}.manifest`). Stale-base
+//        writers receive a deterministic conflict and retry cleanly without
+//        overwriting or losing committed versions.
+//   3. INV_BRANCH_ISOLATION_AND_SHARED_CAS (INV-S48):
+//      - Isolated Agent/PR evaluation branches (`lance_branches/<branch>/`)
+//        read parent immutable fragments at `base_version` and commit strictly
+//        to branch manifests without mutating or corrupting `main_version`.
+//      - Shared `#85` AZ Peer CAS / `FUSE_PASSTHROUGH` cached fragments holding
+//        active multi-sandbox `reader_pins > 0` are never evicted.
+//   4. INV_TENANT_AND_WORM_NON_INTERFERENCE (INV-SEC14):
+//      - Every fragment write and manifest commit requires valid tenant
+//        authorization and strict WORM mount posture (`allow_overwrite == false`,
+//        `allow_delete == false`, `use_if_match == true`, zero guest creds).
+//   5. Liveness (INV-L36):
+//      - `LIVE_WRITER_A_CONVERGES`, `LIVE_WRITER_B_CONVERGES`,
+//        `LIVE_RECONCILE_CONVERGES`.
+
+module lance_branch_commit version 1
+
+type WriterPhase = enum {
+  Idle,
+  StagingFragment,
+  FragmentReady,
+  Committing,
+  ConflictRetry
+}
+
+state LanceBranchCommit {
+  // Authoritative monotonic `main` Lance dataset version (1..=3).
+  main_version: u64 = 1,
+
+  // Writer A (always commits optimistically against `main`).
+  writer_a_phase: WriterPhase = Idle,
+  writer_a_base_ver: u64 = 1,
+  writer_a_frag_durable: bool = false,
+
+  // Writer B (can compete against `main` OR commit on an isolated branch).
+  writer_b_phase: WriterPhase = Idle,
+  writer_b_on_branch: bool = false,
+  writer_b_base_ver: u64 = 1,
+  writer_b_frag_durable: bool = false,
+
+  // Isolated O(1) Lance branch (`lance_branches/<branch>/`).
+  branch_exists: bool = false,
+  branch_base_main_ver: u64 = 0,
+  branch_version: u64 = 0,
+
+  // Multi-sandbox shared `#85` Peer CAS / `FUSE_PASSTHROUGH` read pins.
+  reader_pins: u64 = 0,
+  cas_fragment_resident: bool = true,
+
+  // Security & WORM posture + ambiguous RPC reconcile & post-effect ACK latches.
+  tenant_authorized: bool = true,
+  worm_mount_valid: bool = true,
+  needs_reconcile: bool = false,
+  writer_a_frag_acked: bool = false,
+  writer_a_commit_acked: bool = false,
+  writer_b_frag_acked: bool = false,
+  writer_b_commit_acked: bool = false,
+
+  // Violation latches (must stay false in every reachable state).
+  ever_unverified_manifest: bool = false,
+  ever_lost_update_overwrite: bool = false,
+  ever_branch_corrupted_main: bool = false,
+  ever_pinned_cas_evicted: bool = false,
+  ever_security_or_worm_breach: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  // WORM immutable `.lance` fragment upload (WriteThrough to OSS/R2).
+  mutating driver_put_immutable_fragment(is_b: bool) -> ()
+    apply {
+      if tenant_authorized == false || worm_mount_valid == false {
+        ever_security_or_worm_breach = true;
+      } else {
+        if is_b == false {
+          if writer_a_phase == StagingFragment {
+            writer_a_frag_durable = true;
+            writer_a_phase = FragmentReady;
+          }
+        } else {
+          if writer_b_phase == StagingFragment {
+            writer_b_frag_durable = true;
+            writer_b_phase = FragmentReady;
+          }
+        }
+      }
+    };
+
+  // Conditional optimistic manifest commit (`If-None-Match: *` on `_versions/{v}.manifest`).
+  mutating driver_conditional_manifest_commit(is_b: bool, expected_base: u64, on_branch: bool) -> ()
+    apply {
+      if tenant_authorized == false || worm_mount_valid == false {
+        ever_security_or_worm_breach = true;
+      } else {
+        if is_b == false {
+          if writer_a_phase == Committing {
+            if writer_a_frag_durable == false {
+              ever_unverified_manifest = true;
+            } else {
+              if expected_base != main_version {
+                // Stale base caught by conditional If-None-Match -> ConflictRetry (no lost update!).
+                writer_a_phase = ConflictRetry;
+              } else {
+                main_version = main_version + 1;
+                writer_a_frag_durable = false;
+                writer_a_phase = Idle;
+              }
+            }
+          }
+        } else {
+          if writer_b_phase == Committing {
+            if writer_b_frag_durable == false {
+              ever_unverified_manifest = true;
+            } else {
+              if on_branch == true {
+                if branch_exists == false {
+                  ever_branch_corrupted_main = true;
+                } else {
+                  // Branch commits NEVER mutate `main_version`!
+                  branch_version = branch_version + 1;
+                  writer_b_frag_durable = false;
+                  writer_b_phase = Idle;
+                }
+              } else {
+                if expected_base != main_version {
+                  writer_b_phase = ConflictRetry;
+                } else {
+                  main_version = main_version + 1;
+                  writer_b_frag_durable = false;
+                  writer_b_phase = Idle;
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+}
+
+invariant INV_FRAGMENT_DURABLE_BEFORE_MANIFEST "Immutable Lance fragments MUST be durable before committing any version manifest" {
+  ever_unverified_manifest == false &&
+  ever_illegal_transition == false &&
+  (writer_a_phase == FragmentReady => writer_a_frag_durable == true) &&
+  (writer_a_phase == Committing => writer_a_frag_durable == true) &&
+  (writer_b_phase == FragmentReady => writer_b_frag_durable == true) &&
+  (writer_b_phase == Committing => writer_b_frag_durable == true) &&
+  (writer_a_frag_acked == true => writer_a_frag_durable == true) &&
+  (writer_b_frag_acked == true => writer_b_frag_durable == true)
+}
+
+invariant INV_OPTIMISTIC_CAS_NO_LOST_UPDATE "Optimistic conditional manifest commits preserve monotonic main versions with zero lost updates" {
+  ever_lost_update_overwrite == false &&
+  main_version >= 1 && main_version <= 3 &&
+  writer_a_base_ver >= 1 && writer_a_base_ver <= main_version &&
+  writer_b_base_ver >= 1 && writer_b_base_ver <= main_version &&
+  (writer_a_commit_acked == true => writer_a_phase != Committing) &&
+  (writer_b_commit_acked == true => writer_b_phase != Committing)
+}
+
+invariant INV_BRANCH_ISOLATION_AND_SHARED_CAS "Isolated Lance branches never corrupt main and pinned Peer CAS fragments survive LRU eviction" {
+  ever_branch_corrupted_main == false &&
+  ever_pinned_cas_evicted == false &&
+  branch_version <= 2 &&
+  branch_base_main_ver <= main_version &&
+  (branch_exists == false => branch_version == 0 && branch_base_main_ver == 0) &&
+  (writer_b_on_branch == true => branch_exists == true) &&
+  reader_pins <= 2 &&
+  (reader_pins > 0 => cas_fragment_resident == true)
+}
+
+invariant INV_TENANT_AND_WORM_NON_INTERFERENCE "All fragment writes and manifest commits fail closed without tenant authorization and WORM mount posture" {
+  ever_security_or_worm_breach == false &&
+  ((tenant_authorized == false || worm_mount_valid == false) =>
+    writer_a_phase != StagingFragment &&
+    writer_a_phase != Committing &&
+    writer_b_phase != StagingFragment &&
+    writer_b_phase != Committing)
+}
+
+eventually strong_fair LIVE_WRITER_A_CONVERGES "Every active Writer A transaction converges cleanly to Idle" {
+  writer_a_phase != Idle ~> writer_a_phase == Idle
+}
+
+eventually strong_fair LIVE_WRITER_B_CONVERGES "Every active Writer B transaction converges cleanly to Idle" {
+  writer_b_phase != Idle ~> writer_b_phase == Idle
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES "Every ambiguous fragment or manifest RPC reconciles cleanly" {
+  needs_reconcile == true ~> needs_reconcile == false
+}
+
+// ============================================================================
+// 1. Writer A (Optimistic Main Commit)
+// ============================================================================
+
+flow writer_a_stage_fragment()
+  requires writer_a_phase == Idle && main_version < 3 && tenant_authorized == true && worm_mount_valid == true && needs_reconcile == false
+{
+  if writer_a_phase != Idle || main_version >= 3 || tenant_authorized != true || worm_mount_valid != true || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_writer_a_stage");
+  }
+  writer_a_base_ver = main_version;
+  writer_a_frag_durable = false;
+  writer_a_frag_acked = false;
+  writer_a_commit_acked = false;
+  writer_a_phase = StagingFragment;
+  needs_reconcile = true;
+
+  @writer_a_put_fragment
+  perform driver_put_immutable_fragment(false) on {
+    Rejected => {
+      if writer_a_phase == StagingFragment {
+        writer_a_phase = Idle;
+        needs_reconcile = false;
+      }
+      return Err("writer_a_fragment_rejected");
+    },
+    Ambiguous => {
+      return Err("writer_a_fragment_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  writer_a_frag_acked = true;
+  return Ok();
+}
+
+flow writer_a_commit_manifest()
+  requires writer_a_phase == FragmentReady && writer_a_frag_durable == true && main_version < 3 && tenant_authorized == true && worm_mount_valid == true && needs_reconcile == false
+{
+  if writer_a_phase != FragmentReady || writer_a_frag_durable != true || main_version >= 3 || tenant_authorized != true || worm_mount_valid != true || needs_reconcile != false {
+    ever_unverified_manifest = true;
+    return Err("illegal_writer_a_commit");
+  }
+  writer_a_phase = Committing;
+  writer_a_frag_acked = false;
+  writer_a_commit_acked = false;
+  needs_reconcile = true;
+  let base = writer_a_base_ver;
+
+  @writer_a_commit_manifest
+  perform driver_conditional_manifest_commit(false, base, false) on {
+    Rejected => {
+      if writer_a_phase == Committing {
+        writer_a_phase = ConflictRetry;
+        needs_reconcile = false;
+      }
+      return Err("writer_a_commit_rejected");
+    },
+    Ambiguous => {
+      return Err("writer_a_commit_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  writer_a_commit_acked = true;
+  return Ok();
+}
+
+flow writer_a_resolve_conflict_or_abort()
+  requires (writer_a_phase == ConflictRetry || writer_a_phase == FragmentReady) && needs_reconcile == false
+{
+  if (writer_a_phase != ConflictRetry && writer_a_phase != FragmentReady) || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_writer_a_abort");
+  }
+  writer_a_frag_durable = false;
+  writer_a_frag_acked = false;
+  writer_a_commit_acked = false;
+  writer_a_phase = Idle;
+  return Ok();
+}
+
+// ============================================================================
+// 2. O(1) Isolated Branch Creation & Writer B (Main Competition OR Branch)
+// ============================================================================
+
+flow create_isolated_branch()
+  requires branch_exists == false && tenant_authorized == true && worm_mount_valid == true && needs_reconcile == false
+{
+  if branch_exists != false || tenant_authorized != true || worm_mount_valid != true || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_create_branch");
+  }
+  branch_exists = true;
+  branch_base_main_ver = main_version;
+  branch_version = 0;
+  return Ok();
+}
+
+flow writer_b_stage_main_fragment()
+  requires writer_b_phase == Idle && main_version < 3 && tenant_authorized == true && worm_mount_valid == true && needs_reconcile == false
+{
+  if writer_b_phase != Idle || main_version >= 3 || tenant_authorized != true || worm_mount_valid != true || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_writer_b_stage_main");
+  }
+  writer_b_on_branch = false;
+  writer_b_base_ver = main_version;
+  writer_b_frag_durable = false;
+  writer_b_frag_acked = false;
+  writer_b_commit_acked = false;
+  writer_b_phase = StagingFragment;
+  needs_reconcile = true;
+
+  @writer_b_put_main_fragment
+  perform driver_put_immutable_fragment(true) on {
+    Rejected => {
+      if writer_b_phase == StagingFragment {
+        writer_b_phase = Idle;
+        needs_reconcile = false;
+      }
+      return Err("writer_b_fragment_rejected");
+    },
+    Ambiguous => {
+      return Err("writer_b_fragment_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  writer_b_frag_acked = true;
+  return Ok();
+}
+
+flow writer_b_stage_branch_fragment()
+  requires writer_b_phase == Idle && branch_exists == true && branch_version < 2 && tenant_authorized == true && worm_mount_valid == true && needs_reconcile == false
+{
+  if writer_b_phase != Idle || branch_exists != true || branch_version >= 2 || tenant_authorized != true || worm_mount_valid != true || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_writer_b_stage_branch");
+  }
+  writer_b_on_branch = true;
+  writer_b_base_ver = branch_base_main_ver;
+  writer_b_frag_durable = false;
+  writer_b_frag_acked = false;
+  writer_b_commit_acked = false;
+  writer_b_phase = StagingFragment;
+  needs_reconcile = true;
+
+  @writer_b_put_branch_fragment
+  perform driver_put_immutable_fragment(true) on {
+    Rejected => {
+      if writer_b_phase == StagingFragment {
+        writer_b_phase = Idle;
+        writer_b_on_branch = false;
+        needs_reconcile = false;
+      }
+      return Err("writer_b_branch_fragment_rejected");
+    },
+    Ambiguous => {
+      return Err("writer_b_branch_fragment_ambiguous");
+    }
+  };
+
+  needs_reconcile = false;
+  writer_b_frag_acked = true;
+  return Ok();
+}
+
+flow writer_b_commit_manifest()
+  requires writer_b_phase == FragmentReady && writer_b_frag_durable == true && tenant_authorized == true && worm_mount_valid == true && needs_reconcile == false && ((writer_b_on_branch == false && main_version < 3) || (writer_b_on_branch == true && branch_version < 2))
+{
+  if writer_b_phase != FragmentReady || writer_b_frag_durable != true || tenant_authorized != true || worm_mount_valid != true || needs_reconcile != false {
+    ever_unverified_manifest = true;
+    return Err("illegal_writer_b_commit");
+  }
+  writer_b_phase = Committing;
+  writer_b_frag_acked = false;
+  writer_b_commit_acked = false;
+  needs_reconcile = true;
+  let base = writer_b_base_ver;
+  let on_br = writer_b_on_branch;
+
+  @writer_b_commit_manifest
+  perform driver_conditional_manifest_commit(true, base, on_br) on {
+    Rejected => {
+      if writer_b_phase == Committing {
+        writer_b_phase = ConflictRetry;
+        needs_reconcile = false;
+      }
+      return Err("writer_b_commit_rejected");
+    },
+    Ambiguous => {
+      return Err("writer_b_commit_ambiguous");
+    }
+  };
+
+  if writer_b_phase == Idle {
+    writer_b_on_branch = false;
+  }
+  needs_reconcile = false;
+  writer_b_commit_acked = true;
+  return Ok();
+}
+
+flow writer_b_resolve_conflict_or_abort()
+  requires (writer_b_phase == ConflictRetry || writer_b_phase == FragmentReady) && needs_reconcile == false
+{
+  if (writer_b_phase != ConflictRetry && writer_b_phase != FragmentReady) || needs_reconcile != false {
+    ever_illegal_transition = true;
+    return Err("illegal_writer_b_abort");
+  }
+  writer_b_frag_durable = false;
+  writer_b_frag_acked = false;
+  writer_b_commit_acked = false;
+  writer_b_on_branch = false;
+  writer_b_phase = Idle;
+  return Ok();
+}
+
+// ============================================================================
+// 3. Shared `#85` AZ Peer CAS / `FUSE_PASSTHROUGH` Multi-Sandbox Read Pins
+// ============================================================================
+
+flow acquire_shared_cas_reader_pin()
+  requires tenant_authorized == true && cas_fragment_resident == true && reader_pins < 2
+{
+  if tenant_authorized != true || cas_fragment_resident != true || reader_pins >= 2 {
+    ever_illegal_transition = true;
+    return Err("illegal_acquire_cas_pin");
+  }
+  reader_pins = reader_pins + 1;
+  return Ok();
+}
+
+flow release_shared_cas_reader_pin()
+  requires reader_pins > 0
+{
+  if reader_pins == 0 {
+    ever_illegal_transition = true;
+    return Err("illegal_release_cas_pin");
+  }
+  reader_pins = reader_pins - 1;
+  return Ok();
+}
+
+flow evict_unpinned_cas_fragment()
+  requires cas_fragment_resident == true && reader_pins == 0
+{
+  if cas_fragment_resident != true || reader_pins != 0 {
+    ever_pinned_cas_evicted = true;
+    return Err("illegal_evict_pinned_cas");
+  }
+  cas_fragment_resident = false;
+  return Ok();
+}
+
+flow hydrate_cas_fragment_from_oss()
+  requires tenant_authorized == true && cas_fragment_resident == false
+{
+  if tenant_authorized != true || cas_fragment_resident != false {
+    ever_illegal_transition = true;
+    return Err("illegal_hydrate_cas");
+  }
+  cas_fragment_resident = true;
+  return Ok();
+}
+
+// ============================================================================
+// 4. Reconcile Ambiguous RPC & Fail-Closed Auth / WORM Posture Checks
+// ============================================================================
+
+flow reconcile_ambiguous_rpc()
+  requires needs_reconcile == true
+{
+  if needs_reconcile != true {
+    ever_illegal_transition = true;
+    return Err("illegal_reconcile");
+  }
+  if writer_a_phase == StagingFragment {
+    writer_a_phase = Idle;
+  }
+  if writer_a_phase == Committing {
+    writer_a_phase = ConflictRetry;
+  }
+  if writer_b_phase == StagingFragment {
+    writer_b_phase = Idle;
+    writer_b_on_branch = false;
+  }
+  if writer_b_phase == Committing {
+    writer_b_phase = ConflictRetry;
+  }
+  needs_reconcile = false;
+  return Ok();
+}
+
+flow revoke_auth_or_worm_posture()
+  requires needs_reconcile == false && writer_a_phase != StagingFragment && writer_a_phase != Committing && writer_b_phase != StagingFragment && writer_b_phase != Committing && tenant_authorized == true
+{
+  if needs_reconcile != false || writer_a_phase == StagingFragment || writer_a_phase == Committing || writer_b_phase == StagingFragment || writer_b_phase == Committing {
+    ever_security_or_worm_breach = true;
+    return Err("illegal_revoke_midflight");
+  }
+  tenant_authorized = false;
+  worm_mount_valid = false;
+  return Ok();
+}
+
+flow restore_auth_and_worm_posture()
+  requires tenant_authorized == false || worm_mount_valid == false
+{
+  if tenant_authorized == true && worm_mount_valid == true {
+    ever_illegal_transition = true;
+    return Err("illegal_restore_already_valid");
+  }
+  tenant_authorized = true;
+  worm_mount_valid = true;
+  return Ok();
+}

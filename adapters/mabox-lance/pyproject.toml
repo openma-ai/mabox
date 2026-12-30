@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mabox-lance"
+version = "0.1.0"
+description = "Zero-invasion Serverless LanceDB + DuckDB Arrow zero-copy dual-engine lakehouse adapter over mabox-vfs & AZ Peer CAS (Issue #116)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+
+[project.optional-dependencies]
+lakehouse = ["lancedb>=0.15", "duckdb>=1.1", "pyarrow>=17.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mabox_lance*"]

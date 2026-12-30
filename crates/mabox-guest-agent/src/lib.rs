@@ -37,6 +37,28 @@ const OCI_OPAQUE_MARKER: &str = ".wh..wh..opq";
 const EXIT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const INTERACTIVE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const EROFS_SUPER_OFFSET: u64 = 1024;
+const EROFS_SUPER_MAGIC_LE: [u8; 4] = 0xE0F5_E1E2_u32.to_le_bytes();
+
+/// Inspects a block/pmem device's on-disk superblock magic bytes to distinguish
+/// `xfs`, `erofs`, and default `ext4` filesystems for guest PID 1 auto-mount.
+#[must_use]
+pub fn detect_block_fs_type(device: &str) -> &'static str {
+    let Ok(mut file) = File::open(device) else {
+        return "ext4";
+    };
+    let mut magic = [0_u8; 4];
+    if file.read_exact(&mut magic).is_ok() && &magic == b"XFSB" {
+        return "xfs";
+    }
+    if file.seek(SeekFrom::Start(EROFS_SUPER_OFFSET)).is_ok()
+        && file.read_exact(&mut magic).is_ok()
+        && magic == EROFS_SUPER_MAGIC_LE
+    {
+        return "erofs";
+    }
+    "ext4"
+}
 #[cfg(unix)]
 const GUEST_IMAGE_CONFIG_FILE: &str = "/etc/mabox/image-config.json";
 
@@ -6689,5 +6711,41 @@ mod tests {
             Payload::PathRemoved { removed: true }
         );
         assert!(!dir.path.join("nested").exists());
+    }
+
+    #[test]
+    fn detect_block_fs_type_distinguishes_xfs_erofs_and_ext4() {
+        let dir = TempDir::new("detect-block-fs");
+        let xfs_file = dir.path.join("vol.xfs");
+        let erofs_file = dir.path.join("vol.erofs");
+        let short_ext4 = dir.path.join("short.ext4");
+        let long_ext4 = dir.path.join("long.ext4");
+        fs::write(&xfs_file, b"XFSB\x00\x00\x10\x00").expect("write xfs");
+        fs::write(&short_ext4, b"\x00\x00\x00\x00ext4").expect("write short ext4");
+        fs::write(&long_ext4, vec![0_u8; 1028]).expect("write long ext4");
+        let mut erofs_buf = vec![0_u8; 1028];
+        erofs_buf[1024..1028].copy_from_slice(&0xE0F5_E1E2_u32.to_le_bytes());
+        fs::write(&erofs_file, &erofs_buf).expect("write erofs");
+
+        assert_eq!(
+            super::detect_block_fs_type(xfs_file.to_str().unwrap()),
+            "xfs"
+        );
+        assert_eq!(
+            super::detect_block_fs_type(erofs_file.to_str().unwrap()),
+            "erofs"
+        );
+        assert_eq!(
+            super::detect_block_fs_type(short_ext4.to_str().unwrap()),
+            "ext4"
+        );
+        assert_eq!(
+            super::detect_block_fs_type(long_ext4.to_str().unwrap()),
+            "ext4"
+        );
+        assert_eq!(
+            super::detect_block_fs_type(dir.path.join("missing.img").to_str().unwrap()),
+            "ext4"
+        );
     }
 }

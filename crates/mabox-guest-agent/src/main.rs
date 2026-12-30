@@ -26,6 +26,8 @@ use mabox_guest_agent::GuestAgent;
 use mabox_guest_agent::cgroup::{
     CGROUP2_MOUNT_POINT, CgroupMountOutcome, mount_cgroup_v2_hierarchy_with,
 };
+#[cfg(any(target_os = "linux", test))]
+use mabox_guest_agent::detect_block_fs_type;
 #[cfg(target_os = "linux")]
 use mabox_protocol::GUEST_VFS_VSOCK_PORT;
 #[cfg(unix)]
@@ -354,28 +356,6 @@ fn grow_root_ext4_online() {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn detect_block_fs_type(device: &str) -> &'static str {
-    use std::io::{Read, Seek, SeekFrom};
-    const EROFS_SUPER_OFFSET: u64 = 1024;
-    const EROFS_SUPER_MAGIC_LE: [u8; 4] = 0xE0F5_E1E2_u32.to_le_bytes();
-
-    let Ok(mut file) = std::fs::File::open(device) else {
-        return "ext4";
-    };
-    let mut magic = [0_u8; 4];
-    if file.read_exact(&mut magic).is_ok() && &magic == b"XFSB" {
-        return "xfs";
-    }
-    if file.seek(SeekFrom::Start(EROFS_SUPER_OFFSET)).is_ok()
-        && file.read_exact(&mut magic).is_ok()
-        && magic == EROFS_SUPER_MAGIC_LE
-    {
-        return "erofs";
-    }
-    "ext4"
-}
-
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines)]
 fn mount_guest_blk_directive(idx: usize, device: &str, mount_path: &str, mode: GuestBlkMode) {
@@ -520,7 +500,7 @@ fn mount_guest_pmem_directive(idx: usize, device: &str, mount_path: &str, epheme
         for opts in [Some("dax=always"), Some("dax"), None] {
             match nix::mount::mount(Some(device), target, Some(fs_type), ro_flags, opts) {
                 Ok(()) | Err(nix::errno::Errno::EBUSY) => return Ok(()),
-                Err(_) if opts.is_some() => continue,
+                Err(_) if opts.is_some() => {}
                 Err(err) => return Err(err),
             }
         }

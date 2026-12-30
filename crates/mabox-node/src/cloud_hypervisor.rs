@@ -15,7 +15,7 @@
 //!
 //! Reuses `mabox-node`'s existing [`EnginePlatform`] (CPU pinning, `cgroup v2`,
 //! `DetachedSandboxLedger` hot-upgrade reattach, async CAS writeback),
-//! [`TapNetworkAllocator`] (`nftables` unconditional cloud IMDS drop),
+//! [`TapSlotAllocator`] (`nftables` unconditional cloud IMDS drop),
 //! [`SharedPosixVolumeManager`] (`FUSE-over-vsock:1028`), and [`GuestAgentClient`]
 //! (`CONNECT <port>\n` hybrid vsock UDS protocol).
 
@@ -55,7 +55,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use crate::engine_kit::DetachedSandboxRecord;
 use crate::engine_kit::{EnginePlatform, EnginePlatformConfig, PinnedEngineCpus};
+#[cfg(target_os = "linux")]
+use crate::shared_posix::PreparedFirecrackerSharedPosixBridge;
 use crate::shared_posix::{ActiveFirecrackerVfsBridge, SharedPosixVolumeManager};
+#[cfg(target_os = "linux")]
+use crate::storage_mounts::{PreparedSharedPosixVolume, PreparedVfsMount};
 #[cfg(target_os = "linux")]
 use crate::tap_network::provision_tap_network;
 use crate::tap_network::{
@@ -1001,6 +1005,7 @@ impl fmt::Debug for CloudHypervisorSandboxRecord {
         f.debug_struct("CloudHypervisorSandboxRecord")
             .field("sandbox_id", &self.sandbox_id)
             .field("tenant", &self.tenant)
+            .field("api_socket", &self.api_socket)
             .field("pid", &self.pid)
             .field("vfio_bdfs", &self.allocated_vfio_bdfs)
             .field("egress_fenced", &self.egress_fenced)
@@ -1549,7 +1554,7 @@ impl CloudHypervisorRuntime {
     }
 
     /// Prepares a writable rootfs block drive for one microVM:
-    /// - Auto-promotes to `mabox-ublk` CoW (`/dev/ublkb<id>`) on Linux when
+    /// - Auto-promotes to `mabox-ublk` `CoW` (`/dev/ublkb<id>`) on Linux when
     ///   `/dev/ublk-control` is available and `config.ublk_cow_rootfs == true`.
     /// - Falls back cleanly to a per-sandbox `CoW` reflink/sparse file copy.
     #[cfg(target_os = "linux")]
@@ -1631,8 +1636,7 @@ impl CloudHypervisorRuntime {
         let tenant = policy
             .labels
             .get("mabox.tenant")
-            .cloned()
-            .unwrap_or_else(|| "default".to_owned());
+            .map_or_else(|| "default".to_owned(), Clone::clone);
         let sandbox_dir = self.config.state_dir.join("sandboxes").join(id.as_str());
         fs::create_dir_all(&sandbox_dir).map_err(|err| {
             CloudHypervisorRuntimeError::Io(format!(
@@ -1669,7 +1673,7 @@ impl CloudHypervisorRuntime {
         };
 
         // 4. Advance Ring 1 FSM: BeginLaunch (reserves VFIO slots + records IMDS drop).
-        let boot_vcpus = spec.vcpu_count.max(1);
+        let boot_vcpus = u32::from(spec.vcpu_count.max(1));
         let mult = self.config.hotplug_headroom_multiplier.max(1);
         let max_vcpus = boot_vcpus.saturating_mul(mult);
         let boot_memory_mib = u64::from(spec.memory_mib.max(128));
@@ -1747,30 +1751,50 @@ impl CloudHypervisorRuntime {
                         .is_some_and(|v| v.driver == VolumeDriverKind::SharedPosix)
             })
             .collect();
-        let prepared_vfs = if !shared_posix_mounts.is_empty() {
-            let mgr = match &self.shared_posix {
-                Some(m) => Arc::clone(m),
-                None => {
-                    rollback_pre_boot(self, tap_attachment);
-                    return Err(CloudHypervisorRuntimeError::UnsupportedOperation(
-                        "SharedPosix mounts require SharedPosixVolumeManager",
-                    ));
-                }
+        let mut vfs_specs = Vec::with_capacity(shared_posix_mounts.len());
+        let mut vfs_boot_mounts = Vec::with_capacity(shared_posix_mounts.len());
+        for (idx, mount) in shared_posix_mounts.iter().enumerate() {
+            let Some(vol) = mount.volume.as_ref() else {
+                continue;
             };
-            match mgr.prepare_firecracker_mounts(&tenant, id.as_str(), policy) {
+            let mount_id = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+            vfs_boot_mounts.push((mount_id, mount.mount_path.clone(), mount.read_only));
+            vfs_specs.push(PreparedVfsMount {
+                mount_id,
+                mount_name: mount.name.clone(),
+                mount_path: mount.mount_path.clone(),
+                read_only: mount.read_only,
+                shared_posix: Some(PreparedSharedPosixVolume {
+                    volume_id: vol.volume_id.clone(),
+                    size_mib: vol.size_mib,
+                    epoch: vol.epoch,
+                    subpath: vol.shared_posix.as_ref().and_then(|sp| sp.subpath.clone()),
+                    forked_from: vol.forked_from.clone(),
+                }),
+            });
+        }
+        let prepared_vfs = if vfs_specs.is_empty() {
+            None
+        } else {
+            let Some(mgr) = self.shared_posix.as_ref().map(Arc::clone) else {
+                rollback_pre_boot(self, tap_attachment);
+                return Err(CloudHypervisorRuntimeError::UnsupportedOperation(
+                    "SharedPosix mounts require SharedPosixVolumeManager",
+                ));
+            };
+            match PreparedFirecrackerSharedPosixBridge::prepare(
+                id.as_str(),
+                &tenant,
+                &vfs_specs,
+                &mgr,
+            ) {
                 Ok(prep) => prep,
                 Err(err) => {
                     rollback_pre_boot(self, tap_attachment);
                     return Err(CloudHypervisorRuntimeError::Io(err));
                 }
             }
-        } else {
-            None
         };
-        let vfs_boot_mounts: Vec<(u32, String, bool)> = prepared_vfs
-            .as_ref()
-            .map(|p| p.guest_mount_directives().to_vec())
-            .unwrap_or_default();
 
         // 6. Build Cloud Hypervisor VM config & spawn `cloud-hypervisor --api-socket`.
         let api_socket = sandbox_dir.join(CH_API_SOCKET_NAME);
@@ -1856,11 +1880,11 @@ impl CloudHypervisorRuntime {
         }
 
         // 7. Pin physical CPUs via EnginePlatform & wait for mabox-guest-agent on vsock:1024.
-        let pinned_cpus = self.platform.pin_sandbox_cpus(id.as_str(), boot_vcpus, pid);
+        let pinned_cpus = self.platform.pin_cpus(boot_vcpus.saturating_mul(1000));
         let guest_agent = GuestAgentClient::new(&vsock_socket, GUEST_AGENT_PORT)
             .with_timeout(self.config.api_timeout)
             .with_boot_ready_window(self.config.startup_timeout);
-        if let Err(err) = guest_agent.status(1) {
+        if let Err(err) = guest_agent.health() {
             let _ = child.kill();
             let _ = child.wait();
             rollback_pre_boot(self, tap_attachment);
@@ -1900,7 +1924,7 @@ impl CloudHypervisorRuntime {
         let _ = self
             .platform
             .reattach_ledger()
-            .write(&DetachedSandboxRecord {
+            .record(&DetachedSandboxRecord {
                 sandbox_id: id.as_str().to_owned(),
                 engine: "cloud-hypervisor".to_owned(),
                 tenant: Some(tenant.clone()),
@@ -1918,8 +1942,7 @@ impl CloudHypervisorRuntime {
                 share_host_network: false,
                 pinned_cpus: pinned_cpus
                     .as_ref()
-                    .map(|p| p.cpus().to_vec())
-                    .unwrap_or_default(),
+                    .map_or_else(Vec::new, |p| p.logical_cpus().to_vec()),
                 cpu_millicores: boot_vcpus.saturating_mul(1000),
                 memory_mib: boot_memory_mib,
                 allocated_gpus: allocated_bdfs.clone(),

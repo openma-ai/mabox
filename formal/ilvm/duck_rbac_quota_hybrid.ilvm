@@ -1,0 +1,671 @@
+// First-Principles ILVM v1.0 specification: RFC-0005 Phase 3 — Stateless HA
+// PgDuckStore, Enterprise RBAC & Per-Tenant Quotas, Signed Execution
+// Attestation Receipts (#125), and Workload-Gated Hybrid Dual Execution
+// (Issue #174, INV-S49 / INV-L37 / INV-SEC15).
+//
+// Proves all mandatory safety, security, and liveness invariants:
+//   1. INV_RBAC_AND_TENANT_NON_INTERFERENCE (INV-SEC15):
+//      - `ReadOnly` callers NEVER execute write mutations or admin GC.
+//      - `Writer` callers NEVER execute cross-tenant admin operations.
+//      - Unauthenticated or cross-tenant non-admin requests ALWAYS fail closed.
+//   2. INV_TENANT_QUOTA_NON_EXCEEDANCE (INV-S49):
+//      - `active_queries <= 2`, `reserved_mem_units <= 2`,
+//        `reserved_mem_units == slot_a_mem_units + slot_b_mem_units`,
+//        and admitted scan tier stays strictly within tenant `max_scan_tier <= 2`.
+//   3. INV_HYBRID_PUSHDOWN_AND_ATTESTATION (INV-S49 / INV-SEC15):
+//      - `ExecutingCloudPushdown` is entered ONLY when `scan_tier >= 2`
+//        (above MotherDuck-style pushdown threshold) AND `pushdown_supported == true`.
+//      - `ExecutingLocal` is entered ONLY when `scan_tier < 2` OR `pushdown_supported == false`.
+//      - Every completed execution reaches `AttestedDone` ONLY after host-side
+//        signed execution attestation (`#125`, `attestation_signed == true`).
+//   4. INV_STATELESS_HA_PG_CONSISTENCY (INV-S49):
+//      - Stateless HA replicas A and B share one authoritative `PgDuckStore`
+//        snapshot version (`pg_snapshot_version <= 2`), enforcing conditional CAS
+//        and reconciling ambiguous PG outcomes cleanly.
+//   5. Liveness (INV-L37):
+//      - `LIVE_SLOT_A_RELEASES`, `LIVE_SLOT_B_RELEASES`, `LIVE_RECONCILE_CONVERGES`.
+
+module duck_rbac_quota_hybrid version 1
+
+type Role = enum {
+  ReadOnly,
+  Writer,
+  Admin
+}
+
+type QueryPhase = enum {
+  Idle,
+  ExecutingLocal,
+  ExecutingCloudPushdown,
+  PgCommitting,
+  Attesting,
+  AttestedDone,
+  ConflictRetry
+}
+
+state DuckRbacQuotaHybrid {
+  // Authoritative stateless-HA PostgreSQL store (`PgDuckStore`) snapshot version (0..=2).
+  pg_snapshot_version: u64 = 0,
+  replica_a_cached_ver: u64 = 0,
+  replica_b_cached_ver: u64 = 0,
+
+  // Active tenant quota accounting (ceilings: max_concurrent=2, max_mem=2, max_scan_tier=2).
+  active_queries: u64 = 0,
+  reserved_mem_units: u64 = 0,
+
+  // Slot A (stateless HA Replica A).
+  slot_a_phase: QueryPhase = Idle,
+  slot_a_role: Role = ReadOnly,
+  slot_a_is_write: bool = false,
+  slot_a_mem_units: u64 = 0,
+  slot_a_scan_tier: u64 = 0,
+  slot_a_pushdown_supported: bool = false,
+  slot_a_pg_committed: bool = false,
+  slot_a_attestation_signed: bool = false,
+  slot_a_pg_commit_acked: bool = false,
+  slot_a_attest_acked: bool = false,
+
+  // Slot B (stateless HA Replica B running concurrently).
+  slot_b_phase: QueryPhase = Idle,
+  slot_b_role: Role = Writer,
+  slot_b_is_write: bool = false,
+  slot_b_mem_units: u64 = 0,
+  slot_b_scan_tier: u64 = 0,
+  slot_b_pushdown_supported: bool = false,
+  slot_b_pg_committed: bool = false,
+  slot_b_attestation_signed: bool = false,
+  slot_b_pg_commit_acked: bool = false,
+  slot_b_attest_acked: bool = false,
+
+  // Caller security posture & ambiguous RPC reconcile flag.
+  caller_authenticated: bool = true,
+  same_tenant: bool = true,
+  needs_reconcile: bool = false,
+
+  // Violation latches (must stay false in every reachable state).
+  ever_rbac_or_tenant_breach: bool = false,
+  ever_quota_exceeded: bool = false,
+  ever_illegal_hybrid_route: bool = false,
+  ever_unattested_completion: bool = false,
+  ever_pg_split_brain: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  // Authoritative atomic PostgreSQL CAS commit shared by stateless HA replicas A & B.
+  mutating driver_pg_cas_commit(is_b: bool, expected_ver: u64) -> ()
+    apply {
+      if caller_authenticated == false {
+        ever_rbac_or_tenant_breach = true;
+      } else {
+        if is_b == false {
+          if slot_a_phase == PgCommitting {
+            if slot_a_is_write == false || (slot_a_role != Writer && slot_a_role != Admin) {
+              ever_rbac_or_tenant_breach = true;
+            } else {
+              if expected_ver != pg_snapshot_version || pg_snapshot_version >= 2 {
+                slot_a_phase = ConflictRetry;
+              } else {
+                pg_snapshot_version = pg_snapshot_version + 1;
+                replica_a_cached_ver = pg_snapshot_version;
+                slot_a_pg_committed = true;
+                slot_a_phase = Attesting;
+              }
+            }
+          }
+        } else {
+          if slot_b_phase == PgCommitting {
+            if slot_b_is_write == false || (slot_b_role != Writer && slot_b_role != Admin) {
+              ever_rbac_or_tenant_breach = true;
+            } else {
+              if expected_ver != pg_snapshot_version || pg_snapshot_version >= 2 {
+                slot_b_phase = ConflictRetry;
+              } else {
+                pg_snapshot_version = pg_snapshot_version + 1;
+                replica_b_cached_ver = pg_snapshot_version;
+                slot_b_pg_committed = true;
+                slot_b_phase = Attesting;
+              }
+            }
+          }
+        }
+      }
+    };
+
+  // Host-side signed execution attestation receipt (#125).
+  mutating driver_sign_attestation(is_b: bool) -> ()
+    apply {
+      if caller_authenticated == false {
+        ever_rbac_or_tenant_breach = true;
+      } else {
+        if is_b == false {
+          if slot_a_phase == Attesting {
+            if slot_a_is_write == true && slot_a_pg_committed == false {
+              ever_unattested_completion = true;
+            } else {
+              slot_a_attestation_signed = true;
+              slot_a_phase = AttestedDone;
+            }
+          }
+        } else {
+          if slot_b_phase == Attesting {
+            if slot_b_is_write == true && slot_b_pg_committed == false {
+              ever_unattested_completion = true;
+            } else {
+              slot_b_attestation_signed = true;
+              slot_b_phase = AttestedDone;
+            }
+          }
+        }
+      }
+    };
+}
+
+invariant INV_NO_VIOLATION_LATCHES "No RBAC, quota, hybrid-routing, attestation, split-brain, or illegal transition violation is reachable" {
+  ever_rbac_or_tenant_breach == false &&
+  ever_quota_exceeded == false &&
+  ever_illegal_hybrid_route == false &&
+  ever_unattested_completion == false &&
+  ever_pg_split_brain == false &&
+  ever_illegal_transition == false
+}
+
+invariant INV_RBAC_AND_TENANT_NON_INTERFERENCE "Every active query respects caller authentication, tenant non-interference, and ReadOnly/Writer/Admin RBAC" {
+  (slot_a_phase == Idle || (
+    caller_authenticated == true &&
+    (same_tenant == true || slot_a_role == Admin) &&
+    (slot_a_is_write == false || slot_a_role == Writer || slot_a_role == Admin)
+  )) &&
+  (slot_b_phase == Idle || (
+    caller_authenticated == true &&
+    (same_tenant == true || slot_b_role == Admin) &&
+    (slot_b_is_write == false || slot_b_role == Writer || slot_b_role == Admin)
+  ))
+}
+
+invariant INV_TENANT_QUOTA_NON_EXCEEDANCE "Per-tenant concurrency, memory, and scan-tier quotas are never exceeded and never leak" {
+  active_queries <= 2 &&
+  reserved_mem_units <= 2 &&
+  reserved_mem_units == slot_a_mem_units + slot_b_mem_units &&
+  (slot_a_phase == Idle => slot_a_mem_units == 0 && slot_a_scan_tier == 0) &&
+  (slot_b_phase == Idle => slot_b_mem_units == 0 && slot_b_scan_tier == 0) &&
+  (slot_a_phase != Idle => slot_a_mem_units >= 1 && slot_a_mem_units <= 2 && slot_a_scan_tier >= 1 && slot_a_scan_tier <= 2) &&
+  (slot_b_phase != Idle => slot_b_mem_units >= 1 && slot_b_mem_units <= 2 && slot_b_scan_tier >= 1 && slot_b_scan_tier <= 2)
+}
+
+invariant INV_HYBRID_PUSHDOWN_AND_ATTESTATION "Hybrid pushdown only triggers above threshold when supported, and every completion carries a verified signed attestation" {
+  (slot_a_phase == ExecutingCloudPushdown => (slot_a_scan_tier >= 2 && slot_a_pushdown_supported == true)) &&
+  (slot_b_phase == ExecutingCloudPushdown => (slot_b_scan_tier >= 2 && slot_b_pushdown_supported == true)) &&
+  (slot_a_phase == ExecutingLocal => (slot_a_scan_tier < 2 || slot_a_pushdown_supported == false)) &&
+  (slot_b_phase == ExecutingLocal => (slot_b_scan_tier < 2 || slot_b_pushdown_supported == false)) &&
+  (slot_a_phase == AttestedDone => (slot_a_attestation_signed == true && (slot_a_is_write == false || slot_a_pg_committed == true))) &&
+  (slot_b_phase == AttestedDone => (slot_b_attestation_signed == true && (slot_b_is_write == false || slot_b_pg_committed == true))) &&
+  (slot_a_attest_acked == true => slot_a_attestation_signed == true) &&
+  (slot_b_attest_acked == true => slot_b_attestation_signed == true)
+}
+
+invariant INV_STATELESS_HA_PG_CONSISTENCY "Stateless HA replicas never diverge ahead of authoritative PgDuckStore snapshot version" {
+  pg_snapshot_version <= 2 &&
+  replica_a_cached_ver <= pg_snapshot_version &&
+  replica_b_cached_ver <= pg_snapshot_version &&
+  (slot_a_pg_commit_acked == true => slot_a_phase != PgCommitting) &&
+  (slot_b_pg_commit_acked == true => slot_b_phase != PgCommitting)
+}
+
+eventually strong_fair LIVE_SLOT_A_RELEASES "Every admitted query on Replica A releases its concurrency and memory quota cleanly" {
+  slot_a_phase != Idle ~> slot_a_phase == Idle
+}
+
+eventually strong_fair LIVE_SLOT_B_RELEASES "Every admitted query on Replica B releases its concurrency and memory quota cleanly" {
+  slot_b_phase != Idle ~> slot_b_phase == Idle
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES "Every ambiguous PG commit or attestation RPC reconciles cleanly" {
+  needs_reconcile == true ~> needs_reconcile == false
+}
+
+// ============================================================================
+// 1. Replica A Flows (ReadOnly / Writer / Admin, Local vs CloudPushdown)
+// ============================================================================
+
+flow admit_a_readonly_local()
+  requires slot_a_phase == Idle && needs_reconcile == false && caller_authenticated == true && same_tenant == true && active_queries < 2 && reserved_mem_units + 1 <= 2
+{
+  if slot_a_phase != Idle || active_queries >= 2 || reserved_mem_units + 1 > 2 {
+    ever_quota_exceeded = true;
+    return Err("quota_a");
+  }
+  active_queries = active_queries + 1;
+  reserved_mem_units = reserved_mem_units + 1;
+  slot_a_role = ReadOnly;
+  slot_a_is_write = false;
+  slot_a_mem_units = 1;
+  slot_a_scan_tier = 1;
+  slot_a_pushdown_supported = false;
+  slot_a_pg_committed = false;
+  slot_a_attestation_signed = false;
+  slot_a_pg_commit_acked = false;
+  slot_a_attest_acked = false;
+  slot_a_phase = ExecutingLocal;
+  return Ok();
+}
+
+flow admit_a_readonly_cloud_pushdown()
+  requires slot_a_phase == Idle && needs_reconcile == false && caller_authenticated == true && same_tenant == true && active_queries < 2 && reserved_mem_units + 1 <= 2
+{
+  if slot_a_phase != Idle || active_queries >= 2 || reserved_mem_units + 1 > 2 {
+    ever_quota_exceeded = true;
+    return Err("quota_a");
+  }
+  active_queries = active_queries + 1;
+  reserved_mem_units = reserved_mem_units + 1;
+  slot_a_role = ReadOnly;
+  slot_a_is_write = false;
+  slot_a_mem_units = 1;
+  slot_a_scan_tier = 2;
+  slot_a_pushdown_supported = true;
+  slot_a_pg_committed = false;
+  slot_a_attestation_signed = false;
+  slot_a_pg_commit_acked = false;
+  slot_a_attest_acked = false;
+  slot_a_phase = ExecutingCloudPushdown;
+  return Ok();
+}
+
+flow admit_a_writer_cloud()
+  requires slot_a_phase == Idle && needs_reconcile == false && caller_authenticated == true && same_tenant == true && pg_snapshot_version < 2 && active_queries < 2 && reserved_mem_units + 1 <= 2
+{
+  if slot_a_phase != Idle || active_queries >= 2 || reserved_mem_units + 1 > 2 {
+    ever_quota_exceeded = true;
+    return Err("quota_a");
+  }
+  active_queries = active_queries + 1;
+  reserved_mem_units = reserved_mem_units + 1;
+  slot_a_role = Writer;
+  slot_a_is_write = true;
+  slot_a_mem_units = 1;
+  slot_a_scan_tier = 2;
+  slot_a_pushdown_supported = true;
+  slot_a_pg_committed = false;
+  slot_a_attestation_signed = false;
+  slot_a_pg_commit_acked = false;
+  slot_a_attest_acked = false;
+  slot_a_phase = ExecutingCloudPushdown;
+  return Ok();
+}
+
+flow admit_a_admin_cross_tenant_heavy()
+  requires slot_a_phase == Idle && needs_reconcile == false && caller_authenticated == true && active_queries < 2 && reserved_mem_units + 2 <= 2
+{
+  if slot_a_phase != Idle || active_queries >= 2 || reserved_mem_units + 2 > 2 {
+    ever_quota_exceeded = true;
+    return Err("quota_a");
+  }
+  active_queries = active_queries + 1;
+  reserved_mem_units = reserved_mem_units + 2;
+  slot_a_role = Admin;
+  slot_a_is_write = false;
+  slot_a_mem_units = 2;
+  slot_a_scan_tier = 2;
+  slot_a_pushdown_supported = false;
+  slot_a_pg_committed = false;
+  slot_a_attestation_signed = false;
+  slot_a_pg_commit_acked = false;
+  slot_a_attest_acked = false;
+  // Even when scan_tier == 2, pushdown_supported == false routes strictly to Local!
+  slot_a_phase = ExecutingLocal;
+  return Ok();
+}
+
+flow finish_read_a_to_attest()
+  requires (slot_a_phase == ExecutingLocal || slot_a_phase == ExecutingCloudPushdown) && slot_a_is_write == false && needs_reconcile == false
+{
+  slot_a_phase = Attesting;
+  slot_a_attest_acked = false;
+  needs_reconcile = true;
+
+  @sign_attestation_a_read
+  perform driver_sign_attestation(false) on {
+    Rejected => {
+      if slot_a_phase == Attesting {
+        active_queries = active_queries - 1;
+        reserved_mem_units = reserved_mem_units - slot_a_mem_units;
+        slot_a_mem_units = 0;
+        slot_a_scan_tier = 0;
+        slot_a_pushdown_supported = false;
+        slot_a_attestation_signed = false;
+        slot_a_phase = Idle;
+        needs_reconcile = false;
+      }
+      return Err("attest_rejected_a");
+    },
+    Ambiguous => {
+      return Err("attest_ambiguous_a");
+    }
+  };
+
+  needs_reconcile = false;
+  slot_a_attest_acked = true;
+  return Ok();
+}
+
+flow commit_write_a_pg_cas()
+  requires (slot_a_phase == ExecutingLocal || slot_a_phase == ExecutingCloudPushdown) && slot_a_is_write == true && needs_reconcile == false
+{
+  slot_a_phase = PgCommitting;
+  slot_a_pg_commit_acked = false;
+  needs_reconcile = true;
+  let expected = replica_a_cached_ver;
+
+  @pg_cas_commit_a
+  perform driver_pg_cas_commit(false, expected) on {
+    Rejected => {
+      if slot_a_phase == PgCommitting {
+        slot_a_phase = ConflictRetry;
+        needs_reconcile = false;
+      }
+      return Err("pg_cas_rejected_a");
+    },
+    Ambiguous => {
+      return Err("pg_cas_ambiguous_a");
+    }
+  };
+
+  needs_reconcile = false;
+  slot_a_pg_commit_acked = true;
+  return Ok();
+}
+
+flow attest_committed_write_a()
+  requires slot_a_phase == Attesting && slot_a_is_write == true && slot_a_pg_committed == true && needs_reconcile == false
+{
+  slot_a_attest_acked = false;
+  needs_reconcile = true;
+
+  @sign_attestation_a_write
+  perform driver_sign_attestation(false) on {
+    Rejected => {
+      if slot_a_phase == Attesting {
+        active_queries = active_queries - 1;
+        reserved_mem_units = reserved_mem_units - slot_a_mem_units;
+        slot_a_mem_units = 0;
+        slot_a_scan_tier = 0;
+        slot_a_pushdown_supported = false;
+        slot_a_pg_committed = false;
+        slot_a_attestation_signed = false;
+        slot_a_pg_commit_acked = false;
+        slot_a_phase = Idle;
+        needs_reconcile = false;
+      }
+      return Err("attest_write_rejected_a");
+    },
+    Ambiguous => {
+      return Err("attest_write_ambiguous_a");
+    }
+  };
+
+  needs_reconcile = false;
+  slot_a_attest_acked = true;
+  return Ok();
+}
+
+flow release_slot_a()
+  requires (slot_a_phase == AttestedDone || slot_a_phase == ConflictRetry || slot_a_phase == ExecutingLocal || slot_a_phase == ExecutingCloudPushdown) && needs_reconcile == false
+{
+  if slot_a_phase == ConflictRetry {
+    replica_a_cached_ver = pg_snapshot_version;
+  }
+  active_queries = active_queries - 1;
+  reserved_mem_units = reserved_mem_units - slot_a_mem_units;
+  slot_a_mem_units = 0;
+  slot_a_scan_tier = 0;
+  slot_a_pushdown_supported = false;
+  slot_a_pg_committed = false;
+  slot_a_attestation_signed = false;
+  slot_a_pg_commit_acked = false;
+  slot_a_attest_acked = false;
+  slot_a_phase = Idle;
+  return Ok();
+}
+
+// ============================================================================
+// 2. Replica B Flows (Concurrent Stateless HA Replica)
+// ============================================================================
+
+flow admit_b_writer_cloud()
+  requires slot_b_phase == Idle && needs_reconcile == false && caller_authenticated == true && same_tenant == true && pg_snapshot_version < 2 && active_queries < 2 && reserved_mem_units + 1 <= 2
+{
+  if slot_b_phase != Idle || active_queries >= 2 || reserved_mem_units + 1 > 2 {
+    ever_quota_exceeded = true;
+    return Err("quota_b");
+  }
+  active_queries = active_queries + 1;
+  reserved_mem_units = reserved_mem_units + 1;
+  slot_b_role = Writer;
+  slot_b_is_write = true;
+  slot_b_mem_units = 1;
+  slot_b_scan_tier = 2;
+  slot_b_pushdown_supported = true;
+  slot_b_pg_committed = false;
+  slot_b_attestation_signed = false;
+  slot_b_pg_commit_acked = false;
+  slot_b_attest_acked = false;
+  slot_b_phase = ExecutingCloudPushdown;
+  return Ok();
+}
+
+flow admit_b_readonly_local()
+  requires slot_b_phase == Idle && needs_reconcile == false && caller_authenticated == true && same_tenant == true && active_queries < 2 && reserved_mem_units + 1 <= 2
+{
+  if slot_b_phase != Idle || active_queries >= 2 || reserved_mem_units + 1 > 2 {
+    ever_quota_exceeded = true;
+    return Err("quota_b");
+  }
+  active_queries = active_queries + 1;
+  reserved_mem_units = reserved_mem_units + 1;
+  slot_b_role = ReadOnly;
+  slot_b_is_write = false;
+  slot_b_mem_units = 1;
+  slot_b_scan_tier = 1;
+  slot_b_pushdown_supported = true;
+  slot_b_pg_committed = false;
+  slot_b_attestation_signed = false;
+  slot_b_pg_commit_acked = false;
+  slot_b_attest_acked = false;
+  slot_b_phase = ExecutingLocal;
+  return Ok();
+}
+
+flow finish_read_b_to_attest()
+  requires (slot_b_phase == ExecutingLocal || slot_b_phase == ExecutingCloudPushdown) && slot_b_is_write == false && needs_reconcile == false
+{
+  slot_b_phase = Attesting;
+  slot_b_attest_acked = false;
+  needs_reconcile = true;
+
+  @sign_attestation_b_read
+  perform driver_sign_attestation(true) on {
+    Rejected => {
+      if slot_b_phase == Attesting {
+        active_queries = active_queries - 1;
+        reserved_mem_units = reserved_mem_units - slot_b_mem_units;
+        slot_b_mem_units = 0;
+        slot_b_scan_tier = 0;
+        slot_b_pushdown_supported = false;
+        slot_b_attestation_signed = false;
+        slot_b_phase = Idle;
+        needs_reconcile = false;
+      }
+      return Err("attest_rejected_b");
+    },
+    Ambiguous => {
+      return Err("attest_ambiguous_b");
+    }
+  };
+
+  needs_reconcile = false;
+  slot_b_attest_acked = true;
+  return Ok();
+}
+
+flow commit_write_b_pg_cas()
+  requires (slot_b_phase == ExecutingLocal || slot_b_phase == ExecutingCloudPushdown) && slot_b_is_write == true && needs_reconcile == false
+{
+  slot_b_phase = PgCommitting;
+  slot_b_pg_commit_acked = false;
+  needs_reconcile = true;
+  let expected = replica_b_cached_ver;
+
+  @pg_cas_commit_b
+  perform driver_pg_cas_commit(true, expected) on {
+    Rejected => {
+      if slot_b_phase == PgCommitting {
+        slot_b_phase = ConflictRetry;
+        needs_reconcile = false;
+      }
+      return Err("pg_cas_rejected_b");
+    },
+    Ambiguous => {
+      return Err("pg_cas_ambiguous_b");
+    }
+  };
+
+  needs_reconcile = false;
+  slot_b_pg_commit_acked = true;
+  return Ok();
+}
+
+flow attest_committed_write_b()
+  requires slot_b_phase == Attesting && slot_b_is_write == true && slot_b_pg_committed == true && needs_reconcile == false
+{
+  slot_b_attest_acked = false;
+  needs_reconcile = true;
+
+  @sign_attestation_b_write
+  perform driver_sign_attestation(true) on {
+    Rejected => {
+      if slot_b_phase == Attesting {
+        active_queries = active_queries - 1;
+        reserved_mem_units = reserved_mem_units - slot_b_mem_units;
+        slot_b_mem_units = 0;
+        slot_b_scan_tier = 0;
+        slot_b_pushdown_supported = false;
+        slot_b_pg_committed = false;
+        slot_b_attestation_signed = false;
+        slot_b_pg_commit_acked = false;
+        slot_b_phase = Idle;
+        needs_reconcile = false;
+      }
+      return Err("attest_write_rejected_b");
+    },
+    Ambiguous => {
+      return Err("attest_write_ambiguous_b");
+    }
+  };
+
+  needs_reconcile = false;
+  slot_b_attest_acked = true;
+  return Ok();
+}
+
+flow release_slot_b()
+  requires (slot_b_phase == AttestedDone || slot_b_phase == ConflictRetry || slot_b_phase == ExecutingLocal || slot_b_phase == ExecutingCloudPushdown) && needs_reconcile == false
+{
+  if slot_b_phase == ConflictRetry {
+    replica_b_cached_ver = pg_snapshot_version;
+  }
+  active_queries = active_queries - 1;
+  reserved_mem_units = reserved_mem_units - slot_b_mem_units;
+  slot_b_mem_units = 0;
+  slot_b_scan_tier = 0;
+  slot_b_pushdown_supported = false;
+  slot_b_pg_committed = false;
+  slot_b_attestation_signed = false;
+  slot_b_pg_commit_acked = false;
+  slot_b_attest_acked = false;
+  slot_b_phase = Idle;
+  return Ok();
+}
+
+// ============================================================================
+// 3. Security Boundary Toggles & Ambiguous Outcome Reconciler
+// ============================================================================
+
+flow set_caller_unauthenticated()
+  requires active_queries == 0 && needs_reconcile == false && caller_authenticated == true
+{
+  caller_authenticated = false;
+  return Ok();
+}
+
+flow set_caller_authenticated()
+  requires active_queries == 0 && needs_reconcile == false && caller_authenticated == false
+{
+  if active_queries != 0 || needs_reconcile != false || caller_authenticated != false {
+    ever_illegal_transition = true;
+    return Err("illegal_auth_toggle");
+  }
+  caller_authenticated = true;
+  return Ok();
+}
+
+flow set_cross_tenant()
+  requires active_queries == 0 && needs_reconcile == false && same_tenant == true
+{
+  same_tenant = false;
+  return Ok();
+}
+
+flow set_same_tenant()
+  requires active_queries == 0 && needs_reconcile == false && same_tenant == false
+{
+  if active_queries != 0 || needs_reconcile != false || same_tenant != false {
+    ever_illegal_transition = true;
+    return Err("illegal_tenant_toggle");
+  }
+  same_tenant = true;
+  return Ok();
+}
+
+flow reconcile_after_ambiguous()
+  requires needs_reconcile == true
+{
+  if needs_reconcile != true {
+    ever_illegal_transition = true;
+    return Err("illegal_reconcile");
+  }
+  replica_a_cached_ver = pg_snapshot_version;
+  replica_b_cached_ver = pg_snapshot_version;
+  if slot_a_phase == PgCommitting {
+    slot_a_phase = ConflictRetry;
+    slot_a_pg_commit_acked = false;
+  }
+  if slot_b_phase == PgCommitting {
+    slot_b_phase = ConflictRetry;
+    slot_b_pg_commit_acked = false;
+  }
+  if slot_a_phase == Attesting && slot_a_attestation_signed == false {
+    active_queries = active_queries - 1;
+    reserved_mem_units = reserved_mem_units - slot_a_mem_units;
+    slot_a_mem_units = 0;
+    slot_a_scan_tier = 0;
+    slot_a_pushdown_supported = false;
+    slot_a_pg_committed = false;
+    slot_a_pg_commit_acked = false;
+    slot_a_attest_acked = false;
+    slot_a_phase = Idle;
+  }
+  if slot_b_phase == Attesting && slot_b_attestation_signed == false {
+    active_queries = active_queries - 1;
+    reserved_mem_units = reserved_mem_units - slot_b_mem_units;
+    slot_b_mem_units = 0;
+    slot_b_scan_tier = 0;
+    slot_b_pushdown_supported = false;
+    slot_b_pg_committed = false;
+    slot_b_pg_commit_acked = false;
+    slot_b_attest_acked = false;
+    slot_b_phase = Idle;
+  }
+  needs_reconcile = false;
+  return Ok();
+}

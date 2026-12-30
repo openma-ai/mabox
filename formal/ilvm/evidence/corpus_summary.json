@@ -4,21 +4,21 @@
   "base_commit": "f83f6b43",
   "ilvm_version": "1.0.0",
   "repository_formal_inventory": {
-    "ilvm_specs": 45,
-    "ilvm_non_comment_loc": 10133,
-    "ilvm_safety_invariants": 187,
-    "ilvm_liveness_properties": 90,
-    "ilvm_total_properties": 277,
-    "ilvm_states_explored": 76849,
-    "ilvm_edges_explored": 308337,
-    "ilvm_mutants_killed": 767,
-    "ilvm_mutants_total": 767,
+    "ilvm_specs": 46,
+    "ilvm_non_comment_loc": 10707,
+    "ilvm_safety_invariants": 192,
+    "ilvm_liveness_properties": 93,
+    "ilvm_total_properties": 285,
+    "ilvm_states_explored": 80300,
+    "ilvm_edges_explored": 318027,
+    "ilvm_mutants_killed": 798,
+    "ilvm_mutants_total": 798,
     "ilvm_mutant_kill_rate_pct": 100.0,
-    "ilvm_check_total_wall_ms": 8251.3,
-    "ilvm_check_mutate_total_wall_ms": 8956.3,
+    "ilvm_check_total_wall_ms": 8862.9,
+    "ilvm_check_mutate_total_wall_ms": 9402.6,
     "tla_files": 37,
     "lean4_files": 7,
-    "sans_io_rust_fsm_modules": 75
+    "sans_io_rust_fsm_modules": 76
   },
   "ilvm_corpus_specs": [
     {
@@ -165,6 +165,18 @@
       "mutants_total": 17,
       "check_ms": 7.1,
       "mutate_ms": 14.8
+    },
+    {
+      "spec": "duck_rbac_quota_hybrid.ilvm",
+      "loc": 574,
+      "safety": 5,
+      "liveness": 3,
+      "states": 3451,
+      "edges": 9690,
+      "mutants_killed": 31,
+      "mutants_total": 31,
+      "check_ms": 611.6,
+      "mutate_ms": 446.3
     },
     {
       "spec": "duck_session_and_commit_barrier.ilvm",

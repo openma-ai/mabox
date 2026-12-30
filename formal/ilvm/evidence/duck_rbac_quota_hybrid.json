@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "module": "duck_rbac_quota_hybrid",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-30T14:55:00Z",
+  "updated_at_utc": "2026-12-30T14:55:00Z",
+  "spec_path": "formal/ilvm/duck_rbac_quota_hybrid.ilvm",
+  "rust_fsm_path": "crates/mabox-duck/src/phase3.rs",
+  "paper_tracks": ["ilvm", "security", "lakehouse"],
+  "issue": 174,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S49 (INV_NO_VIOLATION_LATCHES)",
+      "INV-SEC15 (INV_RBAC_AND_TENANT_NON_INTERFERENCE)",
+      "INV-S49 (INV_TENANT_QUOTA_NON_EXCEEDANCE)",
+      "INV-S49 (INV_HYBRID_PUSHDOWN_AND_ATTESTATION)",
+      "INV-S49 (INV_STATELESS_HA_PG_CONSISTENCY)"
+    ],
+    "liveness": [
+      "INV-L37 (LIVE_SLOT_A_RELEASES)",
+      "INV-L37 (LIVE_SLOT_B_RELEASES)",
+      "INV-L37 (LIVE_RECONCILE_CONVERGES)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 3451,
+    "edges_explored": 9690,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "pg_cas_commit_a",
+      "pg_cas_commit_b",
+      "sign_attestation_a_read",
+      "sign_attestation_a_write",
+      "sign_attestation_b_read",
+      "sign_attestation_b_write"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 31,
+      "total": 31
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "BUG-174-ILVM-01",
+      "summary": "Initial specification conditioned `slot_{a,b}_pg_commit_acked = true` on `if slot_phase == Attesting`, allowing 4 M_SKIP_CP and M_AMB_AS_OK mutants on `@pg_cas_commit_{a,b}` to survive alongside 3 missing defensive guard checks on auth/reconcile flows (24/31 = 77%). Making post-effect ACK latches unconditional and guarding state-toggle/reconcile flows killed all 31/31 mutants (100%).",
+      "caught_by": "INV_STATELESS_HA_PG_CONSISTENCY, INV_NO_VIOLATION_LATCHES"
+    }
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/duck_rbac_quota_hybrid.ilvm --mutate && cargo test -p mabox-duck phase3 --locked && python3 scripts/check_fvdd.py"
+}

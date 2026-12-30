@@ -1,4 +1,4 @@
-//! Hyper HTTP/1.1 server for `mabox-duck-server` (RFC-0005 §6.2).
+//! Hyper HTTP/1.1 server for `mabox-duck-server` (RFC-0005 §6.2 & Phase 3 `#174`).
 //!
 //! Routes:
 //! - `GET  /healthz`
@@ -10,12 +10,16 @@
 //! - `POST /v1/lakes/{lake_id}/branches`
 //! - `POST /v1/lakes/{lake_id}/sessions/pause`
 //! - `GET  /v1/lakes/{lake_id}/mount-spec`
+//! - `GET  /v1/lakes/{lake_id}/dual-engine-plan`
 //! - `POST /v1/lakes/{lake_id}/gc`
 //! - `POST /v1/lakes/{lake_id}/flight/query`
 //! - `GET  /v1/lakes/{lake_id}/flight/info`
+//! - `POST /v1/lakes/{lake_id}/hybrid/plan`
+//! - `POST /v1/lakes/{lake_id}/hybrid/query`
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -30,10 +34,19 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+use crate::config::DEFAULT_DUCK_LISTEN_ADDR;
+use crate::executor::{
+    DuckQueryExecutor, EmbeddedSqlExecutor, LocalDuckCliExecutor, SandboxDuckExecutor,
+};
+use crate::gc::{LocalWormPrefixStore, OrphanParquetCompactor};
+use crate::mabox_api::{HttpMaboxControlClient, InMemoryMaboxControlClient, MaboxControlClient};
+use crate::pg_catalog::PgDuckLakeCatalogClient;
+use crate::phase3::{HybridQueryRequest, QueryAttestationSigner, TenantQuotaPolicy, TenantRole};
 use crate::service::{
     CallerIdentity, CreateBranchRequest, CreateLakeRequest, DuckService, PauseSessionRequest,
     QueryLakeRequest, RunOrphanGcRequest, ServiceError,
 };
+use crate::store::{DuckStore, PgDuckStore, SqliteDuckStore};
 
 /// Strict maximum HTTP request body size (8 MiB) to bound memory allocation.
 pub const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -133,13 +146,37 @@ fn extract_caller(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_else(|| options.default_tenant.clone(), ToOwned::to_owned);
-    let is_admin = req
+    let role_header = req
         .headers()
         .get("x-mabox-role")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|r| r.eq_ignore_ascii_case("admin"))
-        && options.auth_token.is_some();
-    Ok(CallerIdentity { tenant, is_admin })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (role, is_admin) = match role_header {
+        Some(raw) => {
+            let Some(parsed) = TenantRole::parse_header(raw) else {
+                return Err(Box::new(error_response(
+                    StatusCode::FORBIDDEN,
+                    "INV-SEC15: unrecognized X-Mabox-Role header",
+                )));
+            };
+            if parsed == TenantRole::Admin {
+                if options.auth_token.is_some() {
+                    (TenantRole::Admin, true)
+                } else {
+                    (TenantRole::Writer, false)
+                }
+            } else {
+                (parsed, false)
+            }
+        }
+        None => (TenantRole::Writer, false),
+    };
+    Ok(CallerIdentity {
+        tenant,
+        is_admin,
+        role,
+    })
 }
 
 async fn read_bounded_body(req: Request<Incoming>) -> Result<Bytes, Box<Response<Full<Bytes>>>> {
@@ -178,7 +215,7 @@ async fn handle_request(
     };
 
     if method == Method::GET && path == "/v1/lakes" {
-        return match service.list_lakes(&caller) {
+        return match service.list_lakes(&caller).await {
             Ok(lakes) => json_response(StatusCode::OK, &json!({ "lakes": lakes })),
             Err(err) => service_error_response(&err),
         };
@@ -195,7 +232,7 @@ async fn handle_request(
                 return error_response(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}"));
             }
         };
-        return match service.create_lake(&caller, parsed) {
+        return match service.create_lake(&caller, parsed).await {
             Ok(detail) => json_response(StatusCode::CREATED, &detail),
             Err(err) => service_error_response(&err),
         };
@@ -232,7 +269,7 @@ async fn handle_lake_subroute(
 ) -> Option<Response<Full<Bytes>>> {
     let segments: Vec<&str> = subpath.split('/').collect();
     match (method, segments.as_slice()) {
-        (Method::GET, [lake_id]) => Some(match service.get_lake_detail(caller, lake_id) {
+        (Method::GET, [lake_id]) => Some(match service.get_lake_detail(caller, lake_id).await {
             Ok(detail) => json_response(StatusCode::OK, &detail),
             Err(err) => service_error_response(&err),
         }),
@@ -256,7 +293,7 @@ async fn handle_lake_subroute(
             })
         }
         (Method::GET, [lake_id, "branches"]) => {
-            Some(match service.list_branches(caller, lake_id) {
+            Some(match service.list_branches(caller, lake_id).await {
                 Ok(branches) => json_response(StatusCode::OK, &json!({ "branches": branches })),
                 Err(err) => service_error_response(&err),
             })
@@ -308,7 +345,24 @@ async fn handle_lake_subroute(
             let read_only =
                 parse_query_param(query, "read_only").is_some_and(|v| v == "true" || v == "1");
             Some(
-                match service.get_mount_plan(caller, lake_id, branch.as_deref(), read_only) {
+                match service
+                    .get_mount_plan(caller, lake_id, branch.as_deref(), read_only)
+                    .await
+                {
+                    Ok(plan) => json_response(StatusCode::OK, &plan),
+                    Err(err) => service_error_response(&err),
+                },
+            )
+        }
+        (Method::GET, [lake_id, "dual-engine-plan"]) => {
+            let branch = parse_query_param(query, "branch");
+            let read_only =
+                parse_query_param(query, "read_only").is_some_and(|v| v == "true" || v == "1");
+            Some(
+                match service
+                    .get_dual_engine_plan(caller, lake_id, branch.as_deref(), read_only)
+                    .await
+                {
                     Ok(plan) => json_response(StatusCode::OK, &plan),
                     Err(err) => service_error_response(&err),
                 },
@@ -359,11 +413,410 @@ async fn handle_lake_subroute(
             )
         }
         (Method::GET, [lake_id, "flight", "info"]) => Some(
-            match service.protocol_info(caller, lake_id, options.pg_wire_listen.clone()) {
+            match service
+                .protocol_info(caller, lake_id, options.pg_wire_listen.clone())
+                .await
+            {
                 Ok(info) => json_response(StatusCode::OK, &info),
                 Err(err) => service_error_response(&err),
             },
         ),
+        (Method::POST, [lake_id, "hybrid", "plan"]) => {
+            let body = match read_bounded_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return Some(*resp),
+            };
+            let parsed: HybridQueryRequest = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid hybrid plan JSON: {e}"),
+                    ));
+                }
+            };
+            Some(
+                match service.plan_hybrid_query(caller, lake_id, &parsed).await {
+                    Ok(plan) => json_response(StatusCode::OK, &plan),
+                    Err(err) => service_error_response(&err),
+                },
+            )
+        }
+        (Method::POST, [lake_id, "hybrid", "query"]) => {
+            let body = match read_bounded_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return Some(*resp),
+            };
+            let parsed: HybridQueryRequest = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid hybrid query JSON: {e}"),
+                    ));
+                }
+            };
+            Some(
+                match service.execute_hybrid_query(caller, lake_id, parsed).await {
+                    Ok(resp) => json_response(StatusCode::OK, &resp),
+                    Err(err) => service_error_response(&err),
+                },
+            )
+        }
         _ => None,
+    }
+}
+
+/// Parsed CLI + environment configuration for `mabox-duck-server` (`#174`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServerCliConfig {
+    pub show_help: bool,
+    pub listen_addr: SocketAddr,
+    pub pg_listen_addr: Option<SocketAddr>,
+    pub pg_store_url: Option<String>,
+    pub pg_catalog_url: Option<String>,
+    pub replica_id: String,
+    pub attestation_secret: Option<String>,
+    pub quota_policy: TenantQuotaPolicy,
+    pub data_dir: PathBuf,
+    pub backend: String,
+    pub duckdb_bin: String,
+    pub mabox_endpoint: String,
+    pub mabox_token: Option<String>,
+    pub auth_token: Option<String>,
+    pub default_tenant: String,
+}
+
+impl ServerCliConfig {
+    /// Parses CLI arguments layered over default values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on unknown flags, missing values,
+    /// invalid socket addresses, or invalid quota bounds.
+    #[allow(clippy::too_many_lines)]
+    pub fn parse_args(args: &[String]) -> Result<Self, String> {
+        let mut listen_str = DEFAULT_DUCK_LISTEN_ADDR.to_owned();
+        let mut pg_listen_str: Option<String> = None;
+        let mut pg_store_url: Option<String> = None;
+        let mut pg_catalog_url: Option<String> = None;
+        let mut replica_id = "replica-0".to_owned();
+        let mut attestation_secret: Option<String> = None;
+        let mut quota_policy = TenantQuotaPolicy::default();
+        let mut data_dir = PathBuf::from(".mabox-duck");
+        let mut backend = "embedded".to_owned();
+        let mut duckdb_bin = "duckdb".to_owned();
+        let mut mabox_endpoint = "http://127.0.0.1:8080".to_owned();
+        let mut mabox_token: Option<String> = None;
+        let mut auth_token: Option<String> = None;
+        let mut default_tenant = "default".to_owned();
+
+        let mut i = 0;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+                *idx += 1;
+                args.get(*idx)
+                    .cloned()
+                    .ok_or_else(|| format!("missing value for {name}"))
+            };
+            match flag {
+                "-h" | "--help" => {
+                    return Ok(Self {
+                        show_help: true,
+                        listen_addr: DEFAULT_DUCK_LISTEN_ADDR
+                            .parse()
+                            .unwrap_or_else(|_| unreachable!("static default listen addr")),
+                        pg_listen_addr: None,
+                        pg_store_url: None,
+                        pg_catalog_url: None,
+                        replica_id,
+                        attestation_secret: None,
+                        quota_policy,
+                        data_dir,
+                        backend,
+                        duckdb_bin,
+                        mabox_endpoint,
+                        mabox_token: None,
+                        auth_token: None,
+                        default_tenant,
+                    });
+                }
+                "--listen" => listen_str = next_val(&mut i, "--listen")?,
+                "--pg-listen" => pg_listen_str = Some(next_val(&mut i, "--pg-listen")?),
+                "--pg-store-url" => pg_store_url = Some(next_val(&mut i, "--pg-store-url")?),
+                "--pg-catalog-url" => pg_catalog_url = Some(next_val(&mut i, "--pg-catalog-url")?),
+                "--replica-id" => replica_id = next_val(&mut i, "--replica-id")?,
+                "--attestation-secret" => {
+                    attestation_secret = Some(next_val(&mut i, "--attestation-secret")?);
+                }
+                "--max-concurrent-queries" => {
+                    let raw = next_val(&mut i, "--max-concurrent-queries")?;
+                    quota_policy.max_concurrent_queries = raw
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --max-concurrent-queries `{raw}`: {e}"))?;
+                }
+                "--max-scan-bytes" => {
+                    let raw = next_val(&mut i, "--max-scan-bytes")?;
+                    quota_policy.max_scan_bytes = raw
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --max-scan-bytes `{raw}`: {e}"))?;
+                }
+                "--max-memory-mib" => {
+                    let raw = next_val(&mut i, "--max-memory-mib")?;
+                    quota_policy.max_memory_mib = raw
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --max-memory-mib `{raw}`: {e}"))?;
+                }
+                "--data-dir" => data_dir = PathBuf::from(next_val(&mut i, "--data-dir")?),
+                "--backend" => backend = next_val(&mut i, "--backend")?,
+                "--duckdb-bin" => duckdb_bin = next_val(&mut i, "--duckdb-bin")?,
+                "--mabox-endpoint" => mabox_endpoint = next_val(&mut i, "--mabox-endpoint")?,
+                "--mabox-token" => mabox_token = Some(next_val(&mut i, "--mabox-token")?),
+                "--auth-token" => auth_token = Some(next_val(&mut i, "--auth-token")?),
+                "--default-tenant" => default_tenant = next_val(&mut i, "--default-tenant")?,
+                other => return Err(format!("unknown argument `{other}` (use --help)")),
+            }
+            i += 1;
+        }
+
+        quota_policy.validate().map_err(ToOwned::to_owned)?;
+        let listen_addr: SocketAddr = listen_str
+            .parse()
+            .map_err(|e| format!("invalid --listen address `{listen_str}`: {e}"))?;
+        let pg_listen_addr = match pg_listen_str {
+            Some(ref raw) => Some(
+                raw.parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --pg-listen address `{raw}`: {e}"))?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            show_help: false,
+            listen_addr,
+            pg_listen_addr,
+            pg_store_url,
+            pg_catalog_url,
+            replica_id,
+            attestation_secret,
+            quota_policy,
+            data_dir,
+            backend,
+            duckdb_bin,
+            mabox_endpoint,
+            mabox_token,
+            auth_token,
+            default_tenant,
+        })
+    }
+
+    /// Constructs a production [`DuckService`] from this parsed CLI configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on invalid store, backend, attestation, or catalog config.
+    pub fn build_service(&self) -> Result<Arc<DuckService>, String> {
+        let store: Arc<dyn DuckStore> = if let Some(ref pg_url) = self.pg_store_url {
+            Arc::new(
+                PgDuckStore::new(pg_url.clone()).map_err(|e| format!("open PgDuckStore: {e}"))?,
+            )
+        } else {
+            Arc::new(
+                SqliteDuckStore::open(&self.data_dir.join("metadata.sqlite3"))
+                    .map_err(|e| format!("open metadata store: {e}"))?,
+            )
+        };
+
+        let (control, executor): (Arc<dyn MaboxControlClient>, Arc<dyn DuckQueryExecutor>) =
+            match self.backend.as_str() {
+                "sandbox" => {
+                    let client: Arc<dyn MaboxControlClient> = Arc::new(
+                        HttpMaboxControlClient::new(
+                            self.mabox_endpoint.clone(),
+                            self.mabox_token.clone(),
+                        )
+                        .map_err(|e| e.to_string())?,
+                    );
+                    let exec: Arc<dyn DuckQueryExecutor> =
+                        Arc::new(SandboxDuckExecutor::new(Arc::clone(&client), 60_000));
+                    (client, exec)
+                }
+                "local_duckdb" => {
+                    let client: Arc<dyn MaboxControlClient> =
+                        Arc::new(InMemoryMaboxControlClient::new());
+                    let exec: Arc<dyn DuckQueryExecutor> = Arc::new(LocalDuckCliExecutor::new(
+                        &self.data_dir,
+                        self.duckdb_bin.clone(),
+                    ));
+                    (client, exec)
+                }
+                "embedded" => {
+                    let client: Arc<dyn MaboxControlClient> =
+                        Arc::new(InMemoryMaboxControlClient::new());
+                    let exec: Arc<dyn DuckQueryExecutor> =
+                        Arc::new(EmbeddedSqlExecutor::new(&self.data_dir));
+                    (client, exec)
+                }
+                other => {
+                    return Err(format!(
+                        "invalid --backend `{other}`; expected embedded | local_duckdb | sandbox"
+                    ));
+                }
+            };
+
+        let compactor = Arc::new(OrphanParquetCompactor::new(Arc::new(
+            LocalWormPrefixStore::new(self.data_dir.join("worm_lake")),
+        )));
+        let mut service_builder = DuckService::with_store(store, control, executor)
+            .with_compactor(compactor)
+            .with_quota_policy(self.quota_policy)
+            .with_replica_id(self.replica_id.clone());
+        if let Some(ref secret) = self.attestation_secret {
+            let signer =
+                QueryAttestationSigner::new("mabox-duck-host-k1", secret.as_bytes().to_vec())?;
+            service_builder = service_builder.with_attestation_signer(signer);
+        }
+        if let Some(ref pg_url) = self.pg_catalog_url {
+            let pg_client = Arc::new(
+                PgDuckLakeCatalogClient::new(pg_url.clone())
+                    .map_err(|e| format!("invalid --pg-catalog-url: {e}"))?,
+            );
+            service_builder = service_builder.with_pg_catalog(pg_client);
+        }
+        Ok(Arc::new(service_builder))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_strings(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn server_cli_config_parses_all_phase3_flags_and_rejects_invalid_inputs() {
+        let help = ServerCliConfig::parse_args(&to_strings(&["--help"])).expect("help");
+        assert!(help.show_help);
+
+        let cfg = ServerCliConfig::parse_args(&to_strings(&[
+            "--listen",
+            "127.0.0.1:9092",
+            "--pg-listen",
+            "127.0.0.1:5433",
+            "--pg-store-url",
+            "postgres://duck:pw@127.0.0.1:5432/mabox_duck",
+            "--pg-catalog-url",
+            "postgres://cat:pw@127.0.0.1:5432/ducklake",
+            "--replica-id",
+            "replica-ha-2",
+            "--attestation-secret",
+            "host-hmac-secret",
+            "--max-concurrent-queries",
+            "16",
+            "--max-scan-bytes",
+            "104857600",
+            "--max-memory-mib",
+            "8192",
+            "--data-dir",
+            "/tmp/duck-cli-test",
+            "--backend",
+            "local_duckdb",
+            "--duckdb-bin",
+            "/usr/local/bin/duckdb",
+            "--mabox-endpoint",
+            "http://127.0.0.1:8081",
+            "--mabox-token",
+            "mbx-tok",
+            "--auth-token",
+            "srv-tok",
+            "--default-tenant",
+            "acme",
+        ]))
+        .expect("full cli config");
+        assert!(!cfg.show_help);
+        assert_eq!(cfg.listen_addr.port(), 9092);
+        assert_eq!(cfg.pg_listen_addr.unwrap().port(), 5433);
+        assert_eq!(
+            cfg.pg_store_url.as_deref(),
+            Some("postgres://duck:pw@127.0.0.1:5432/mabox_duck")
+        );
+        assert_eq!(
+            cfg.pg_catalog_url.as_deref(),
+            Some("postgres://cat:pw@127.0.0.1:5432/ducklake")
+        );
+        assert_eq!(cfg.replica_id, "replica-ha-2");
+        assert_eq!(cfg.attestation_secret.as_deref(), Some("host-hmac-secret"));
+        assert_eq!(cfg.quota_policy.max_concurrent_queries, 16);
+        assert_eq!(cfg.quota_policy.max_scan_bytes, 104_857_600);
+        assert_eq!(cfg.quota_policy.max_memory_mib, 8192);
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/duck-cli-test"));
+        assert_eq!(cfg.backend, "local_duckdb");
+        assert_eq!(cfg.duckdb_bin, "/usr/local/bin/duckdb");
+        assert_eq!(cfg.mabox_endpoint, "http://127.0.0.1:8081");
+        assert_eq!(cfg.mabox_token.as_deref(), Some("mbx-tok"));
+        assert_eq!(cfg.auth_token.as_deref(), Some("srv-tok"));
+        assert_eq!(cfg.default_tenant, "acme");
+
+        // Error branches
+        assert!(
+            ServerCliConfig::parse_args(&to_strings(&["-h"]))
+                .expect("-h")
+                .show_help
+        );
+        assert!(ServerCliConfig::parse_args(&to_strings(&["--unknown"])).is_err());
+        assert!(ServerCliConfig::parse_args(&to_strings(&["--listen"])).is_err());
+        assert!(ServerCliConfig::parse_args(&to_strings(&["--pg-store-url"])).is_err());
+        assert!(ServerCliConfig::parse_args(&to_strings(&["--listen", "bad"])).is_err());
+        assert!(ServerCliConfig::parse_args(&to_strings(&["--pg-listen", "bad"])).is_err());
+        assert!(
+            ServerCliConfig::parse_args(&to_strings(&["--max-concurrent-queries", "0"])).is_err()
+        );
+        assert!(ServerCliConfig::parse_args(&to_strings(&["--max-scan-bytes", "0"])).is_err());
+        assert!(ServerCliConfig::parse_args(&to_strings(&["--max-memory-mib", "0"])).is_err());
+        assert!(
+            ServerCliConfig::parse_args(&to_strings(&["--max-concurrent-queries", "abc"])).is_err()
+        );
+        assert!(ServerCliConfig::parse_args(&to_strings(&["--max-scan-bytes", "abc"])).is_err());
+        assert!(ServerCliConfig::parse_args(&to_strings(&["--max-memory-mib", "abc"])).is_err());
+
+        // Exercise `build_service` across PgDuckStore, SqliteDuckStore, all 3 backends, and invalid configs
+        let svc_pg = cfg
+            .build_service()
+            .expect("build pg + local_duckdb service");
+        assert_eq!(svc_pg.health().store_backend, "postgres");
+        assert_eq!(svc_pg.health().replica_id, "replica-ha-2");
+        assert_eq!(svc_pg.attestation_signer().key_id(), "mabox-duck-host-k1");
+
+        let mut cfg_bad_pg = cfg.clone();
+        cfg_bad_pg.pg_store_url = Some("   ".to_owned());
+        assert!(cfg_bad_pg.build_service().is_err());
+
+        let mut cfg_bad_att = cfg.clone();
+        cfg_bad_att.attestation_secret = Some(String::new());
+        assert!(cfg_bad_att.build_service().is_err());
+
+        let mut cfg_bad_cat = cfg.clone();
+        cfg_bad_cat.pg_catalog_url = Some("   ".to_owned());
+        assert!(cfg_bad_cat.build_service().is_err());
+
+        let mut cfg_emb = cfg.clone();
+        cfg_emb.pg_store_url = None;
+        cfg_emb.backend = "embedded".to_owned();
+        cfg_emb.data_dir =
+            std::env::temp_dir().join(format!("mabox-duck-cli-build-{}", std::process::id()));
+        let svc_sqlite = cfg_emb.build_service().expect("build sqlite + embedded");
+        assert_eq!(svc_sqlite.health().store_backend, "sqlite");
+        let _ = std::fs::remove_dir_all(&cfg_emb.data_dir);
+
+        let mut cfg_sbx = cfg.clone();
+        cfg_sbx.backend = "sandbox".to_owned();
+        assert!(cfg_sbx.build_service().is_ok());
+
+        let mut cfg_bad = cfg;
+        cfg_bad.backend = "unknown".to_owned();
+        assert!(cfg_bad.build_service().is_err());
     }
 }

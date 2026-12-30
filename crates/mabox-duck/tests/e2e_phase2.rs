@@ -339,7 +339,8 @@ async fn pg_wire_real_tokio_postgres_simple_extended_tx_branch_and_security() {
 async fn orphan_parquet_gc_preserves_live_branches_and_young_files_while_reclaiming_expired_orphans()
  {
     let dir = unique_temp_dir("orphan-gc");
-    let stack = spawn_phase2_stack(&dir, None).await;
+    let tok = "gc-admin-secret".to_owned();
+    let stack = spawn_phase2_stack(&dir, Some(tok.clone())).await;
     let base = format!("http://{}", stack.http_addr);
     let http = reqwest::Client::new();
 
@@ -348,7 +349,7 @@ async fn orphan_parquet_gc_preserves_live_branches_and_young_files_while_reclaim
         &http,
         &format!("{base}/v1/lakes"),
         "tenant-a",
-        None,
+        Some(tok.as_str()),
         &json!({ "config": sample_config("warehouse") }),
     )
     .await;
@@ -358,7 +359,7 @@ async fn orphan_parquet_gc_preserves_live_branches_and_young_files_while_reclaim
         &http,
         &format!("{base}/v1/lakes/warehouse/query"),
         "tenant-a",
-        None,
+        Some(tok.as_str()),
         &json!({ "sql": "CREATE TABLE items(id INT); INSERT INTO items VALUES (1);" }),
     )
     .await;
@@ -368,7 +369,7 @@ async fn orphan_parquet_gc_preserves_live_branches_and_young_files_while_reclaim
         &http,
         &format!("{base}/v1/lakes/warehouse/branches"),
         "tenant-a",
-        None,
+        Some(tok.as_str()),
         &json!({ "branch": "staging", "from_branch": "main" }),
     )
     .await;
@@ -378,7 +379,7 @@ async fn orphan_parquet_gc_preserves_live_branches_and_young_files_while_reclaim
         &http,
         &format!("{base}/v1/lakes/warehouse/query"),
         "tenant-a",
-        None,
+        Some(tok.as_str()),
         &json!({ "branch": "staging", "sql": "INSERT INTO items VALUES (2);" }),
     )
     .await;
@@ -411,7 +412,7 @@ async fn orphan_parquet_gc_preserves_live_branches_and_young_files_while_reclaim
     )
     .expect("u64 mtime");
 
-    let caller_a = CallerIdentity::tenant_user("tenant-a");
+    let caller_a = CallerIdentity::admin("tenant-a");
 
     // 3. Sweep while orphan is STILL WITHIN 15-minute grace window -> zero deletions (`INV-S25`).
     let rep_young = stack
@@ -482,25 +483,41 @@ async fn orphan_parquet_gc_preserves_live_branches_and_young_files_while_reclaim
         );
     }
 
-    // 6. HTTP route `POST /v1/lakes/warehouse/gc` enforces tenant authorization (`INV-SEC8`).
+    // 6. HTTP route `POST /v1/lakes/warehouse/gc` enforces tenant + Admin RBAC authorization (`INV-SEC8`, `INV-SEC15`).
     let (st_evil, _) = post_json(
         &http,
         &format!("{base}/v1/lakes/warehouse/gc"),
         "tenant-b",
-        None,
+        Some(tok.as_str()),
         &json!({ "dry_run": true }),
     )
     .await;
     assert_eq!(st_evil, 403);
 
-    let (st_ok, gc_body) = post_json(
+    // Non-admin Writer on same tenant is ALSO denied admin GC (`INV-SEC15`).
+    let (st_writer_denied, _) = post_json(
         &http,
         &format!("{base}/v1/lakes/warehouse/gc"),
         "tenant-a",
-        None,
-        &json!({ "dry_run": false, "gc_grace_ms": 0 }),
+        Some(tok.as_str()),
+        &json!({ "dry_run": true }),
     )
     .await;
+    assert_eq!(st_writer_denied, 403);
+
+    let resp_ok = http
+        .post(format!("{base}/v1/lakes/warehouse/gc"))
+        .header("content-type", "application/json")
+        .header("x-mabox-tenant", "tenant-a")
+        .header("x-mabox-role", "admin")
+        .header("authorization", format!("Bearer {tok}"))
+        .body(serde_json::to_vec(&json!({ "dry_run": false, "gc_grace_ms": 0 })).unwrap())
+        .send()
+        .await
+        .expect("admin gc request");
+    let st_ok = resp_ok.status().as_u16();
+    let gc_bytes = resp_ok.bytes().await.expect("gc bytes");
+    let gc_body: Value = serde_json::from_slice(&gc_bytes).expect("gc json");
     assert_eq!(st_ok, 200);
     assert_eq!(gc_body["kept_live"], 2);
     assert_eq!(gc_body["reclaimed_objects"].as_array().unwrap().len(), 0);

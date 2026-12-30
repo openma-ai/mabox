@@ -115,6 +115,8 @@ pub(crate) struct CreateFlags {
     pub(crate) allow_private_ips: bool,
     pub(crate) pids_limit: Option<u64>,
     pub(crate) network_mode: NetworkMode,
+    pub(crate) private_network_id: Option<String>,
+    pub(crate) private_dns_name: Option<String>,
     pub(crate) net_rules: Vec<NetworkRule>,
     pub(crate) allowed_hosts: Vec<String>,
     pub(crate) blocked_hosts: Vec<String>,
@@ -155,6 +157,8 @@ impl Default for CreateFlags {
             allow_private_ips: false,
             pids_limit: None,
             network_mode: NetworkMode::Airgapped,
+            private_network_id: None,
+            private_dns_name: None,
             net_rules: Vec::new(),
             allowed_hosts: Vec::new(),
             blocked_hosts: Vec::new(),
@@ -192,6 +196,8 @@ impl CreateFlags {
             || self.allow_private_ips
             || self.network_mode != NetworkMode::Airgapped
             || !self.net_rules.is_empty()
+            || self.private_network_id.is_some()
+            || self.private_dns_name.is_some()
         {
             let default_egress = if self.deny_network
                 || !self.allowed_hosts.is_empty()
@@ -209,6 +215,8 @@ impl CreateFlags {
                 blocked_hosts: self.blocked_hosts.clone(),
                 allow_private_ips: self.allow_private_ips,
                 mode: self.network_mode,
+                private_network_id: self.private_network_id.clone(),
+                private_dns_name: self.private_dns_name.clone(),
                 ..NetworkPolicy::default()
             }
         } else {
@@ -477,6 +485,10 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         }
         "volume" | "volumes" | "vol" => {
             cmd_volume(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "network" | "networks" | "net" => {
+            cmd_network(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "logs" => {
@@ -5686,6 +5698,12 @@ fn parse_create_flags(
                 let raw = take_value(args, &mut i, "--autopause-grace-ms")?;
                 flags.autopause_grace_period_ms = Some(parse_duration_ms(&raw)?);
             }
+            "--network" => {
+                flags.private_network_id = Some(take_value(args, &mut i, "--network")?);
+            }
+            "--dns-name" => {
+                flags.private_dns_name = Some(take_value(args, &mut i, "--dns-name")?);
+            }
             other if allow_positional && !other.starts_with('-') => {
                 positional.extend_from_slice(&args[i..]);
                 break;
@@ -8201,6 +8219,151 @@ async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
                 );
             } else {
                 println!("deleted volume {volume_id}");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum NetworkCliAction {
+    Help,
+    Create { network_id: String },
+    List,
+    Endpoints { network_id: String },
+    Remove { network_id: String },
+}
+
+fn parse_network_args(args: &[String]) -> Result<NetworkCliAction, String> {
+    let Some((subcmd, sub_args)) = args.split_first() else {
+        return Ok(NetworkCliAction::Help);
+    };
+    match subcmd.as_str() {
+        "create" => {
+            let network_id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox network create <NAME>".to_owned())?
+                .clone();
+            Ok(NetworkCliAction::Create { network_id })
+        }
+        "ls" | "list" => Ok(NetworkCliAction::List),
+        "endpoints" | "ep" => {
+            let network_id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox network endpoints <NAME>".to_owned())?
+                .clone();
+            Ok(NetworkCliAction::Endpoints { network_id })
+        }
+        "rm" | "delete" => {
+            let network_id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox network rm <NAME>".to_owned())?
+                .clone();
+            Ok(NetworkCliAction::Remove { network_id })
+        }
+        other => Err(format!("unknown `mabox network` subcommand: {other}")),
+    }
+}
+
+fn format_network_list_rows(resp: &Value) -> Vec<String> {
+    let mut rows = vec![format!("{:<28} {:<18} IPV6_PREFIX", "NETWORK", "IPV4_CIDR")];
+    if let Some(items) = resp["networks"].as_array() {
+        for net in items {
+            rows.push(format!(
+                "{:<28} {:<18} {}",
+                net["network_id"].as_str().unwrap_or("-"),
+                net["ipv4_cidr"].as_str().unwrap_or("-"),
+                net["ipv6_prefix"].as_str().unwrap_or("-"),
+            ));
+        }
+    }
+    rows
+}
+
+async fn cmd_network(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let action = parse_network_args(args)?;
+    if action == NetworkCliAction::Help {
+        println!(
+            "Usage:\n  mabox network create <NAME>\n  mabox network ls\n  mabox network endpoints <NAME>\n  mabox network rm <NAME>"
+        );
+        return Ok(());
+    }
+    let client = globals.client()?;
+    match action {
+        NetworkCliAction::Help => Ok(()),
+        NetworkCliAction::Create { network_id } => {
+            let resp: Value = client
+                .post_json(
+                    "/v1/networks",
+                    &json!({
+                        "tenant": globals.tenant,
+                        "network_id": network_id,
+                    }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "created private network {} ({})",
+                    resp["network"]["network_id"]
+                        .as_str()
+                        .unwrap_or(&network_id),
+                    resp["network"]["ipv4_cidr"].as_str().unwrap_or("-"),
+                );
+            }
+            Ok(())
+        }
+        NetworkCliAction::List => {
+            let resp: Value = client
+                .get_json(&format!("/v1/networks?tenant={}", globals.tenant))
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                for row in format_network_list_rows(&resp) {
+                    println!("{row}");
+                }
+            }
+            Ok(())
+        }
+        NetworkCliAction::Endpoints { network_id } => {
+            let resp: Value = client
+                .get_json(&format!(
+                    "/v1/networks/{network_id}/endpoints?tenant={}",
+                    globals.tenant
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        NetworkCliAction::Remove { network_id } => {
+            let resp: Value = client
+                .delete_json(&format!(
+                    "/v1/networks/{network_id}?tenant={}",
+                    globals.tenant
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("deleted network {network_id}");
             }
             Ok(())
         }
@@ -11136,6 +11299,220 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("GET /_mabox/agent/sb-1/logs?tail=128")),
             "expected logs request"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn private_network_cli_flags_parsing_formatting_and_http_roundtrip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. parse_create_flags + CreateFlags::build_policy with --network / --dns-name
+        let mut parse_globals = GlobalOpts {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            token: None,
+            tenant: "acme".to_owned(),
+            json_output: false,
+        };
+        let (flags, pos) = parse_create_flags(
+            &mut parse_globals,
+            &[
+                "--network".to_owned(),
+                "stack-net".to_owned(),
+                "--dns-name".to_owned(),
+                "api".to_owned(),
+                "echo".to_owned(),
+            ],
+            true,
+        )
+        .expect("parse network flags");
+        assert_eq!(flags.private_network_id.as_deref(), Some("stack-net"));
+        assert_eq!(flags.private_dns_name.as_deref(), Some("api"));
+        assert_eq!(pos, vec!["echo".to_owned()]);
+
+        // Each field independently enables the custom NetworkPolicy branch (kills || -> &&).
+        let only_net = CreateFlags {
+            private_network_id: Some("net-a".to_owned()),
+            ..CreateFlags::default()
+        }
+        .build_policy();
+        assert_eq!(
+            only_net.network.private_network_id.as_deref(),
+            Some("net-a")
+        );
+        assert_eq!(only_net.network.private_dns_name, None);
+
+        let only_dns = CreateFlags {
+            private_dns_name: Some("worker".to_owned()),
+            ..CreateFlags::default()
+        }
+        .build_policy();
+        assert_eq!(only_dns.network.private_network_id, None);
+        assert_eq!(only_dns.network.private_dns_name.as_deref(), Some("worker"));
+
+        // 2. parse_network_args + format_network_list_rows
+        assert_eq!(
+            parse_network_args(&[]).expect("help"),
+            NetworkCliAction::Help
+        );
+        assert_eq!(
+            parse_network_args(&["create".to_owned(), "dev".to_owned()]).expect("create"),
+            NetworkCliAction::Create {
+                network_id: "dev".to_owned(),
+            }
+        );
+        assert!(parse_network_args(&["create".to_owned()]).is_err());
+        assert_eq!(
+            parse_network_args(&["ls".to_owned()]).expect("ls"),
+            NetworkCliAction::List
+        );
+        assert_eq!(
+            parse_network_args(&["list".to_owned()]).expect("list"),
+            NetworkCliAction::List
+        );
+        assert_eq!(
+            parse_network_args(&["endpoints".to_owned(), "dev".to_owned()]).expect("ep"),
+            NetworkCliAction::Endpoints {
+                network_id: "dev".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_network_args(&["ep".to_owned(), "dev".to_owned()]).expect("ep alias"),
+            NetworkCliAction::Endpoints {
+                network_id: "dev".to_owned(),
+            }
+        );
+        assert!(parse_network_args(&["endpoints".to_owned()]).is_err());
+        assert_eq!(
+            parse_network_args(&["rm".to_owned(), "dev".to_owned()]).expect("rm"),
+            NetworkCliAction::Remove {
+                network_id: "dev".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_network_args(&["delete".to_owned(), "dev".to_owned()]).expect("delete"),
+            NetworkCliAction::Remove {
+                network_id: "dev".to_owned(),
+            }
+        );
+        assert!(parse_network_args(&["rm".to_owned()]).is_err());
+        assert!(parse_network_args(&["bogus".to_owned()]).is_err());
+
+        let rows = format_network_list_rows(&json!({
+            "networks": [
+                {
+                    "network_id": "app-net",
+                    "ipv4_cidr": "100.64.0.0/16",
+                    "ipv6_prefix": "fdaa::/48"
+                }
+            ]
+        }));
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("NETWORK") && rows[0].contains("IPV4_CIDR"));
+        assert!(
+            rows[1].contains("app-net")
+                && rows[1].contains("100.64.0.0/16")
+                && rows[1].contains("fdaa::/48")
+        );
+
+        // 3. cmd_network help succeeds offline, invalid subcommand fails (kills Ok(()) and == -> !=).
+        let mut offline_globals = GlobalOpts {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            token: None,
+            tenant: "acme".to_owned(),
+            json_output: false,
+        };
+        cmd_network(&mut offline_globals, &[])
+            .await
+            .expect("help offline");
+        assert!(
+            cmd_network(&mut offline_globals, &["unknown".to_owned()])
+                .await
+                .is_err()
+        );
+        assert!(
+            cmd_network(&mut offline_globals, &["ls".to_owned()])
+                .await
+                .is_err()
+        );
+
+        // 4. Live loopback HTTP round-trip for create / ls / endpoints / rm + dispatch_cli
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = std::sync::Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first = req.lines().next().unwrap_or_default().to_owned();
+                seen_bg.lock().expect("lock").push(first.clone());
+                let body = if first.starts_with("POST /v1/networks") {
+                    r#"{"network":{"network_id":"dev","ipv4_cidr":"100.64.0.0/16"}}"#
+                } else if first.starts_with("GET /v1/networks/dev/endpoints") {
+                    r#"{"endpoints":[]}"#
+                } else if first.starts_with("GET /v1/networks") {
+                    r#"{"networks":[{"network_id":"dev","ipv4_cidr":"100.64.0.0/16","ipv6_prefix":"fdaa::/48"}]}"#
+                } else {
+                    r#"{"deleted":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut globals = GlobalOpts {
+            endpoint: format!("http://127.0.0.1:{}", addr.port()),
+            token: None,
+            tenant: "acme".to_owned(),
+            json_output: false,
+        };
+        cmd_network(&mut globals, &["create".to_owned(), "dev".to_owned()])
+            .await
+            .expect("net create");
+        cmd_network(&mut globals, &["ls".to_owned()])
+            .await
+            .expect("net ls");
+        cmd_network(&mut globals, &["endpoints".to_owned(), "dev".to_owned()])
+            .await
+            .expect("net endpoints");
+        cmd_network(&mut globals, &["rm".to_owned(), "dev".to_owned()])
+            .await
+            .expect("net rm");
+
+        // dispatch_cli routes "network" -> cmd_network (and rejects invalid subcommand)
+        assert!(
+            dispatch_cli(&["network".to_owned(), "bogus".to_owned()])
+                .await
+                .is_err()
+        );
+
+        server.abort();
+        let captured = seen.lock().expect("lock").clone();
+        assert!(captured.iter().any(|l| l.starts_with("POST /v1/networks")));
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("GET /v1/networks?tenant=acme"))
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("GET /v1/networks/dev/endpoints?tenant=acme"))
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("DELETE /v1/networks/dev?tenant=acme"))
         );
     }
 }

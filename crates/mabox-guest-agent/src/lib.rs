@@ -240,11 +240,134 @@ struct RuntimeExecDefaults {
     cwd: Option<String>,
 }
 
+/// Parsed East-West `PrivateMesh` peer route configured via `MABOX_MESH_PEERS`
+/// (format: `<service_name>:<port>@<loopback_ip>`, comma-separated).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestMeshPeerRoute {
+    pub service_name: String,
+    pub port: u16,
+    pub loopback_ip: std::net::Ipv4Addr,
+}
+
+/// Parses `MABOX_MESH_PEERS` (`postgres:5432@127.240.0.2,redis:6379@127.240.0.3`).
+#[must_use]
+pub fn parse_mesh_peers_spec(raw: &str) -> Vec<GuestMeshPeerRoute> {
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((host_port, ip_raw)) = trimmed.split_once('@') else {
+            continue;
+        };
+        let Some((name, port_raw)) = host_port.rsplit_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let Ok(port) = port_raw.trim().parse::<u16>() else {
+            continue;
+        };
+        let Ok(ip) = ip_raw.trim().parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        if !name.is_empty() && port > 0 && ip.is_loopback() {
+            out.push(GuestMeshPeerRoute {
+                service_name: name.to_owned(),
+                port,
+                loopback_ip: ip,
+            });
+        }
+    }
+    out
+}
+
+/// Updates `/etc/hosts` (or a custom hosts path in tests) with deterministic
+/// `# mabox-mesh` entries mapping each peer's `<loopback_ip>` to `<name>` and
+/// `<name>.internal` without disturbing existing host entries.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if writing `hosts_path` fails.
+pub fn sync_mesh_etc_hosts(hosts_path: &Path, routes: &[GuestMeshPeerRoute]) -> io::Result<()> {
+    let existing = fs::read_to_string(hosts_path).unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|line| !line.ends_with("# mabox-mesh"))
+        .map(ToOwned::to_owned)
+        .collect();
+    let mut seen = HashSet::new();
+    for route in routes {
+        if seen.insert((route.loopback_ip, route.service_name.clone())) {
+            let short = route.service_name.trim_end_matches(".internal");
+            lines.push(format!(
+                "{} {} {}.internal # mabox-mesh",
+                route.loopback_ip, short, short
+            ));
+        }
+    }
+    let mut content = lines.join("\n");
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    fs::write(hosts_path, content)
+}
+
+/// Claims a unique `(loopback_ip, port)` listener slot so repeated
+/// `ConfigureDefaults` pushes never bind duplicate loopback TCP forwarders.
+#[must_use]
+pub fn claim_mesh_listener_slot<S: std::hash::BuildHasher>(
+    bound: &Mutex<HashSet<(std::net::Ipv4Addr, u16), S>>,
+    route: &GuestMeshPeerRoute,
+) -> bool {
+    let mut guard = bound.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.insert((route.loopback_ip, route.port))
+}
+
+/// Sends a line-framed `DIAL <host> <port>\n` request over a `PrivateMesh`
+/// vsock stream and parses the bounded `OK\n` / `ERR ...\n` response line.
+///
+/// Returns `Ok(true)` only when the host relay replies with `OK`, `Ok(false)`
+/// on `ERR`, clean EOF, or an oversized (`> 256` byte) response line, and
+/// `Err(...)` when writing/flushing the dial line fails.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if writing or flushing the dial request fails.
+pub fn perform_mesh_vsock_dial_handshake<S: Read + Write>(
+    stream: &mut S,
+    host: &str,
+    port: u16,
+) -> io::Result<bool> {
+    let dial_line = format!("DIAL {host} {port}\n");
+    stream.write_all(dial_line.as_bytes())?;
+    stream.flush()?;
+    let mut reply = Vec::with_capacity(64);
+    let mut byte = [0_u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(1) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                reply.push(byte[0]);
+                if reply.len() > 256 {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(reply.starts_with(b"OK"))
+}
+
+type MeshRouteHook = Arc<dyn Fn(&[GuestMeshPeerRoute]) + Send + Sync>;
+
 /// Guest agent implementation with bounded streaming command output,
 /// process-group signal tracking, streaming tar archives, native
 /// filesystem operations, Serverless service process supervision, and
 /// `post-restore` isolation handshakes.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GuestAgent {
     max_output_bytes: usize,
     tracked_pids: Arc<Mutex<HashSet<u32>>>,
@@ -252,6 +375,15 @@ pub struct GuestAgent {
     service: Arc<Mutex<SupervisedServiceState>>,
     runtime_defaults: Arc<Mutex<RuntimeExecDefaults>>,
     post_restore_env: Arc<Mutex<BTreeMap<String, String>>>,
+    mesh_route_hook: Option<MeshRouteHook>,
+}
+
+impl std::fmt::Debug for GuestAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuestAgent")
+            .field("max_output_bytes", &self.max_output_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for GuestAgent {
@@ -263,7 +395,21 @@ impl Default for GuestAgent {
             service: Arc::new(Mutex::new(SupervisedServiceState::default())),
             runtime_defaults: Arc::new(Mutex::new(RuntimeExecDefaults::default())),
             post_restore_env: Arc::new(Mutex::new(BTreeMap::new())),
+            mesh_route_hook: None,
         }
+    }
+}
+
+impl GuestAgent {
+    /// Registers a transport callback invoked whenever `MABOX_MESH_PEERS` is
+    /// configured via [`Payload::ConfigureDefaults`].
+    #[must_use]
+    pub fn with_mesh_route_hook(
+        mut self,
+        hook: impl Fn(&[GuestMeshPeerRoute]) + Send + Sync + 'static,
+    ) -> Self {
+        self.mesh_route_hook = Some(Arc::new(hook));
+        self
     }
 }
 
@@ -301,6 +447,7 @@ impl GuestAgent {
             service: Arc::new(Mutex::new(SupervisedServiceState::default())),
             runtime_defaults: Arc::new(Mutex::new(RuntimeExecDefaults::default())),
             post_restore_env: Arc::new(Mutex::new(BTreeMap::new())),
+            mesh_route_hook: None,
         }
     }
 
@@ -900,6 +1047,7 @@ impl GuestAgent {
                 Some(trimmed.to_owned())
             }
         });
+        let mesh_peers_raw = env.get("MABOX_MESH_PEERS").cloned();
         {
             let mut defaults = self
                 .runtime_defaults
@@ -907,6 +1055,15 @@ impl GuestAgent {
                 .unwrap_or_else(PoisonError::into_inner);
             defaults.env = env;
             defaults.cwd = normalized_cwd;
+        }
+        if let Some(raw) = mesh_peers_raw {
+            let routes = parse_mesh_peers_spec(&raw);
+            if !routes.is_empty() {
+                let _ = sync_mesh_etc_hosts(Path::new("/etc/hosts"), &routes);
+                if let Some(hook) = &self.mesh_route_hook {
+                    hook(&routes);
+                }
+            }
         }
         write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))
     }
@@ -6746,6 +6903,216 @@ mod tests {
         assert_eq!(
             super::detect_block_fs_type(dir.path.join("missing.img").to_str().unwrap()),
             "ext4"
+        );
+    }
+
+    #[test]
+    fn parse_mesh_peers_spec_and_sync_hosts_cover_edges() {
+        let parsed = super::parse_mesh_peers_spec(
+            " postgres:5432@127.240.0.2 , , missing_at, badport:abc@127.240.0.3, \
+             :5432@127.240.0.4, zero:0@127.240.0.5, nonloop:5432@10.0.0.2, \
+             badip:5432@999.1.1.1, redis.internal:6379@127.240.0.6 ",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                super::GuestMeshPeerRoute {
+                    service_name: "postgres".to_owned(),
+                    port: 5432,
+                    loopback_ip: std::net::Ipv4Addr::new(127, 240, 0, 2),
+                },
+                super::GuestMeshPeerRoute {
+                    service_name: "redis.internal".to_owned(),
+                    port: 6379,
+                    loopback_ip: std::net::Ipv4Addr::new(127, 240, 0, 6),
+                },
+            ]
+        );
+
+        let dir = TempDir::new("mesh-etc-hosts");
+        let hosts = dir.path.join("hosts");
+        fs::write(
+            &hosts,
+            "127.0.0.1 localhost\n127.240.0.99 stale stale.internal # mabox-mesh\n",
+        )
+        .expect("seed hosts");
+        let dup_routes = vec![parsed[0].clone(), parsed[0].clone(), parsed[1].clone()];
+        super::sync_mesh_etc_hosts(&hosts, &dup_routes).expect("sync hosts");
+        let text = fs::read_to_string(&hosts).expect("read hosts");
+        assert!(text.contains("127.0.0.1 localhost\n"));
+        assert!(!text.contains("stale"));
+        assert_eq!(
+            text.matches("127.240.0.2 postgres postgres.internal # mabox-mesh")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.matches("127.240.0.6 redis redis.internal # mabox-mesh")
+                .count(),
+            1
+        );
+        assert!(text.ends_with('\n'));
+
+        // Empty hosts + empty routes must write empty file without stray newline.
+        let empty_hosts = dir.path.join("empty-hosts");
+        super::sync_mesh_etc_hosts(&empty_hosts, &[]).expect("sync empty");
+        assert_eq!(fs::read_to_string(&empty_hosts).expect("read empty"), "");
+
+        // Writing to a directory path returns Err.
+        assert!(super::sync_mesh_etc_hosts(&dir.path, &parsed).is_err());
+    }
+
+    #[test]
+    fn guest_agent_debug_configure_defaults_and_mesh_dial_handshake() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+
+        let sized = GuestAgent::with_max_output_bytes(4321);
+        let dbg = format!("{sized:?}");
+        assert!(dbg.contains("GuestAgent") && dbg.contains("4321"), "{dbg}");
+
+        let seen: Arc<Mutex<Vec<Vec<super::GuestMeshPeerRoute>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let agent = GuestAgent::default().with_mesh_route_hook(move |routes| {
+            seen_cb.lock().expect("lock").push(routes.to_vec());
+        });
+
+        // Invalid MABOX_MESH_PEERS must not fire the hook.
+        let bad_resp = serve_frames(
+            &agent,
+            &Frame::new(
+                701,
+                Payload::ConfigureDefaults {
+                    env: BTreeMap::from([(
+                        "MABOX_MESH_PEERS".to_owned(),
+                        "bad:0@10.0.0.1".to_owned(),
+                    )]),
+                    cwd: None,
+                },
+            ),
+        );
+        assert_eq!(bad_resp[0].payload, Payload::Accepted);
+        assert!(seen.lock().expect("lock").is_empty());
+
+        // Valid MABOX_MESH_PEERS must fire the hook with parsed routes.
+        let ok_resp = serve_frames(
+            &agent,
+            &Frame::new(
+                702,
+                Payload::ConfigureDefaults {
+                    env: BTreeMap::from([(
+                        "MABOX_MESH_PEERS".to_owned(),
+                        "postgres:5432@127.240.0.2".to_owned(),
+                    )]),
+                    cwd: Some("/work".to_owned()),
+                },
+            ),
+        );
+        assert_eq!(ok_resp[0].payload, Payload::Accepted);
+        let calls = seen.lock().expect("lock").clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0][0].service_name, "postgres");
+        assert_eq!(calls[0][0].port, 5432);
+
+        // Slot claiming deduplicates identical (ip, port) pairs.
+        let bound: Mutex<HashSet<(std::net::Ipv4Addr, u16)>> = Mutex::new(HashSet::new());
+        assert!(super::claim_mesh_listener_slot(&bound, &calls[0][0]));
+        assert!(!super::claim_mesh_listener_slot(&bound, &calls[0][0]));
+    }
+
+    #[test]
+    fn mesh_vsock_dial_handshake_enforces_status_and_256_byte_limit() {
+        use std::io::Read;
+
+        struct MockStream {
+            read_buf: io::Cursor<Vec<u8>>,
+            written: Vec<u8>,
+            fail_write: bool,
+        }
+        impl Read for MockStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.read_buf.read(buf)
+            }
+        }
+        impl Write for MockStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail_write {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "boom"));
+                }
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut ok_stream = MockStream {
+            read_buf: io::Cursor::new(b"OK\n".to_vec()),
+            written: Vec::new(),
+            fail_write: false,
+        };
+        assert!(
+            super::perform_mesh_vsock_dial_handshake(&mut ok_stream, "postgres", 5432)
+                .expect("ok dial")
+        );
+        assert_eq!(ok_stream.written, b"DIAL postgres 5432\n");
+
+        let mut err_stream = MockStream {
+            read_buf: io::Cursor::new(b"ERR denied\n".to_vec()),
+            written: Vec::new(),
+            fail_write: false,
+        };
+        assert!(
+            !super::perform_mesh_vsock_dial_handshake(&mut err_stream, "postgres", 5432)
+                .expect("err dial")
+        );
+
+        let mut eof_stream = MockStream {
+            read_buf: io::Cursor::new(Vec::new()),
+            written: Vec::new(),
+            fail_write: false,
+        };
+        assert!(
+            !super::perform_mesh_vsock_dial_handshake(&mut eof_stream, "postgres", 5432)
+                .expect("eof dial")
+        );
+
+        // Exact 256-byte reply passes; 257-byte reply is rejected.
+        let mut exact_256 = b"OK".to_vec();
+        exact_256.extend(std::iter::repeat_n(b'x', 254));
+        exact_256.push(b'\n');
+        let mut exact_stream = MockStream {
+            read_buf: io::Cursor::new(exact_256),
+            written: Vec::new(),
+            fail_write: false,
+        };
+        assert!(
+            super::perform_mesh_vsock_dial_handshake(&mut exact_stream, "postgres", 5432)
+                .expect("exact 256")
+        );
+
+        let mut over_257 = b"OK".to_vec();
+        over_257.extend(std::iter::repeat_n(b'x', 255));
+        over_257.push(b'\n');
+        let mut over_stream = MockStream {
+            read_buf: io::Cursor::new(over_257),
+            written: Vec::new(),
+            fail_write: false,
+        };
+        assert!(
+            !super::perform_mesh_vsock_dial_handshake(&mut over_stream, "postgres", 5432)
+                .expect("over 256")
+        );
+
+        let mut fail_stream = MockStream {
+            read_buf: io::Cursor::new(b"OK\n".to_vec()),
+            written: Vec::new(),
+            fail_write: true,
+        };
+        assert!(
+            super::perform_mesh_vsock_dial_handshake(&mut fail_stream, "postgres", 5432).is_err()
         );
     }
 }

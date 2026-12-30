@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "module": "vsock_mesh_and_compose_stack",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-13T07:15:00Z",
+  "updated_at_utc": "2026-12-13T07:15:00Z",
+  "spec_path": "formal/ilvm/vsock_mesh_and_compose_stack.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/compose_mesh.rs",
+  "paper_tracks": ["ilvm", "runtime", "storage"],
+  "issue": 240,
+  "pr": 241,
+  "invariants": {
+    "safety": [
+      "INV_COMPOSE_DAG_HEALTH_GATE",
+      "INV_MESH_SINGLE_FLIGHT_AUTOWAKE",
+      "INV_MESH_FAIL_CLOSED_ISOLATION",
+      "INV_STACK_FORK_VOLUME_BRANCH_DISJOINT",
+      "INV_ACK_SOUNDNESS"
+    ],
+    "liveness": [
+      "LIVE_PAUSED_PEER_AUTOWAKES",
+      "LIVE_RECONCILE_CONVERGES"
+    ]
+  },
+  "verification": {
+    "states_explored": 7632,
+    "edges_explored": 27843,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "unreachable_checkpoints": 0,
+    "check_wall_ms": 120.0,
+    "mutate_wall_ms": 125.2,
+    "mutant_kill": {
+      "killed": 29,
+      "total": 29
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "ILVM-240-SPEC-2",
+      "summary": "Initial mutation run killed only 9/24 non-equivalent mutants (37%, 8 equivalent excluded); critically, M_AMB_AS_OK_begin_wake survived because clearing needs_reconcile=false on Ambiguous wake lacked a post-effect wake_started_acked witness asserting db_phase==Waking && wake_inflight==true. Adding per-transition ack witnesses raised mutant kill to 29/29 (100%, 0 equivalent).",
+      "invariant": "INV_ACK_SOUNDNESS",
+      "steps": 0
+    },
+    {
+      "id": "ILVM-240-2",
+      "summary": "ILVM surfaced a 4-step Cancel(applied=true) crash-retry counterexample at @boot_db(apply_db_boot): when db_phase=Starting,relay_bound=true committed before crash-retry, the non-idempotent transition branch tripped illegal_transition_fault (INV_COMPOSE_DAG_HEALTH_GATE). Fixed with idempotent unacknowledged crash-retry handling across all 9 mutating checkpoints.",
+      "invariant": "INV_COMPOSE_DAG_HEALTH_GATE",
+      "steps": 4
+    }
+  ],
+  "hardware_escaped_bugs": [],
+  "live_hardware_verification": {
+    "testbed": {
+      "provider": "Apple Silicon Local Hardware (macOS arm64)",
+      "hypervisor": "Apple Virtualization.framework (`mabox-vz-helper`, virtio-vsock port 1030 relay)",
+      "tests": "mabox-proxy::private_mesh::tests::vsock_mesh_relay_resolves_dials_and_autowakes_paused_peer + mabox-cli::compose::tests + mabox-core::fsm::compose_mesh::tests"
+    },
+    "scenarios": [
+      {
+        "name": "vsock_1030_mesh_relay_resolve_dial_and_autowake",
+        "protocol": "Zero-sudo host Unix-socket/vsock:1030 RESOLVE + DIAL with single-flight auto-wake on paused peer",
+        "outcome": "PASS"
+      },
+      {
+        "name": "compose_dag_topological_order_and_cycle_rejection",
+        "algorithm": "Canonical BTreeMap/BTreeSet Kahn topological order in mabox-core::fsm::compose_mesh",
+        "outcome": "PASS"
+      }
+    ]
+  },
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/vsock_mesh_and_compose_stack.ilvm --mutate && cargo test -p mabox-core --lib compose_mesh --locked && cargo test -p mabox-proxy vsock_mesh_relay --locked && cargo test -p mabox-cli compose::tests --locked"
+}

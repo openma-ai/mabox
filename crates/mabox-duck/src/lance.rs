@@ -681,11 +681,10 @@ pub fn bfs_verify_lance_branch_commit_fsm(max_states: usize) -> Result<usize, &'
         for ev in actions {
             if let Ok((next, _)) = LanceCommitBranchFsm::step(&state, &ev) {
                 LanceCommitBranchFsm::check_invariants(&next)?;
-                if !visited.contains(&next) {
-                    if visited.len() >= max_states {
+                if visited.insert(next.clone()) {
+                    if visited.len() > max_states {
                         return Err("BFS state limit exceeded");
                     }
-                    visited.insert(next.clone());
                     queue.push_back(next);
                 }
             }
@@ -905,10 +904,19 @@ mod tests {
 
     #[test]
     fn exhaustive_bfs_lance_branch_commit_fsm_and_anti_vacuity() {
+        const EXPECTED_STATES: usize = 5_488;
         let states = bfs_verify_lance_branch_commit_fsm(20_000)
             .expect("exhaustive BFS must pass all INV-S48 / INV-SEC14 invariants");
-        assert!(states > 500);
-        // Truncation limit boundary MUST fail closed!
+        assert_eq!(states, EXPECTED_STATES);
+        // Exact limit boundary kills `>`, `>=`, `==`, and `<` mutations on `visited.len() > max_states`.
+        assert_eq!(
+            bfs_verify_lance_branch_commit_fsm(EXPECTED_STATES),
+            Ok(EXPECTED_STATES)
+        );
+        assert_eq!(
+            bfs_verify_lance_branch_commit_fsm(EXPECTED_STATES - 1),
+            Err("BFS state limit exceeded")
+        );
         assert_eq!(
             bfs_verify_lance_branch_commit_fsm(1),
             Err("BFS state limit exceeded")

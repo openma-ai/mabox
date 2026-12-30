@@ -18,6 +18,7 @@ pub mod autoscaler;
 pub mod buildkit_sandbox;
 pub mod checkpoint;
 pub mod cloud_hypervisor;
+pub mod compose_mesh;
 pub mod evacuate_hydrate;
 pub mod flat_rootfs_gc;
 pub mod gang_job;

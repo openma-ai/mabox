@@ -992,6 +992,8 @@ struct VzHelperConfig {
     ctl_socket_path: String,
     vsock_socket_path: String,
     proxy_vsock_port: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mesh_vsock_port: Option<u32>,
     vcpu_count: u8,
     memory_mib: u32,
     machine_identifier_path: String,
@@ -3097,6 +3099,7 @@ impl AppleVzRuntime {
             ctl_socket_path: ctl_socket.display().to_string(),
             vsock_socket_path: vsock_socket.display().to_string(),
             proxy_vsock_port: GUEST_EGRESS_PROXY_PORT,
+            mesh_vsock_port: vz_mesh_vsock_port_for_policy(policy),
             vcpu_count: spec.vcpu_count.max(1),
             memory_mib: effective_memory_mib,
             machine_identifier_path: machine_id_path.display().to_string(),
@@ -5133,6 +5136,14 @@ fn copy_dir_recursive(
     Ok(())
 }
 
+fn vz_mesh_vsock_port_for_policy(policy: &SandboxPolicy) -> Option<u32> {
+    policy
+        .network
+        .private_network_id
+        .as_ref()
+        .map(|_| mabox_protocol::HOST_MESH_VSOCK_PORT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6848,6 +6859,13 @@ testWatchdogMain()
         assert!(
             rt.build_template_with_parent("acme", "t1", 1, &df_spec, None)
                 .is_err()
+        );
+        let mut net_pol = SandboxPolicy::default();
+        assert_eq!(super::vz_mesh_vsock_port_for_policy(&net_pol), None);
+        net_pol.network.private_network_id = Some("stack".to_owned());
+        assert_eq!(
+            super::vz_mesh_vsock_port_for_policy(&net_pol),
+            Some(mabox_protocol::HOST_MESH_VSOCK_PORT)
         );
         let _ = fs::remove_dir_all(&dir);
     }

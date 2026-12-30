@@ -132,6 +132,12 @@ class TestMaboxTorchDcp(unittest.TestCase):
                         self.assertEqual(state["model.layer0.weight"], bytes([0xA0 + r]) * 16384)
                         self.assertEqual(state["optimizer.exp_avg"], bytes([0xB0 + r]) * 16384)
                         self.assertEqual(state["optimizer.lr"], 3e-4)
+
+                # Verify PyTorch 2.x DCP required abstract classmethod validate_checkpoint_id:
+                self.assertTrue(MaboxDcpStorageWriter.validate_checkpoint_id(manifest_dir))
+                self.assertTrue(MaboxDcpStorageReader.validate_checkpoint_id("step_105"))
+                self.assertFalse(MaboxDcpStorageWriter.validate_checkpoint_id(""))
+                self.assertFalse(MaboxDcpStorageReader.validate_checkpoint_id(None))
             finally:
                 node_a_srv.close()
                 node_b_srv.close()

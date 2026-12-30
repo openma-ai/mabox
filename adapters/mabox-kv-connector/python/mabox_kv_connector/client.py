@@ -37,7 +37,8 @@ def tensor_or_buffer_to_memoryview(obj: Any) -> memoryview:
             return memoryview(b"")
         ptr = int(obj.data_ptr())
         arr = (ctypes.c_ubyte * nbytes).from_address(ptr)
-        return memoryview(arr)
+        view = memoryview(arr)
+        return view if view.format == "B" else view.cast("B")
 
     view = memoryview(obj)
     return view if view.format == "B" else view.cast("B")
@@ -46,6 +47,8 @@ def tensor_or_buffer_to_memoryview(obj: Any) -> memoryview:
 def copy_bytes_into_target(target: Any, data: Union[bytes, bytearray, memoryview]) -> None:
     """Write fetched KV bytes directly into a preallocated pinned tensor or bytearray."""
     dst = tensor_or_buffer_to_memoryview(target)
+    if dst.format != "B":
+        dst = dst.cast("B")
     src = memoryview(data)
     if src.format != "B":
         src = src.cast("B")
@@ -139,7 +142,7 @@ class DualPathMaboxKvClient:
             return int(
                 self._native.put_buffer(
                     block_key,
-                    bytes(view),
+                    view,
                     prio.name.lower(),
                     prefer_tier1_mem,
                     mirror_to_tier2,

@@ -21,6 +21,40 @@ use mabox_ublk::{MemoryDeviceKind, MemoryRegion};
 
 use crate::fsm::{validate_key_component, validate_tenant_namespace};
 
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+const fn build_crc32c_table() -> [u32; 256] {
+    let mut table = [0_u32; 256];
+    let mut i = 0_u32;
+    while i < 256 {
+        let mut crc = i;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ CRC32C_POLY;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i as usize] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+
+/// Computes IEEE/Castagnoli CRC32C matching `mabox-node` `BulkMemory` wire frames.
+#[must_use]
+pub fn crc32c_castagnoli(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in bytes {
+        crc = CRC32C_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
 /// Gateway-enforced tenant-partitioned namespace (`#233`, `INV-SEC13`).
 ///
 /// Every key emitted by `mabox-kv-connector`, `mabox-torch`, and
@@ -494,6 +528,19 @@ mod pyo3_bindings {
             pin_ttl_ms: Option<u64>,
         ) -> PyResult<u32> {
             let prio = parse_priority(priority)?;
+            if let Ok(py_bytes) = buffer.downcast::<PyBytes>() {
+                let slice = py_bytes.as_bytes();
+                let blk = PinnedKvBlock::from_pinned_slice(
+                    block_key,
+                    slice,
+                    tag,
+                    pin_ttl_ms.map(Duration::from_millis),
+                );
+                return self
+                    .inner
+                    .batch_put_pinned(&[blk], prio, prefer_tier1_mem, mirror_to_tier2)
+                    .map_err(|e| PyIOError::new_err(e.to_string()));
+            }
             let py_buf = PyBuffer::<u8>::get(buffer)?;
             let bytes = py_buf.to_vec(py)?;
             let blk = PinnedKvBlock::from_pinned_slice(
@@ -569,9 +616,20 @@ mod pyo3_bindings {
         }
     }
 
+    #[pyfunction]
+    fn crc32c(py: Python<'_>, buffer: &Bound<'_, PyAny>) -> PyResult<u32> {
+        if let Ok(py_bytes) = buffer.downcast::<PyBytes>() {
+            return Ok(crc32c_castagnoli(py_bytes.as_bytes()));
+        }
+        let py_buf = PyBuffer::<u8>::get(buffer)?;
+        let bytes = py_buf.to_vec(py)?;
+        Ok(crc32c_castagnoli(&bytes))
+    }
+
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<PyNativeKvConnector>()?;
+        m.add_function(wrap_pyfunction!(crc32c, m)?)?;
         Ok(())
     }
 }
@@ -595,6 +653,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn crc32c_castagnoli_matches_rfc3720_standard_vector() {
+        assert_eq!(crc32c_castagnoli(b"123456789"), 0xE306_9283);
     }
 
     #[test]

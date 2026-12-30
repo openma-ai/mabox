@@ -251,6 +251,11 @@ class MaboxDcpStorageWriter(_TorchStorageWriter):
 
     # --- Native torch.distributed.checkpoint.StorageWriter lifecycle hooks ---
 
+    @classmethod
+    def validate_checkpoint_id(cls, checkpoint_id: Any) -> bool:
+        """Validate a PyTorch 2.x DCP `checkpoint_id` (path or step identifier)."""
+        return checkpoint_id is not None and bool(str(checkpoint_id).strip())
+
     def reset(self, checkpoint_id: Any = None) -> None:
         if checkpoint_id is not None:
             try:
@@ -261,7 +266,7 @@ class MaboxDcpStorageWriter(_TorchStorageWriter):
             self._active_step = (self._last_committed.step if self._last_committed else 0) + 1
         self._staged_shards.clear()
 
-    def set_up_storage_writer(self, is_coordinator: bool) -> None:
+    def set_up_storage_writer(self, is_coordinator: bool, *args: Any, **kwargs: Any) -> None:
         self._is_coordinator = is_coordinator
 
     def prepare_local_plan(self, plan: Any) -> Any:
@@ -376,16 +381,23 @@ class MaboxDcpStorageReader(_TorchStorageReader):
 
     # --- Native torch.distributed.checkpoint.StorageReader lifecycle hooks ---
 
+    @classmethod
+    def validate_checkpoint_id(cls, checkpoint_id: Any) -> bool:
+        """Validate a PyTorch 2.x DCP `checkpoint_id` (path or step identifier)."""
+        return checkpoint_id is not None and bool(str(checkpoint_id).strip())
+
     def reset(self, checkpoint_id: Any = None) -> None:
         self._manifest = self.latest_manifest()
 
-    def read_metadata(self) -> Any:
+    def read_metadata(self, *args: Any, **kwargs: Any) -> Any:
         m = getattr(self, "_manifest", None) or self.latest_manifest()
         if m.dcp_metadata_b64 is not None:
             return pickle.loads(base64.b64decode(m.dcp_metadata_b64))
         return m
 
-    def set_up_storage_reader(self, metadata: Any, is_coordinator: bool) -> None:
+    def set_up_storage_reader(
+        self, metadata: Any, is_coordinator: bool, *args: Any, **kwargs: Any
+    ) -> None:
         self._is_coordinator = is_coordinator
 
     def prepare_local_plan(self, plan: Any) -> Any:

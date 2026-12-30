@@ -13,6 +13,7 @@ pub mod executor;
 pub mod flight_sql;
 pub mod fsm;
 pub mod gc;
+pub mod lance;
 pub mod mabox_api;
 pub mod mount_plan;
 pub mod pg_catalog;
@@ -48,6 +49,12 @@ pub use fsm::{
 pub use gc::{
     DEFAULT_ORPHAN_GC_GRACE_MS, GcError, LocalWormPrefixStore, ObjectPrefixStore, OrphanGcReport,
     OrphanParquetCompactor, RemoteObjectPrefixStore,
+};
+pub use lance::{
+    DEFAULT_LANCE_MOUNT_PATH, DualEngineSandboxPlan, LanceBranchCommitEffect,
+    LanceBranchCommitEvent, LanceBranchCommitState, LanceCommitBranchError, LanceCommitBranchFsm,
+    LanceSandboxPlan, LanceWriterPhase, bfs_verify_lance_branch_commit_fsm,
+    build_dual_engine_sandbox_plan, build_lance_sandbox_plan, canonical_lance_branch_prefix,
 };
 pub use mabox_api::{
     BoxFuture, HttpMaboxControlClient, InMemoryMaboxControlClient, MaboxApiError,

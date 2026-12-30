@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "module": "lance_branch_commit",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-30T12:40:00Z",
+  "updated_at_utc": "2026-12-30T12:40:00Z",
+  "spec_path": "formal/ilvm/lance_branch_commit.ilvm",
+  "rust_fsm_path": "crates/mabox-duck/src/lance.rs",
+  "paper_tracks": ["ilvm", "security", "storage", "lakehouse"],
+  "issue": 116,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S48 (INV_FRAGMENT_DURABLE_BEFORE_MANIFEST)",
+      "INV-S48 (INV_OPTIMISTIC_CAS_NO_LOST_UPDATE)",
+      "INV-S48 (INV_BRANCH_ISOLATION_AND_SHARED_CAS)",
+      "INV-SEC14 (INV_TENANT_AND_WORM_NON_INTERFERENCE)"
+    ],
+    "liveness": [
+      "INV-L36 (LIVE_WRITER_A_CONVERGES)",
+      "INV-L36 (LIVE_WRITER_B_CONVERGES)",
+      "INV-L36 (LIVE_RECONCILE_CONVERGES)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 22064,
+    "edges_explored": 82543,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "writer_a_commit_manifest",
+      "writer_a_put_fragment",
+      "writer_b_commit_manifest",
+      "writer_b_put_branch_fragment",
+      "writer_b_put_main_fragment"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 25,
+      "total": 25
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "BUG-116-ILVM-01",
+      "summary": "Initial specification lacked explicit post-effect ACK soundness predicates (writer_a_frag_acked, writer_a_commit_acked, writer_b_frag_acked, writer_b_commit_acked), allowing 10 M_SKIP_CP and M_AMB_AS_OK mutants to survive (15/25 = 60%). Adding ACK-soundness invariants tying acknowledged fragment uploads to durable fragments and acknowledged commits to non-Committing settled states killed all 25/25 mutants (100%).",
+      "caught_by": "INV_FRAGMENT_DURABLE_BEFORE_MANIFEST, INV_OPTIMISTIC_CAS_NO_LOST_UPDATE"
+    }
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/lance_branch_commit.ilvm --mutate && cargo test -p mabox-duck lance --locked && python3 scripts/check_fvdd.py"
+}

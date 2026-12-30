@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .client import DualPathMaboxKvClient, copy_bytes_into_target
 from .wire import BulkPriorityClass
@@ -36,6 +36,21 @@ class MaboxVllmConnectorMetadata:
     requests_to_save: Dict[str, List[Tuple[str, int]]] = field(default_factory=dict)
 
 
+def _lookup_slot(kv_cache_slots: Any, slot_id: int) -> Tuple[bool, Any]:
+    """Safely look up `slot_id` in either a `Mapping[int, Tensor]` or a `Sequence`/Tensor.
+
+    Avoids Python's `slot_id in list_of_tensors`, which triggers PyTorch's
+    `RuntimeError: Boolean value of Tensor with more than one value is ambiguous`.
+    """
+    if isinstance(kv_cache_slots, Mapping):
+        if slot_id in kv_cache_slots:
+            return True, kv_cache_slots[slot_id]
+        return False, None
+    if 0 <= slot_id < len(kv_cache_slots):
+        return True, kv_cache_slots[slot_id]
+    return False, None
+
+
 class MaboxVllmKVConnectorV1(_VllmBase):
     """Thin vLLM V1 `KVConnectorBase_V1` implementation backed by `DualPathMaboxKvClient`.
 
@@ -48,12 +63,14 @@ class MaboxVllmKVConnectorV1(_VllmBase):
         client: DualPathMaboxKvClient,
         block_size: int = 16,
         policy_gen_tag: Optional[int] = None,
+        probe_layer_name: Optional[str] = None,
     ) -> None:
         if block_size <= 0:
             raise ValueError("block_size must be positive")
         self.client = client
         self.block_size = block_size
         self.policy_gen_tag = policy_gen_tag
+        self.probe_layer_name = probe_layer_name
         self._pending_loads: Dict[str, List[Tuple[str, int]]] = {}
         self._pending_saves: Dict[str, List[Tuple[str, int]]] = {}
         self._finished_sending: set[str] = set()
@@ -76,13 +93,21 @@ class MaboxVllmKVConnectorV1(_VllmBase):
         request_id: str,
         token_ids: Sequence[int],
         num_computed_tokens: int = 0,
+        *,
+        layer_name: Optional[str] = None,
     ) -> Tuple[int, bool]:
         """Probe Tier-1/Tier-2 `VolatileCache` for contiguous prefix block hits."""
         all_keys = self.compute_block_keys(token_ids)
         start_blk = num_computed_tokens // self.block_size
-        probe_keys = all_keys[start_blk:]
-        if not probe_keys:
+        raw_probe_keys = all_keys[start_blk:]
+        if not raw_probe_keys:
             return 0, False
+        effective_layer = layer_name if layer_name is not None else self.probe_layer_name
+        probe_keys = (
+            [f"{effective_layer}/{k}" for k in raw_probe_keys]
+            if effective_layer is not None
+            else raw_probe_keys
+        )
         hits = self.client.batch_exists(probe_keys)
         matched_blocks = 0
         for hit in hits:
@@ -148,7 +173,7 @@ class MaboxVllmKVConnectorV1(_VllmBase):
     def wait_for_layer_load(
         self,
         layer_name: str,
-        kv_cache_slots: Dict[int, Any],
+        kv_cache_slots: Union[Mapping[int, Any], Sequence[Any]],
         meta: Optional[MaboxVllmConnectorMetadata] = None,
     ) -> int:
         """Copy fetched KV tensors into preallocated layer slots."""
@@ -160,15 +185,16 @@ class MaboxVllmKVConnectorV1(_VllmBase):
             for blk_key, slot_id in pairs:
                 full_key = f"{layer_name}/{blk_key}"
                 blob = self._loaded_layer_cache.pop(full_key, None)
-                if blob is not None and slot_id in kv_cache_slots:
-                    copy_bytes_into_target(kv_cache_slots[slot_id], blob)
+                found, target_slot = _lookup_slot(kv_cache_slots, slot_id)
+                if blob is not None and found:
+                    copy_bytes_into_target(target_slot, blob)
                     copied += 1
         return copied
 
     def save_kv_layer(
         self,
         layer_name: str,
-        kv_cache_slots: Dict[int, Any],
+        kv_cache_slots: Union[Mapping[int, Any], Sequence[Any]],
         meta: Optional[MaboxVllmConnectorMetadata] = None,
         *,
         mirror_to_tier2: bool = False,
@@ -180,8 +206,9 @@ class MaboxVllmKVConnectorV1(_VllmBase):
         blocks: List[Tuple[str, Any]] = []
         for pairs in active.requests_to_save.values():
             for blk_key, slot_id in pairs:
-                if slot_id in kv_cache_slots:
-                    blocks.append((f"{layer_name}/{blk_key}", kv_cache_slots[slot_id]))
+                found, slot_tensor = _lookup_slot(kv_cache_slots, slot_id)
+                if found:
+                    blocks.append((f"{layer_name}/{blk_key}", slot_tensor))
         if not blocks:
             return 0
         stored = self.client.batch_put_kv(

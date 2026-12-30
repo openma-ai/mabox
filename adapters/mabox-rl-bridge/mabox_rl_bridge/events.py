@@ -81,7 +81,11 @@ class ExecExitedPrefetchPipeline:
             return []
 
         sandbox_id = str(envelope.event.get("sandbox_id", ""))
-        exec_id = envelope.event.get("exec_id")
+        # `#235` `mabox_protocol::NodeLifecycleEvent::ExecExited` serializes `operation_id`
+        # (with `exec_id` accepted as an alias for custom emitters).
+        exec_id = envelope.event.get("operation_id")
+        if exec_id is None:
+            exec_id = envelope.event.get("exec_id")
         emitted: List[PrefetchTriggerRecord] = []
 
         for traj in self.offload_controller.trajectories_for_sandbox(sandbox_id):

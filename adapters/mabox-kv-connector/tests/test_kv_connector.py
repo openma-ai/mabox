@@ -420,7 +420,7 @@ class TestMaboxKvConnector(unittest.TestCase):
             srv_p.close()
             srv_d.close()
 
-    def test_duck_typed_pinned_tensor_memoryview(self) -> None:
+    def test_duck_typed_pinned_tensor_memoryview_and_sequence_slots(self) -> None:
         buf = bytearray(b"ABCDEFGH")
 
         class FakePinnedTensor:
@@ -440,8 +440,51 @@ class TestMaboxKvConnector(unittest.TestCase):
 
                 return ctypes.addressof((ctypes.c_ubyte * len(buf)).from_buffer(buf))
 
-        view = tensor_or_buffer_to_memoryview(FakePinnedTensor())
+            def __eq__(self, _other: object) -> bool:
+                # Mirror real PyTorch multi-element Tensor.__bool__ failure if `slot_id in list` is called!
+                raise RuntimeError("Boolean value of Tensor with more than one value is ambiguous")
+
+        tensor = FakePinnedTensor()
+        view = tensor_or_buffer_to_memoryview(tensor)
+        self.assertEqual(view.format, "B")
         self.assertEqual(bytes(view), b"ABCDEFGH")
+
+        # Regression test: copy_bytes_into_target MUST succeed on ctypes-backed data_ptr() (`<B` -> `B`)!
+        from mabox_kv_connector.client import copy_bytes_into_target
+
+        copy_bytes_into_target(tensor, b"12345678")
+        self.assertEqual(bytes(buf), b"12345678")
+
+        # Regression test: vLLM save_kv_layer / wait_for_layer_load MUST accept Sequence[Tensor]
+        # and probe_layer_name without calling `slot_id in list_of_tensors`!
+        srv = InProcessBulkMemoryServer(auth_token="tok-seq")
+        try:
+            ns = TenantNamespace("tenant-seq", self.SALT_A)
+            client = DualPathMaboxKvClient(
+                DualPathKvClientConfig(
+                    endpoints=[srv.endpoint],
+                    namespace=ns,
+                    model_id="seq-model",
+                    auth_token="tok-seq",
+                    prefer_native_pyo3=False,
+                )
+            )
+            vllm = MaboxVllmKVConnectorV1(client, block_size=4, probe_layer_name="layer_0")
+            keys = vllm.compute_block_keys([1, 2, 3, 4])
+            vllm.update_state_after_alloc("req-seq", keys, [0], is_load=False)
+            vllm.build_connector_meta()
+            self.assertEqual(vllm.save_kv_layer("layer_0", [tensor]), 1)
+            self.assertEqual(vllm.get_num_new_matched_tokens("req-seq-2", [1, 2, 3, 4]), (4, False))
+
+            buf[:] = b"\x00" * 8
+            vllm.update_state_after_alloc("req-seq-2", keys, [0], is_load=True)
+            vllm.build_connector_meta()
+            self.assertEqual(vllm.start_load_kv(None, ["layer_0"]), 1)
+            self.assertEqual(vllm.wait_for_layer_load("layer_0", [tensor]), 1)
+            self.assertEqual(bytes(buf), b"12345678")
+            client.close()
+        finally:
+            srv.close()
 
 
 if __name__ == "__main__":

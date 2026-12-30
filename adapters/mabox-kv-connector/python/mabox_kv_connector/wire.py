@@ -88,9 +88,22 @@ def _make_crc32c_table() -> Tuple[int, ...]:
 
 _CRC32C_TABLE = _make_crc32c_table()
 
+try:
+    from . import _native as _NATIVE_WIRE_EXT  # type: ignore[attr-defined]
+
+    _NATIVE_CRC32C = getattr(_NATIVE_WIRE_EXT, "crc32c", None)
+except ImportError:
+    _NATIVE_CRC32C = None
+
 
 def crc32c_castagnoli(data: Union[bytes, bytearray, memoryview]) -> int:
-    """Compute IEEE/Castagnoli CRC32C matching `mabox_storage::crc32c_castagnoli`."""
+    """Compute IEEE/Castagnoli CRC32C matching `mabox_storage::crc32c_castagnoli`.
+
+    Automatically accelerates via compiled Rust `_native.crc32c` when installed,
+    and falls back cleanly to a pure-Python Castagnoli table otherwise.
+    """
+    if _NATIVE_CRC32C is not None:
+        return int(_NATIVE_CRC32C(data))
     view = memoryview(data)
     if view.format != "B":
         view = view.cast("B")

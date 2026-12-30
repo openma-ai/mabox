@@ -62,8 +62,9 @@ class MockLifecycleUdsServer:
         while not self._clients and time.monotonic() < deadline:
             time.sleep(0.01)
 
-    def publish_exec_exited(self, sandbox_id: str, exec_id: str, exit_code: int = 0) -> None:
+    def publish_exec_exited(self, sandbox_id: str, operation_id: str, exit_code: int = 0) -> None:
         self._seq += 1
+        # Exact `#235` `mabox-protocol::NodeLifecycleEvent::ExecExited` NDJSON schema!
         line = (
             json.dumps(
                 {
@@ -71,11 +72,12 @@ class MockLifecycleUdsServer:
                     "node_id": "node-rl-1",
                     "timestamp_unix_ms": int(time.time() * 1000),
                     "event": {
-                        "kind": "exec_exited",
+                        "type": "exec_exited",
                         "tenant": "rl-tenant",
                         "sandbox_id": sandbox_id,
-                        "exec_id": exec_id,
+                        "operation_id": operation_id,
                         "exit_code": exit_code,
+                        "duration_ms": 120,
                     },
                 },
                 separators=(",", ":"),
@@ -129,24 +131,27 @@ class TestMaboxRlBridge(unittest.TestCase):
                     self.assertGreaterEqual(bulk_srv.simulate_lru_pressure_evict_unpinned(), 1)
                     self.assertEqual(bridge.kv_client.batch_exists(["shared_sys_prompt", "unpinned_noise"]), [True, False])
 
-                    # 2. Register 2 trajectories: fast tool call (<250ms stays in HBM) vs long tool call (>=250ms offloads!)
+                    # 2. Register 2 trajectories sharing the SAME sandbox_id to prove strict `#235`
+                    #    `operation_id` filtering: fast tool call (<250ms stays in HBM) vs long tool call (>=250ms offloads!)
                     bridge.offload.register_trajectory(
-                        "traj-fast", "sb-1", policy_gen=1, kv_blocks={"t_fast_b0": b"FAST_KV"}
+                        "traj-fast", "sb-shared", policy_gen=1, kv_blocks={"t_fast_b0": b"FAST_KV"}
                     )
                     bridge.offload.register_trajectory(
-                        "traj-long", "sb-2", policy_gen=1, kv_blocks={"t_long_b0": b"LONG_KV" * 512}
+                        "traj-long", "sb-shared", policy_gen=1, kv_blocks={"t_long_b0": b"LONG_KV" * 512}
                     )
                     t0 = 1000.0
-                    bridge.offload.on_tool_call_started("traj-fast", exec_id="ex-1", now_monotonic=t0)
-                    bridge.offload.on_tool_call_started("traj-long", exec_id="ex-2", now_monotonic=t0)
+                    bridge.offload.on_tool_call_started("traj-fast", exec_id="op-fast-1", now_monotonic=t0)
+                    bridge.offload.on_tool_call_started("traj-long", exec_id="op-long-2", now_monotonic=t0)
 
                     # At +100ms (< 250ms threshold): ZERO premature offloads!
                     self.assertEqual(bridge.offload.evaluate_offloads(now_monotonic=t0 + 0.100), [])
-                    uds_srv.publish_exec_exited("sb-1", "ex-1")
+                    uds_srv.publish_exec_exited("sb-shared", "op-fast-1")
                     deadline = time.monotonic() + 2.0
                     while bridge.offload.get("traj-fast").phase != TrajectoryPhase.DECODING and time.monotonic() < deadline:
                         time.sleep(0.01)
                     self.assertEqual(bridge.offload.get("traj-fast").phase, TrajectoryPhase.DECODING)
+                    # Sibling trajectory on same sandbox MUST remain IN_TOOL_CALL!
+                    self.assertEqual(bridge.offload.get("traj-long").phase, TrajectoryPhase.IN_TOOL_CALL)
 
                     # At +260ms (>= 250ms threshold): traj-long offloads to Tier-1/Tier-2!
                     self.assertEqual(
@@ -157,13 +162,14 @@ class TestMaboxRlBridge(unittest.TestCase):
 
                     # Simulate Tier-1 eviction so Prefetch actually warms Tier-1 from Tier-2!
                     bulk_srv.clear_tier1_simulate_restart()
-                    uds_srv.publish_exec_exited("sb-2", "ex-2")
+                    uds_srv.publish_exec_exited("sb-shared", "op-long-2")
                     deadline = time.monotonic() + 2.0
                     while not bridge.prefetch_pipeline.records and time.monotonic() < deadline:
                         time.sleep(0.01)
                     self.assertEqual(len(bridge.prefetch_pipeline.records), 1)
                     rec = bridge.prefetch_pipeline.records[0]
                     self.assertEqual(rec.trajectory_id, "traj-long")
+                    self.assertEqual(rec.exec_id, "op-long-2")
                     self.assertFalse(rec.suppressed_stale)
                     self.assertEqual(rec.warmed_keys, 1)
                     self.assertEqual(bridge.offload.get("traj-long").phase, TrajectoryPhase.PREFETCHED)

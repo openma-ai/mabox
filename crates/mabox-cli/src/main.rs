@@ -94,6 +94,7 @@ impl GlobalOpts {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub(crate) struct CreateFlags {
     pub(crate) sandbox_id: Option<String>,
@@ -120,6 +121,14 @@ pub(crate) struct CreateFlags {
     pub(crate) secrets: Vec<SecretBinding>,
     pub(crate) mounts: Vec<MountSpec>,
     pub(crate) shadow_hides: Vec<String>,
+    pub(crate) env_vars: BTreeMap<String, String>,
+    pub(crate) workdir: Option<String>,
+    pub(crate) service_mode: bool,
+    pub(crate) service_cmd: Option<Vec<String>>,
+    pub(crate) service_port: Option<u16>,
+    pub(crate) publish_ports: Vec<String>,
+    pub(crate) autopause_idle_ttl_ms: Option<u64>,
+    pub(crate) autopause_grace_period_ms: Option<u64>,
     pub(crate) labels: BTreeMap<String, String>,
     pub(crate) ephemeral: bool,
     pub(crate) checkpoint_durability: CheckpointDurability,
@@ -152,6 +161,14 @@ impl Default for CreateFlags {
             secrets: Vec::new(),
             mounts: Vec::new(),
             shadow_hides: Vec::new(),
+            env_vars: BTreeMap::new(),
+            workdir: None,
+            service_mode: false,
+            service_cmd: None,
+            service_port: None,
+            publish_ports: Vec::new(),
+            autopause_idle_ttl_ms: None,
+            autopause_grace_period_ms: None,
             labels: BTreeMap::new(),
             ephemeral: false,
             checkpoint_durability: CheckpointDurability::Remote,
@@ -198,13 +215,41 @@ impl CreateFlags {
             NetworkPolicy::default()
         };
 
+        let mut labels = self.labels.clone();
+        if self.service_mode {
+            labels.insert("mabox.run_oci_entrypoint".to_owned(), "true".to_owned());
+        }
+        if let Some(cmd) = &self.service_cmd
+            && let Ok(encoded) = serde_json::to_string(cmd)
+        {
+            labels.insert("mabox.service_cmd".to_owned(), encoded);
+        }
+        if let Some(port) = self.service_port {
+            labels.insert("mabox.service_port".to_owned(), port.to_string());
+        }
+        if !self.publish_ports.is_empty() {
+            labels.insert(
+                "mabox.publish_ports".to_owned(),
+                self.publish_ports.join(","),
+            );
+        }
+        let autopause = if let Some(idle_ttl_ms) = self.autopause_idle_ttl_ms {
+            mabox_control::AutopausePolicy {
+                enabled: idle_ttl_ms > 0,
+                idle_ttl_ms,
+                grace_period_ms: self.autopause_grace_period_ms.unwrap_or(5_000),
+            }
+        } else {
+            mabox_control::AutopausePolicy::default()
+        };
+
         let mut policy = SandboxPolicy {
             profile: self.profile.clone(),
             harness: self.harness.clone(),
             pool: self.pool.clone().unwrap_or_default(),
             disk_size_mib: self.disk_size_mib,
             pids_limit: self.pids_limit,
-            autopause: mabox_control::AutopausePolicy::default(),
+            autopause,
             network,
             vaults: Vec::new(),
             mounts,
@@ -215,7 +260,9 @@ impl CreateFlags {
             } else {
                 self.checkpoint_durability
             },
-            labels: self.labels.clone(),
+            template_env: self.env_vars.clone(),
+            template_workdir: self.workdir.clone(),
+            labels,
             ..SandboxPolicy::default()
         };
         if let Some(min_class) = self.isolation_class {
@@ -426,6 +473,14 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         }
         "service" | "services" | "svc" => {
             cmd_service(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "volume" | "volumes" | "vol" => {
+            cmd_volume(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "logs" => {
+            cmd_logs(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "promote" => {
@@ -5587,6 +5642,50 @@ fn parse_create_flags(
                     ..MountSpec::default()
                 });
             }
+            "--volume" | "-v" => {
+                let raw = take_value(args, &mut i, "--volume")?;
+                let idx = flags.mounts.len();
+                flags.mounts.push(parse_volume_mount_flag(&raw, idx)?);
+            }
+            "--env" | "-e" => {
+                let raw = take_value(args, &mut i, "--env")?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --env {raw:?}: expected KEY=VALUE"))?;
+                flags.env_vars.insert(k.to_owned(), v.to_owned());
+            }
+            "--workdir" | "-w" => {
+                flags.workdir = Some(take_value(args, &mut i, "--workdir")?);
+            }
+            "--service" => {
+                flags.service_mode = true;
+                i = i.saturating_add(1);
+            }
+            "--service-cmd" => {
+                let raw = take_value(args, &mut i, "--service-cmd")?;
+                flags.service_mode = true;
+                flags.service_cmd = Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), raw]);
+            }
+            "--service-port" => {
+                let raw = take_value(args, &mut i, "--service-port")?;
+                flags.service_port = Some(
+                    raw.parse::<u16>()
+                        .map_err(|e| format!("invalid --service-port {raw:?}: {e}"))?,
+                );
+            }
+            "--publish" | "-p" => {
+                flags
+                    .publish_ports
+                    .push(take_value(args, &mut i, "--publish")?);
+            }
+            "--autopause" | "--idle-ttl-ms" => {
+                let raw = take_value(args, &mut i, "--autopause")?;
+                flags.autopause_idle_ttl_ms = Some(parse_duration_ms(&raw)?);
+            }
+            "--autopause-grace-ms" => {
+                let raw = take_value(args, &mut i, "--autopause-grace-ms")?;
+                flags.autopause_grace_period_ms = Some(parse_duration_ms(&raw)?);
+            }
             other if allow_positional && !other.starts_with('-') => {
                 positional.extend_from_slice(&args[i..]);
                 break;
@@ -5760,6 +5859,11 @@ pub(crate) async fn create_and_start_sandbox(
         (None, None) => select_healthy_node(client, flags.vcpu_count, flags.memory_mib).await?,
     };
     let policy = flags.build_policy();
+    // Auto-create any named `MountKind::Volume` entries that do not exist yet
+    // so `mabox create --volume pgdata:/var/lib/postgresql/data` works zero-config.
+    for body in extract_volume_autocreate_bodies(tenant, &policy) {
+        let _: Result<Value, _> = client.post_json("/v1/volumes", &body).await;
+    }
     let mut spec = json!({
         "image_ref": flags.image_ref,
         "vcpu_count": flags.vcpu_count,
@@ -6708,9 +6812,11 @@ struct ServiceDeployArgs {
     service_id: String,
     tenant: String,
     pool: String,
-    template_id: String,
+    template_id: Option<String>,
+    image_ref: Option<String>,
     revision_id: String,
     port: u16,
+    publish_host_port: Option<u16>,
     domains: Vec<String>,
     auth_mode: String,
     isolation_min_class: String,
@@ -6721,6 +6827,8 @@ struct ServiceDeployArgs {
     max_replicas: u32,
     target_concurrency: u32,
     hard_concurrency: u32,
+    env_vars: BTreeMap<String, String>,
+    volumes: Vec<MountSpec>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -6732,8 +6840,10 @@ fn parse_service_deploy_args(
     let mut tenant: Option<String> = None;
     let mut pool = "default".to_owned();
     let mut template_id: Option<String> = None;
+    let mut image_ref: Option<String> = None;
     let mut revision_id: Option<String> = None;
     let mut port = 8080_u16;
+    let mut publish_host_port: Option<u16> = None;
     let mut domains: Vec<String> = Vec::new();
     let mut auth_mode = "public".to_owned();
     let mut isolation_min_class = "micro_vm".to_owned();
@@ -6744,6 +6854,8 @@ fn parse_service_deploy_args(
     let mut max_replicas = 10_u32;
     let mut target_concurrency = 50_u32;
     let mut hard_concurrency = 100_u32;
+    let mut env_vars = BTreeMap::new();
+    let mut volumes = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -6757,11 +6869,31 @@ fn parse_service_deploy_args(
             "--tenant" => tenant = Some(take_value(args, &mut i, "--tenant")?),
             "--pool" => pool = take_value(args, &mut i, "--pool")?,
             "--template" | "-t" => template_id = Some(take_value(args, &mut i, "--template")?),
+            "--image" | "--from" => image_ref = Some(take_value(args, &mut i, "--image")?),
             "--revision" | "-r" => revision_id = Some(take_value(args, &mut i, "--revision")?),
             "--port" | "-p" => {
                 port = take_value(args, &mut i, "--port")?
                     .parse::<u16>()
                     .map_err(|e| format!("invalid --port: {e}"))?;
+            }
+            "--publish-port" => {
+                publish_host_port = Some(
+                    take_value(args, &mut i, "--publish-port")?
+                        .parse::<u16>()
+                        .map_err(|e| format!("invalid --publish-port: {e}"))?,
+                );
+            }
+            "--env" | "-e" => {
+                let raw = take_value(args, &mut i, "--env")?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --env {raw:?}: expected KEY=VALUE"))?;
+                env_vars.insert(k.to_owned(), v.to_owned());
+            }
+            "--volume" | "-v" => {
+                let raw = take_value(args, &mut i, "--volume")?;
+                let idx = volumes.len();
+                volumes.push(parse_volume_mount_flag(&raw, idx)?);
             }
             "--domain" | "-d" => domains.push(take_value(args, &mut i, "--domain")?),
             "--auth" => auth_mode = take_value(args, &mut i, "--auth")?,
@@ -6814,11 +6946,14 @@ fn parse_service_deploy_args(
     }
 
     let service_id = service_id.ok_or_else(|| {
-        "usage: mabox service deploy <SERVICE_ID> --template <TEMPLATE_ID> [--revision REV]"
+        "usage: mabox service deploy <SERVICE_ID> (--template <TPL> | --image <OCI_REF>) [--revision REV]"
             .to_owned()
     })?;
-    let template_id =
-        template_id.ok_or_else(|| "missing required flag --template <TEMPLATE_ID>".to_owned())?;
+    if template_id.is_none() && image_ref.is_none() {
+        return Err(
+            "missing required flag --template <TEMPLATE_ID> or --image <OCI_REF>".to_owned(),
+        );
+    }
     let revision_id = revision_id.unwrap_or_else(|| "rev-1".to_owned());
     let hard_concurrency = hard_concurrency.max(target_concurrency);
 
@@ -6827,8 +6962,10 @@ fn parse_service_deploy_args(
         tenant: tenant.unwrap_or_else(|| globals.tenant.clone()),
         pool,
         template_id,
+        image_ref,
         revision_id,
         port,
+        publish_host_port,
         domains,
         auth_mode,
         isolation_min_class,
@@ -6839,6 +6976,8 @@ fn parse_service_deploy_args(
         max_replicas,
         target_concurrency,
         hard_concurrency,
+        env_vars,
+        volumes,
     })
 }
 
@@ -7182,36 +7321,55 @@ async fn cmd_service(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
     match subcmd.as_str() {
         "deploy" | "create" | "up" => {
             let parsed = parse_service_deploy_args(globals, sub_args)?;
-            let payload = json!({
-                "tenant": parsed.tenant,
-                "service_id": parsed.service_id,
-                "pool": parsed.pool,
-                "domains": parsed.domains,
-                "auth_mode": parsed.auth_mode,
-                "default_isolation": {
-                    "min_class": parsed.isolation_min_class,
-                },
-                "revision": {
-                    "revision_id": parsed.revision_id,
-                    "template_id": parsed.template_id,
-                    "port": parsed.port,
+            let client = globals.client()?;
+            let resolved_template_id = if let Some(tid) = parsed.template_id.clone() {
+                tid
+            } else if let Some(image_ref) = parsed.image_ref.clone() {
+                let tpl_id = format!("svc-{}-{}", parsed.service_id, parsed.revision_id);
+                let mut steps = Vec::new();
+                if !parsed.env_vars.is_empty() {
+                    steps.push(TemplateBuildStep::Env {
+                        vars: parsed.env_vars.clone(),
+                    });
+                }
+                let spec = json!({
+                    "base_image": image_ref,
+                    "steps": steps,
                     "vcpu_count": parsed.vcpu_count,
                     "memory_mib": parsed.memory_mib,
-                    "policy": {
-                        "gpu_count": parsed.gpu_count,
-                        "isolation": {
-                            "min_class": parsed.isolation_min_class,
-                        },
-                    },
-                    "scaling": {
-                        "min_replicas": parsed.min_replicas,
-                        "max_replicas": parsed.max_replicas,
-                        "target_concurrency": parsed.target_concurrency,
-                        "hard_concurrency": parsed.hard_concurrency,
-                    },
-                },
-            });
-            let client = globals.client()?;
+                    "pool": parsed.pool,
+                    "bake_snapshot": true,
+                });
+                let _: Value = client
+                    .post_json(
+                        &format!("/v1/templates?wait_ms={READY_TIMEOUT_MS}"),
+                        &json!({
+                            "tenant": parsed.tenant,
+                            "template_id": tpl_id,
+                            "spec": spec,
+                        }),
+                    )
+                    .await
+                    .map_err(|e| format!("failed to build OCI service template {tpl_id}: {e}"))?;
+                tpl_id
+            } else {
+                return Err("missing --template or --image".to_owned());
+            };
+            for mount in &parsed.volumes {
+                if let Some(vol_cfg) = &mount.volume {
+                    let _: Result<Value, _> = client
+                        .post_json(
+                            "/v1/volumes",
+                            &json!({
+                                "tenant": parsed.tenant,
+                                "volume_id": vol_cfg.volume_id,
+                                "size_mib": vol_cfg.size_mib,
+                            }),
+                        )
+                        .await;
+                }
+            }
+            let payload = build_service_deploy_payload(&parsed, &resolved_template_id);
             let resp: Value = client
                 .post_json("/v1/services", &payload)
                 .await
@@ -7706,6 +7864,392 @@ async fn cmd_quotas(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
         fmt_opt(&limits["rate_limit_rps"]),
         fmt_opt(&limits["rate_limit_burst"])
     );
+    Ok(())
+}
+
+fn extract_volume_autocreate_bodies(tenant: &str, policy: &SandboxPolicy) -> Vec<Value> {
+    policy
+        .mounts
+        .iter()
+        .filter(|m| m.kind == MountKind::Volume)
+        .filter_map(|m| m.volume.as_ref())
+        .map(|vol_cfg| {
+            json!({
+                "tenant": tenant,
+                "volume_id": vol_cfg.volume_id,
+                "size_mib": vol_cfg.size_mib,
+            })
+        })
+        .collect()
+}
+
+fn build_service_deploy_payload(parsed: &ServiceDeployArgs, resolved_template_id: &str) -> Value {
+    let mut labels = BTreeMap::new();
+    labels.insert("mabox.run_oci_entrypoint".to_owned(), "true".to_owned());
+    if let Some(host_port) = parsed.publish_host_port {
+        labels.insert("mabox.service_host_port".to_owned(), host_port.to_string());
+        labels.insert(
+            "mabox.publish_ports".to_owned(),
+            format!("{host_port}:{}", parsed.port),
+        );
+    }
+    json!({
+        "tenant": parsed.tenant,
+        "service_id": parsed.service_id,
+        "pool": parsed.pool,
+        "domains": parsed.domains,
+        "auth_mode": parsed.auth_mode,
+        "default_isolation": {
+            "min_class": parsed.isolation_min_class,
+        },
+        "revision": {
+            "revision_id": parsed.revision_id,
+            "template_id": resolved_template_id,
+            "port": parsed.port,
+            "vcpu_count": parsed.vcpu_count,
+            "memory_mib": parsed.memory_mib,
+            "policy": {
+                "gpu_count": parsed.gpu_count,
+                "template_env": parsed.env_vars,
+                "mounts": parsed.volumes,
+                "labels": labels,
+                "isolation": {
+                    "min_class": parsed.isolation_min_class,
+                },
+            },
+            "scaling": {
+                "min_replicas": parsed.min_replicas,
+                "max_replicas": parsed.max_replicas,
+                "target_concurrency": parsed.target_concurrency,
+                "hard_concurrency": parsed.hard_concurrency,
+            },
+        },
+    })
+}
+
+/// Parses `--volume <name>:<mount_path>[:ro|:rw|:size=<MiB>]`.
+pub(crate) fn parse_volume_mount_flag(raw: &str, idx: usize) -> Result<MountSpec, String> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() < 2 {
+        return Err(format!(
+            "invalid --volume {raw:?}: expected <volume_id>:<mount_path>[:ro|:size=<MiB>]"
+        ));
+    }
+    let volume_id = parts[0].trim();
+    let mount_path = parts[1].trim();
+    if volume_id.is_empty() || !mount_path.starts_with('/') {
+        return Err(format!(
+            "invalid --volume {raw:?}: volume_id must be non-empty and mount_path must start with '/'"
+        ));
+    }
+    let mut read_only = false;
+    let mut size_mib = mabox_control::DEFAULT_VOLUME_SIZE_MIB;
+    for opt in &parts[2..] {
+        let opt = opt.trim();
+        if opt.is_empty() || opt == "rw" {
+            continue;
+        }
+        if opt == "ro" {
+            read_only = true;
+        } else if let Some(sz) = opt.strip_prefix("size=") {
+            size_mib = sz
+                .parse::<u64>()
+                .map_err(|e| format!("invalid volume size {sz:?}: {e}"))?;
+        } else {
+            return Err(format!(
+                "unknown --volume option {opt:?} in {raw:?}; expected ro, rw, or size=<MiB>"
+            ));
+        }
+    }
+    Ok(MountSpec {
+        name: format!("vol-{idx}"),
+        source: volume_id.to_owned(),
+        mount_path: mount_path.to_owned(),
+        read_only,
+        kind: MountKind::Volume,
+        write_mode: if read_only {
+            MountWriteMode::ReadOnly
+        } else {
+            MountWriteMode::ReadWrite
+        },
+        volume: Some(mabox_control::VolumeMountConfig {
+            volume_id: volume_id.to_owned(),
+            driver: mabox_core::fsm::volume::VolumeDriverKind::BlockUblk,
+            size_mib,
+            epoch: 0,
+            durable_lsn: 0,
+            shared_posix: None,
+            forked_from: None,
+        }),
+        ..MountSpec::default()
+    })
+}
+
+/// Parses a duration such as `"5000"`, `"60s"`, `"5m"`, or `"1h"` into milliseconds.
+pub(crate) fn parse_duration_ms(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if let Some(ms) = trimmed.strip_suffix("ms") {
+        ms.parse::<u64>()
+            .map_err(|e| format!("invalid duration {raw:?}: {e}"))
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        s.parse::<u64>()
+            .map(|v| v.saturating_mul(1_000))
+            .map_err(|e| format!("invalid duration {raw:?}: {e}"))
+    } else if let Some(m) = trimmed.strip_suffix('m') {
+        m.parse::<u64>()
+            .map(|v| v.saturating_mul(60_000))
+            .map_err(|e| format!("invalid duration {raw:?}: {e}"))
+    } else if let Some(h) = trimmed.strip_suffix('h') {
+        h.parse::<u64>()
+            .map(|v| v.saturating_mul(3_600_000))
+            .map_err(|e| format!("invalid duration {raw:?}: {e}"))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|e| format!("invalid duration {raw:?}: {e}"))
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum VolumeAction {
+    Help,
+    Create {
+        volume_id: String,
+        size_mib: Option<u64>,
+    },
+    List,
+    Get {
+        volume_id: String,
+    },
+    Remove {
+        volume_id: String,
+    },
+}
+
+fn parse_volume_args(globals: &mut GlobalOpts, args: &[String]) -> Result<VolumeAction, String> {
+    let Some((subcmd, sub_args)) = args.split_first() else {
+        return Ok(VolumeAction::Help);
+    };
+    match subcmd.as_str() {
+        "create" => {
+            let mut name: Option<String> = None;
+            let mut size_mib: Option<u64> = None;
+            let mut iter = sub_args.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--size-mib" | "--size" => {
+                        let raw = iter
+                            .next()
+                            .ok_or_else(|| "missing value for --size-mib".to_owned())?;
+                        size_mib = Some(
+                            raw.parse::<u64>()
+                                .map_err(|e| format!("invalid --size-mib: {e}"))?,
+                        );
+                    }
+                    "--tenant" => {
+                        let tenant_val = iter
+                            .next()
+                            .ok_or_else(|| "missing value for --tenant".to_owned())?;
+                        globals.tenant.clone_from(tenant_val);
+                    }
+                    "--json" => globals.json_output = true,
+                    other if !other.starts_with('-') && name.is_none() => {
+                        name = Some(other.to_owned());
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown argument for `mabox volume create`: {other}"
+                        ));
+                    }
+                }
+            }
+            let volume_id =
+                name.ok_or_else(|| "usage: mabox volume create <NAME> [--size-mib N]".to_owned())?;
+            Ok(VolumeAction::Create {
+                volume_id,
+                size_mib,
+            })
+        }
+        "ls" | "list" => Ok(VolumeAction::List),
+        "get" | "inspect" => {
+            let volume_id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox volume get <NAME>".to_owned())?
+                .clone();
+            Ok(VolumeAction::Get { volume_id })
+        }
+        "rm" | "delete" => {
+            let volume_id = sub_args
+                .first()
+                .ok_or_else(|| "usage: mabox volume rm <NAME>".to_owned())?
+                .clone();
+            Ok(VolumeAction::Remove { volume_id })
+        }
+        other => Err(format!("unknown `mabox volume` subcommand: {other}")),
+    }
+}
+
+fn format_volume_list_rows(resp: &Value) -> Vec<String> {
+    let mut rows = vec![format!(
+        "{:<28} {:<10} {:<10} ATTACHED",
+        "VOLUME", "SIZE_MIB", "PHASE"
+    )];
+    if let Some(items) = resp["volumes"].as_array() {
+        for vol in items {
+            let attached = vol["attachments"].as_array().map_or_default(|a| {
+                a.iter()
+                    .filter_map(|x| x["sandbox_id"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+            rows.push(format!(
+                "{:<28} {:<10} {:<10} {}",
+                vol["volume_id"].as_str().unwrap_or("-"),
+                vol["size_mib"].as_u64().unwrap_or(0),
+                vol["phase"].as_str().unwrap_or("-"),
+                if attached.is_empty() { "-" } else { &attached },
+            ));
+        }
+    }
+    rows
+}
+
+async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    match parse_volume_args(globals, args)? {
+        VolumeAction::Help => {
+            println!(
+                "Usage:\n  mabox volume create <NAME> [--size-mib N]\n  mabox volume ls\n  mabox volume get <NAME>\n  mabox volume rm <NAME>"
+            );
+            Ok(())
+        }
+        VolumeAction::Create {
+            volume_id,
+            size_mib,
+        } => {
+            let client = globals.client()?;
+            let mut body = json!({
+                "tenant": globals.tenant,
+                "volume_id": volume_id,
+            });
+            if let Some(sz) = size_mib {
+                body["size_mib"] = json!(sz);
+            }
+            let resp: Value = client
+                .post_json("/v1/volumes", &body)
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "created volume {} ({} MiB)",
+                    resp["volume"]["volume_id"].as_str().unwrap_or(&volume_id),
+                    resp["volume"]["size_mib"].as_u64().unwrap_or(0)
+                );
+            }
+            Ok(())
+        }
+        VolumeAction::List => {
+            let client = globals.client()?;
+            let resp: Value = client
+                .get_json(&format!("/v1/volumes?tenant={}", globals.tenant))
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                for row in format_volume_list_rows(&resp) {
+                    println!("{row}");
+                }
+            }
+            Ok(())
+        }
+        VolumeAction::Get { volume_id } => {
+            let client = globals.client()?;
+            let resp: Value = client
+                .get_json(&format!(
+                    "/v1/volumes/{volume_id}?tenant={}",
+                    globals.tenant
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        VolumeAction::Remove { volume_id } => {
+            let client = globals.client()?;
+            let resp: Value = client
+                .delete_json(&format!(
+                    "/v1/volumes/{volume_id}?tenant={}",
+                    globals.tenant
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("deleted volume {volume_id}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_logs_args(globals: &mut GlobalOpts, args: &[String]) -> Result<(String, u32), String> {
+    let mut sandbox_id: Option<String> = None;
+    let mut tail_bytes: u32 = 65_536;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--tail" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --tail".to_owned())?;
+                tail_bytes = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --tail: {e}"))?;
+            }
+            "--json" => globals.json_output = true,
+            other if !other.starts_with('-') && sandbox_id.is_none() => {
+                sandbox_id = Some(other.to_owned());
+            }
+            other => return Err(format!("unknown argument for `mabox logs`: {other}")),
+        }
+    }
+    let sandbox_id =
+        sandbox_id.ok_or_else(|| "usage: mabox logs <SANDBOX_ID> [--tail BYTES]".to_owned())?;
+    Ok((sandbox_id, tail_bytes))
+}
+
+async fn cmd_logs(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let (sandbox_id, tail_bytes) = parse_logs_args(globals, args)?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .get_json(&format!(
+            "/_mabox/agent/{sandbox_id}/logs?tail={tail_bytes}"
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else if let Some(logs) = resp["logs"].as_str() {
+        print!("{logs}");
+    }
     Ok(())
 }
 
@@ -8302,7 +8846,7 @@ mod tests {
         )
         .expect("parse service deploy");
         assert_eq!(parsed.service_id, "payments");
-        assert_eq!(parsed.template_id, "tpl-pay");
+        assert_eq!(parsed.template_id.as_deref(), Some("tpl-pay"));
         assert_eq!(parsed.revision_id, "rev-2");
         assert_eq!(parsed.port, 9000);
         assert_eq!(parsed.domains, vec!["pay.example.com"]);
@@ -10175,5 +10719,423 @@ mod tests {
             .await
             .expect_err("missing sandbox arg must fail");
         assert!(err.contains("mabox port-forward"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn volume_mount_flag_duration_and_create_policy_flags_are_strict() {
+        // parse_volume_mount_flag
+        let rw = parse_volume_mount_flag("pgdata:/var/lib/postgresql/data", 2).expect("rw vol");
+        assert_eq!(rw.name, "vol-2");
+        assert_eq!(rw.source, "pgdata");
+        assert_eq!(rw.mount_path, "/var/lib/postgresql/data");
+        assert!(!rw.read_only);
+        assert_eq!(rw.kind, MountKind::Volume);
+        assert_eq!(rw.write_mode, MountWriteMode::ReadWrite);
+        let vcfg = rw.volume.as_ref().expect("vol cfg");
+        assert_eq!(vcfg.volume_id, "pgdata");
+        assert_eq!(vcfg.size_mib, mabox_control::DEFAULT_VOLUME_SIZE_MIB);
+
+        let ro = parse_volume_mount_flag("data:/mnt/data::rw:ro:size=256", 0).expect("ro vol");
+        assert!(ro.read_only);
+        assert_eq!(ro.write_mode, MountWriteMode::ReadOnly);
+        assert_eq!(ro.volume.as_ref().expect("ro cfg").size_mib, 256);
+
+        assert!(parse_volume_mount_flag("only-one-part", 0).is_err());
+        assert!(parse_volume_mount_flag(":/abs", 0).is_err());
+        assert!(parse_volume_mount_flag("vol:relative", 0).is_err());
+        assert!(parse_volume_mount_flag("vol:/abs:size=bad", 0).is_err());
+        assert!(parse_volume_mount_flag("vol:/abs:unknown", 0).is_err());
+
+        // parse_duration_ms
+        assert_eq!(parse_duration_ms("250ms").expect("ms"), 250);
+        assert_eq!(parse_duration_ms("12s").expect("s"), 12_000);
+        assert_eq!(parse_duration_ms("3m").expect("m"), 180_000);
+        assert_eq!(parse_duration_ms("2h").expect("h"), 7_200_000);
+        assert_eq!(parse_duration_ms("42").expect("raw"), 42);
+        assert!(parse_duration_ms("bad").is_err());
+
+        // parse_create_flags + CreateFlags::build_policy
+        let mut globals = GlobalOpts::from_env();
+        let (flags, _) = parse_create_flags(
+            &mut globals,
+            &[
+                "--volume".to_owned(),
+                "pg:/data:size=128".to_owned(),
+                "--env".to_owned(),
+                "FOO=bar".to_owned(),
+                "--workdir".to_owned(),
+                "/app".to_owned(),
+                "--pids-limit".to_owned(),
+                "64".to_owned(),
+                "--checkpoint-durability".to_owned(),
+                "local_only".to_owned(),
+                "--service".to_owned(),
+                "--service-cmd".to_owned(),
+                "echo hi".to_owned(),
+                "--service-port".to_owned(),
+                "5432".to_owned(),
+                "--publish".to_owned(),
+                "15432:5432".to_owned(),
+                "--autopause".to_owned(),
+                "30s".to_owned(),
+                "--autopause-grace-ms".to_owned(),
+                "2500".to_owned(),
+                "--label".to_owned(),
+                "env=dev".to_owned(),
+            ],
+            false,
+        )
+        .expect("parse create flags");
+        let pol = flags.build_policy();
+        assert_eq!(pol.pids_limit, Some(64));
+        assert_eq!(pol.checkpoint_durability, CheckpointDurability::LocalOnly);
+        assert_eq!(pol.template_env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(pol.template_workdir.as_deref(), Some("/app"));
+        assert_eq!(
+            pol.labels
+                .get("mabox.run_oci_entrypoint")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            pol.labels.get("mabox.service_cmd").map(String::as_str),
+            Some(r#"["/bin/sh","-c","echo hi"]"#)
+        );
+        assert_eq!(
+            pol.labels.get("mabox.service_port").map(String::as_str),
+            Some("5432")
+        );
+        assert_eq!(
+            pol.labels.get("mabox.publish_ports").map(String::as_str),
+            Some("15432:5432")
+        );
+        assert_eq!(pol.labels.get("env").map(String::as_str), Some("dev"));
+        assert!(pol.autopause.enabled);
+        assert_eq!(pol.autopause.idle_ttl_ms, 30_000);
+        assert_eq!(pol.autopause.grace_period_ms, 2_500);
+
+        // Zero autopause disables autopause (`idle_ttl_ms > 0` boundary).
+        let zero_flags = CreateFlags {
+            autopause_idle_ttl_ms: Some(0),
+            ..CreateFlags::default()
+        };
+        let zero_pol = zero_flags.build_policy();
+        assert!(!zero_pol.autopause.enabled);
+        assert_eq!(zero_pol.autopause.grace_period_ms, 5_000);
+
+        // extract_volume_autocreate_bodies filters strictly to MountKind::Volume with Some(volume).
+        let mut mixed_pol = pol;
+        mixed_pol.mounts.push(MountSpec {
+            name: "hp".to_owned(),
+            kind: MountKind::HostPath,
+            source: "/tmp".to_owned(),
+            mount_path: "/mnt".to_owned(),
+            ..MountSpec::default()
+        });
+        mixed_pol.mounts.push(MountSpec {
+            name: "vol-none".to_owned(),
+            kind: MountKind::Volume,
+            mount_path: "/empty".to_owned(),
+            volume: None,
+            ..MountSpec::default()
+        });
+        let bodies = extract_volume_autocreate_bodies("acme", &mixed_pol);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["volume_id"], "pg");
+        assert_eq!(bodies[0]["size_mib"], 128);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn service_deploy_volume_and_logs_parsers_are_strict() {
+        let mut globals = GlobalOpts::from_env();
+        let parsed = parse_service_deploy_args(
+            &mut globals,
+            &[
+                "pg-svc".to_owned(),
+                "--image".to_owned(),
+                "postgres:16".to_owned(),
+                "--port".to_owned(),
+                "5432".to_owned(),
+                "--publish-port".to_owned(),
+                "15432".to_owned(),
+                "--env".to_owned(),
+                "POSTGRES_PASSWORD=dev".to_owned(),
+                "--volume".to_owned(),
+                "pgdata:/var/lib/postgresql/data:size=512".to_owned(),
+            ],
+        )
+        .expect("parse service deploy --image");
+        assert_eq!(parsed.template_id, None);
+        assert_eq!(parsed.image_ref.as_deref(), Some("postgres:16"));
+        assert_eq!(parsed.publish_host_port, Some(15432));
+        let payload = build_service_deploy_payload(&parsed, "svc-pg-svc-rev-1");
+        assert_eq!(payload["revision"]["template_id"], "svc-pg-svc-rev-1");
+        assert_eq!(
+            payload["revision"]["policy"]["labels"]["mabox.run_oci_entrypoint"],
+            "true"
+        );
+        assert_eq!(
+            payload["revision"]["policy"]["labels"]["mabox.publish_ports"],
+            "15432:5432"
+        );
+        assert_eq!(
+            payload["revision"]["policy"]["template_env"]["POSTGRES_PASSWORD"],
+            "dev"
+        );
+        assert_eq!(
+            payload["revision"]["policy"]["mounts"][0]["source"],
+            "pgdata"
+        );
+
+        // Missing both --template and --image must fail.
+        assert!(parse_service_deploy_args(&mut globals, &["pg-svc".to_owned()]).is_err());
+
+        // parse_volume_args
+        assert_eq!(
+            parse_volume_args(&mut globals, &[]).expect("empty help"),
+            VolumeAction::Help
+        );
+        assert_eq!(
+            parse_volume_args(
+                &mut globals,
+                &[
+                    "create".to_owned(),
+                    "v1".to_owned(),
+                    "--size-mib".to_owned(),
+                    "256".to_owned(),
+                    "--tenant".to_owned(),
+                    "acme".to_owned(),
+                    "--json".to_owned(),
+                ],
+            )
+            .expect("create"),
+            VolumeAction::Create {
+                volume_id: "v1".to_owned(),
+                size_mib: Some(256),
+            }
+        );
+        assert_eq!(globals.tenant, "acme");
+        assert!(globals.json_output);
+        assert!(parse_volume_args(&mut globals, &["create".to_owned()]).is_err());
+        assert!(
+            parse_volume_args(&mut globals, &["create".to_owned(), "--bogus".to_owned()]).is_err()
+        );
+        assert!(
+            parse_volume_args(
+                &mut globals,
+                &["create".to_owned(), "v1".to_owned(), "v2".to_owned()],
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_volume_args(&mut globals, &["ls".to_owned()]).expect("ls"),
+            VolumeAction::List
+        );
+        assert_eq!(
+            parse_volume_args(&mut globals, &["get".to_owned(), "v1".to_owned()]).expect("get"),
+            VolumeAction::Get {
+                volume_id: "v1".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_volume_args(&mut globals, &["rm".to_owned(), "v1".to_owned()]).expect("rm"),
+            VolumeAction::Remove {
+                volume_id: "v1".to_owned(),
+            }
+        );
+        assert!(parse_volume_args(&mut globals, &["bogus".to_owned()]).is_err());
+
+        // format_volume_list_rows
+        let rows = format_volume_list_rows(&json!({
+            "volumes": [
+                {
+                    "volume_id": "v1",
+                    "size_mib": 128,
+                    "phase": "attached",
+                    "attachments": [{"sandbox_id": "sb-1"}]
+                },
+                {
+                    "volume_id": "v2",
+                    "size_mib": 64,
+                    "phase": "available",
+                    "attachments": []
+                }
+            ]
+        }));
+        assert_eq!(rows.len(), 3);
+        assert!(rows[1].contains("v1") && rows[1].contains("sb-1"));
+        assert!(rows[2].contains("v2") && rows[2].ends_with('-'));
+
+        // parse_logs_args
+        let mut lg = GlobalOpts::from_env();
+        let (sb, tail) = parse_logs_args(
+            &mut lg,
+            &[
+                "sb-9".to_owned(),
+                "--tail".to_owned(),
+                "1024".to_owned(),
+                "--json".to_owned(),
+            ],
+        )
+        .expect("logs");
+        assert_eq!(sb, "sb-9");
+        assert_eq!(tail, 1024);
+        assert!(lg.json_output);
+        assert!(parse_logs_args(&mut lg, &[]).is_err());
+        assert!(parse_logs_args(&mut lg, &["--unknown".to_owned()]).is_err());
+        assert!(parse_logs_args(&mut lg, &["sb-1".to_owned(), "sb-2".to_owned()]).is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cmd_volume_cmd_logs_cmd_service_and_create_sandbox_http_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Help succeeds without touching network; invalid subcommand fails.
+        let mut bad_globals = GlobalOpts {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            token: None,
+            tenant: "acme".to_owned(),
+            json_output: false,
+        };
+        cmd_volume(&mut bad_globals, &[])
+            .await
+            .expect("volume help succeeds offline");
+        assert!(
+            cmd_volume(&mut bad_globals, &["bogus".to_owned()])
+                .await
+                .is_err()
+        );
+        assert!(cmd_logs(&mut bad_globals, &[]).await.is_err());
+        assert!(
+            cmd_service(&mut bad_globals, &["deploy".to_owned()])
+                .await
+                .is_err()
+        );
+
+        // Start a tiny multi-request loopback HTTP server to exercise cmd_volume,
+        // cmd_logs, cmd_service (--image + --env + --volume), and create_and_start_sandbox.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reqs_bg = std::sync::Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first_line = req.lines().next().unwrap_or_default().to_owned();
+                reqs_bg.lock().expect("lock").push(req.clone());
+                let body = if first_line.starts_with("GET /v1/nodes") {
+                    r#"{"nodes":[{"id":"node-1","schedulable":true,"available_cpu":4,"available_memory_mib":4096}]}"#
+                } else if first_line.starts_with("POST /v1/command") {
+                    r#"{"operation_id":"op-1","id":"sb-1","observed":"Running","revision":2,"sandbox":{"id":"sb-1","revision":2,"observed":"Running"}}"#
+                } else if first_line.starts_with("GET /v1/operation/") {
+                    r#"{"operation":{"phase":"Succeeded"},"sandbox":{"id":"sb-1","revision":2,"observed":"Running"}}"#
+                } else if first_line.starts_with("GET /v1/sandboxes/") {
+                    r#"{"id":"sb-1","observed":"Running","revision":2,"sandbox":{"id":"sb-1","observed":"Running","revision":2}}"#
+                } else if first_line.starts_with("GET /_mabox/agent/") {
+                    r#"{"sandbox":"sb-1","state":"Running","logs":"hello\n"}"#
+                } else if first_line.starts_with("POST /v1/volumes") {
+                    r#"{"volume":{"volume_id":"v1","size_mib":64}}"#
+                } else if first_line.starts_with("POST /v1/templates") {
+                    r#"{"template":{"template_id":"svc-pg-rev-1"}}"#
+                } else if first_line.starts_with("POST /v1/services") {
+                    r#"{"service":{"service_id":"pg","domains":[]}}"#
+                } else {
+                    r#"{"volumes":[]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut globals = GlobalOpts {
+            endpoint: format!("http://127.0.0.1:{}", addr.port()),
+            token: None,
+            tenant: "acme".to_owned(),
+            json_output: false,
+        };
+        cmd_volume(
+            &mut globals,
+            &[
+                "create".to_owned(),
+                "v1".to_owned(),
+                "--size-mib".to_owned(),
+                "64".to_owned(),
+            ],
+        )
+        .await
+        .expect("volume create");
+        cmd_logs(
+            &mut globals,
+            &["sb-1".to_owned(), "--tail".to_owned(), "128".to_owned()],
+        )
+        .await
+        .expect("logs");
+        cmd_service(
+            &mut globals,
+            &[
+                "deploy".to_owned(),
+                "pg".to_owned(),
+                "--image".to_owned(),
+                "postgres:16".to_owned(),
+                "--env".to_owned(),
+                "PG=1".to_owned(),
+                "--volume".to_owned(),
+                "v1:/data".to_owned(),
+            ],
+        )
+        .await
+        .expect("service deploy with --image and --env");
+
+        let client = globals.client().expect("client");
+        let create_flags = CreateFlags {
+            sandbox_id: Some("sb-1".to_owned()),
+            mounts: vec![parse_volume_mount_flag("v1:/data", 0).expect("vol")],
+            ..CreateFlags::default()
+        };
+        let created = create_and_start_sandbox(&client, "acme", &create_flags)
+            .await
+            .expect("create_and_start_sandbox");
+        assert_eq!(created["id"], "sb-1");
+
+        // Verify dispatch_cli returns Err on unknown command (kills Ok(Default::default()) mutant).
+        assert!(
+            dispatch_cli(&["--unknown-nonexistent-cmd".to_owned()])
+                .await
+                .is_err()
+        );
+
+        server.abort();
+        let captured = requests.lock().expect("lock").clone();
+        assert!(
+            captured
+                .iter()
+                .any(|r| r.contains("POST /v1/templates") && r.contains("\"PG\":\"1\"")),
+            "expected template build with env step, captured: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|r| r.contains("POST /v1/volumes") && r.contains("\"volume_id\":\"v1\"")),
+            "expected volume create request, captured: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|r| r.contains("GET /_mabox/agent/sb-1/logs?tail=128")),
+            "expected logs request"
+        );
     }
 }

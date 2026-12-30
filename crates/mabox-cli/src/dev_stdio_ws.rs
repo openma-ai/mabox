@@ -56,6 +56,17 @@ fn json_error_decision(status: u16, message: &str) -> InterceptDecision {
 /// 3-pipe binary WebSocket bridge. All non-agent requests pass straight through
 /// to `ControlServer`.
 #[allow(clippy::too_many_lines)]
+fn parse_tail_bytes_query(query: &str) -> u32 {
+    query
+        .split('&')
+        .find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == "tail").then(|| v.parse::<u32>().ok()).flatten()
+        })
+        .unwrap_or(65_536)
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn intercept_local_agent_stdio(
     req: InterceptedRequest,
     server: Arc<ControlServer>,
@@ -70,10 +81,41 @@ pub(crate) async fn intercept_local_agent_stdio(
     let Some((sandbox_id, action)) = parse_local_agent_route(&req.path) else {
         return json_error_decision(400, "invalid /_mabox/agent/<sandbox>/<action> route");
     };
+    if action == "logs" {
+        let Ok(sb_id) = SandboxId::new(sandbox_id.clone()) else {
+            return json_error_decision(400, "invalid sandbox id");
+        };
+        let tail_bytes = parse_tail_bytes_query(&req.query);
+        let shard = &shards[mabox_node::worker_shard_index(&sandbox_id, shards.len())];
+        let guard = shard.lock().await;
+        return match guard
+            .agent()
+            .runtime()
+            .get_service_process_status(&sb_id, tail_bytes)
+        {
+            Ok(status) => {
+                let logs_utf8 = String::from_utf8_lossy(&status.recent_logs).into_owned();
+                let payload = serde_json::json!({
+                    "sandbox": sandbox_id,
+                    "state": format!("{:?}", status.state),
+                    "pid": status.pid,
+                    "exit_code": status.exit_code,
+                    "oom_killed": status.oom_killed,
+                    "logs": logs_utf8,
+                });
+                InterceptDecision::Respond {
+                    status: 200,
+                    content_type: "application/json",
+                    body: payload.to_string().into_bytes(),
+                }
+            }
+            Err(err) => json_error_decision(404, &err.to_string()),
+        };
+    }
     if action != "stdio" {
         return json_error_decision(
             404,
-            "local mabox dev only embeds /_mabox/agent/<sandbox>/stdio",
+            "local mabox dev embeds /_mabox/agent/<sandbox>/{stdio,logs}",
         );
     }
 
@@ -1309,5 +1351,88 @@ mod tests {
             .await
             .expect("bridge task must finish promptly after WS Close")
             .expect("bridge task");
+    }
+
+    #[tokio::test]
+    async fn intercept_local_agent_logs_route_and_tail_query() {
+        use std::sync::Arc;
+
+        use mabox_control::http_server::{ControlServer, InterceptDecision, InterceptedRequest};
+        use mabox_node::NodeShard;
+
+        assert_eq!(super::parse_tail_bytes_query(""), 65_536);
+        assert_eq!(super::parse_tail_bytes_query("foo=1&tail=4096"), 4096);
+        assert_eq!(super::parse_tail_bytes_query("other=128"), 65_536);
+
+        let repo: Arc<dyn mabox_control::ControlRepository> = Arc::new(
+            mabox_control::ControlStoreRepository::spawn(
+                "memory",
+                mabox_control::MemoryStore::default(),
+            )
+            .expect("memory repo"),
+        );
+        let server =
+            Arc::new(ControlServer::from_repository(repo).expect("in-memory control server"));
+        let shards: Arc<Vec<NodeShard>> = Arc::new(vec![Arc::new(tokio::sync::Mutex::new(
+            mabox_node::LoopbackNode::new(mabox_node::NodeAgent::new(
+                mabox_node::ManagedRuntime::InMemory(Box::default()),
+            )),
+        ))]);
+
+        let pass = super::intercept_local_agent_stdio(
+            InterceptedRequest {
+                method: "GET".to_owned(),
+                path: "/v1/healthz".to_owned(),
+                query: String::new(),
+                headers: Vec::new(),
+            },
+            Arc::clone(&server),
+            Arc::clone(&shards),
+        )
+        .await;
+        assert!(matches!(pass, InterceptDecision::PassThrough));
+
+        let logs = super::intercept_local_agent_stdio(
+            InterceptedRequest {
+                method: "GET".to_owned(),
+                path: "/_mabox/agent/sb-test/logs".to_owned(),
+                query: "tail=256".to_owned(),
+                headers: Vec::new(),
+            },
+            Arc::clone(&server),
+            Arc::clone(&shards),
+        )
+        .await;
+        match logs {
+            InterceptDecision::Respond { status, body, .. } => {
+                assert_eq!(status, 404);
+                let text = String::from_utf8_lossy(&body);
+                assert!(
+                    text.contains("Firecracker or Apple VZ"),
+                    "expected service-status unsupported error, got: {text}"
+                );
+            }
+            _ => panic!("expected Respond 404 for logs on InMemory"),
+        }
+
+        let unknown = super::intercept_local_agent_stdio(
+            InterceptedRequest {
+                method: "GET".to_owned(),
+                path: "/_mabox/agent/sb-test/unknown".to_owned(),
+                query: String::new(),
+                headers: Vec::new(),
+            },
+            server,
+            shards,
+        )
+        .await;
+        match unknown {
+            InterceptDecision::Respond { status, body, .. } => {
+                assert_eq!(status, 404);
+                let text = String::from_utf8_lossy(&body);
+                assert!(text.contains("{stdio,logs}"), "unexpected body: {text}");
+            }
+            _ => panic!("expected Respond 404 for unknown action"),
+        }
     }
 }

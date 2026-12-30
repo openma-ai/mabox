@@ -4042,6 +4042,83 @@ impl ControlServer {
         self.repo.get_public_sandbox(&key).await
     }
 
+    /// Wakes a `Paused` or `Dormant` sandbox (via `Resume` when assigned to a
+    /// live node, or `Restore` when unassigned/evicted), waits up to `wait_ms`
+    /// for the transition to settle, and records wake activity to prevent
+    /// immediate re-autopause.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the sandbox does not exist or fails to wake.
+    pub async fn wake_sandbox_typed(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        wait_ms: u64,
+    ) -> Result<crate::SandboxRecord, ControlError> {
+        let key = make_key(tenant, sandbox)?;
+        let rec = self.repo.get_public_sandbox(&key).await?;
+        let now_ms = unix_now_ms();
+        if matches!(
+            rec.observed,
+            mabox_core::SandboxState::Paused | mabox_core::SandboxState::Dormant
+        ) {
+            if rec.assigned_node.is_some() {
+                let idem =
+                    IdempotencyKey::new(format!("wake-{tenant}-{sandbox}-rev{}", rec.revision))?;
+                let op = self
+                    .repo
+                    .request_node_command(
+                        &key,
+                        rec.revision,
+                        &idem,
+                        OperationKind::Resume,
+                        DesiredState::Running,
+                        &NodeCommandKind::Resume,
+                    )
+                    .await?;
+                if let Some(node) = &op.sandbox.assigned_node {
+                    self.runtime.notify_node(node.as_str());
+                }
+                let _ = self
+                    .wait_for_operation_async(&op.operation_id, wait_ms)
+                    .await?;
+            } else if rec.checkpoint.is_some() {
+                let nodes = self.repo.list_nodes().await.map_err(ControlError::Store)?;
+                let target_id = nodes
+                    .into_iter()
+                    .find(|n| !n.preempting)
+                    .map(|n| n.id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidSpec(
+                            "no healthy node available to restore paused sandbox".to_owned(),
+                        )
+                    })?;
+                let target_node = NodeId::new(target_id)?;
+                let idem = IdempotencyKey::new(format!(
+                    "wake-restore-{tenant}-{sandbox}-rev{}",
+                    rec.revision
+                ))?;
+                let cmd = self
+                    .repo
+                    .restore(&key, &target_node, rec.revision, &idem)
+                    .await?;
+                self.runtime.notify_node(target_node.as_str());
+                let _ = self
+                    .wait_for_operation_async(&cmd.operation_id, wait_ms)
+                    .await?;
+            }
+        }
+        let updated = self.repo.get_public_sandbox(&key).await?;
+        if let Some(node) = &updated.assigned_node {
+            self.runtime.record_direct_activity(node.as_str(), sandbox);
+        }
+        let _ = self
+            .svc_record_replica_activity(tenant, sandbox, 0, 1, now_ms)
+            .await;
+        Ok(updated)
+    }
+
     /// Transparently resumes a `Paused` sandbox attached to `network_id` (for
     /// East-West private mesh auto-wake in embedded `mabox dev` and in-process
     /// multi-node clusters), waits up to `wait_ms` for the wake operation to
@@ -4058,32 +4135,8 @@ impl ControlServer {
         network_id: &str,
         wait_ms: u64,
     ) -> Result<crate::PrivateNetworkEndpoint, ControlError> {
+        let _ = self.wake_sandbox_typed(tenant, sandbox, wait_ms).await?;
         let key = make_key(tenant, sandbox)?;
-        let rec = self.repo.get_public_sandbox(&key).await?;
-        if matches!(
-            rec.observed,
-            mabox_core::SandboxState::Paused | mabox_core::SandboxState::Dormant
-        ) {
-            let idem =
-                IdempotencyKey::new(format!("mesh-wake-{tenant}-{sandbox}-rev{}", rec.revision))?;
-            let op = self
-                .repo
-                .request_node_command(
-                    &key,
-                    rec.revision,
-                    &idem,
-                    OperationKind::Resume,
-                    DesiredState::Running,
-                    &NodeCommandKind::Resume,
-                )
-                .await?;
-            if let Some(node) = &op.sandbox.assigned_node {
-                self.runtime.notify_node(node.as_str());
-            }
-            let _ = self
-                .wait_for_operation_async(&op.operation_id, wait_ms)
-                .await?;
-        }
         let endpoints = self
             .repo
             .list_private_network_endpoints(tenant, network_id)
@@ -15597,6 +15650,74 @@ fn command_fork_should_auto_assign(node_id: Option<&str>, count: Option<usize>) 
     node_id.is_some() || count.is_some_and(|c| c > 1)
 }
 
+/// Returns `true` only when a fresh fork without an explicit `policy_override`
+/// should auto-branch persistent RWO `MountKind::Volume` mounts.
+const fn should_branch_fork_rwo_volumes(
+    is_primary_replay: bool,
+    has_policy_override: bool,
+) -> bool {
+    !is_primary_replay && !has_policy_override
+}
+
+/// Computes a per-child forked policy and child volume creation requests when
+/// `source_policy` attaches one or more persistent RWO (non-`SharedPosix`)
+/// `MountKind::Volume` mounts. Returns `None` when no RWO volume mounts exist.
+fn branch_fork_rwo_volume_policy(
+    source_policy: &crate::SandboxPolicy,
+    child_id: &str,
+    child_tenant: &str,
+    source_sandbox: &str,
+    now_unix_ms: u64,
+) -> Option<(crate::SandboxPolicy, Vec<crate::CreateVolumeRequest>)> {
+    let has_rwo_volumes = source_policy.mounts.iter().any(|m| {
+        m.kind == crate::MountKind::Volume
+            && m.volume
+                .as_ref()
+                .is_some_and(|v| !crate::is_colocated_shared_posix_mount(v))
+    });
+    if !has_rwo_volumes {
+        return None;
+    }
+    let mut eff_policy = source_policy.clone();
+    let child_suffix: String = child_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    let mut create_requests = Vec::new();
+    for mount in &mut eff_policy.mounts {
+        if mount.kind != crate::MountKind::Volume {
+            continue;
+        }
+        if let Some(vol_cfg) = mount.volume.as_mut()
+            && !crate::is_colocated_shared_posix_mount(vol_cfg)
+        {
+            let base_id = vol_cfg.volume_id.clone();
+            let max_base = 42usize.saturating_sub(child_suffix.len());
+            let prefix: String = base_id.chars().take(max_base).collect();
+            let forked_vol_id = format!("{prefix}-f-{child_suffix}");
+            create_requests.push(crate::CreateVolumeRequest {
+                tenant: child_tenant.to_owned(),
+                volume_id: forked_vol_id.clone(),
+                driver: vol_cfg.driver,
+                access_mode: Some(mabox_core::fsm::volume::VolumeAccessMode::ReadWriteOnce),
+                size_mib: Some(vol_cfg.size_mib),
+                shared_posix: vol_cfg.shared_posix.clone(),
+                labels: BTreeMap::from([
+                    ("mabox.forked_from_volume".to_owned(), base_id),
+                    (
+                        "mabox.forked_from_sandbox".to_owned(),
+                        source_sandbox.to_owned(),
+                    ),
+                ]),
+                now_unix_ms,
+            });
+            vol_cfg.volume_id = forked_vol_id;
+        }
+    }
+    Some((eff_policy, create_requests))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_fork_request_async(
     repo: &dyn ControlRepository,
@@ -15870,13 +15991,50 @@ async fn execute_fork_request_async(
     let source_key = make_key(&params.source_tenant, &params.source_sandbox)?;
     let mut forked_ops = Vec::with_capacity(requested_count);
     for (child_id, idem) in child_ids.iter().zip(child_idem_keys.iter()) {
+        // Branch persistent RWO `MountKind::Volume` mounts cleanly for each forked
+        // child so RWO volumes never conflict with the live parent sandbox (RWX
+        // `SharedPosix` mounts remain shared across parent and children).
+        let child_branched_policy = if should_branch_fork_rwo_volumes(
+            is_primary_replay,
+            params.policy_override.is_some(),
+        ) {
+            if let Some((mut eff_policy, create_reqs)) = source_sb_after.as_ref().and_then(|sb| {
+                branch_fork_rwo_volume_policy(
+                    &sb.policy,
+                    child_id,
+                    &params.child_tenant,
+                    &params.source_sandbox,
+                    params.now_unix_ms,
+                )
+            }) {
+                for req in create_reqs {
+                    let _ = repo.create_volume(&req).await;
+                }
+                let _ = attach_and_hydrate_create_volumes_async(
+                    repo,
+                    &params.child_tenant,
+                    child_id,
+                    &mut eff_policy,
+                    params.now_unix_ms,
+                )
+                .await?;
+                Some(eff_policy)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let eff_override = child_branched_policy
+            .as_ref()
+            .or(params.policy_override.as_deref());
         let op = repo
             .fork_from_checkpoint_with_options(
                 &source_key,
                 &make_key(&params.child_tenant, child_id)?,
                 &IdempotencyKey::new(idem.clone())?,
                 params.now_unix_ms,
-                params.policy_override.as_deref(),
+                eff_override,
                 effective_checkpoint_id.as_deref(),
                 &restore_options,
             )
@@ -39360,5 +39518,404 @@ mod tests {
             preresolved_pol.resolved_package_caches[1].cache_ref,
             layer_0.cache_ref
         );
+    }
+
+    #[test]
+    fn branch_fork_rwo_volume_policy_branches_only_rwo_block_volumes() {
+        let empty = crate::SandboxPolicy::default();
+        assert!(super::branch_fork_rwo_volume_policy(&empty, "c1", "acme", "parent", 10).is_none());
+
+        // SharedPosix-only policy must NOT branch.
+        let mut shared_only = crate::SandboxPolicy::default();
+        shared_only.mounts.push(crate::MountSpec {
+            name: "sp".to_owned(),
+            kind: crate::MountKind::Volume,
+            mount_path: "/shared".to_owned(),
+            volume: Some(crate::VolumeMountConfig {
+                volume_id: "ws-shared".to_owned(),
+                driver: crate::VolumeDriverKind::SharedPosix,
+                size_mib: 64,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: Some(crate::SharedPosixVolumeConfig::default()),
+                forked_from: None,
+            }),
+            ..crate::MountSpec::default()
+        });
+        assert!(
+            super::branch_fork_rwo_volume_policy(&shared_only, "c1", "acme", "parent", 10)
+                .is_none()
+        );
+
+        // Mixed HostPath + SharedPosix + RWO BlockUblk must branch ONLY BlockUblk,
+        // preserving alphanumeric, '-', '_' in child_suffix and stripping others.
+        let mut mixed = shared_only;
+        mixed.mounts.insert(
+            0,
+            crate::MountSpec {
+                name: "hp".to_owned(),
+                kind: crate::MountKind::HostPath,
+                source: "/tmp/src".to_owned(),
+                mount_path: "/src".to_owned(),
+                ..crate::MountSpec::default()
+            },
+        );
+        mixed.mounts.push(crate::MountSpec {
+            name: "pg".to_owned(),
+            kind: crate::MountKind::Volume,
+            mount_path: "/var/lib/postgresql/data".to_owned(),
+            volume: Some(crate::VolumeMountConfig {
+                volume_id: "pgdata".to_owned(),
+                driver: crate::VolumeDriverKind::BlockUblk,
+                size_mib: 128,
+                epoch: 1,
+                durable_lsn: 0,
+                shared_posix: None,
+                forked_from: None,
+            }),
+            ..crate::MountSpec::default()
+        });
+
+        let (branched, reqs) =
+            super::branch_fork_rwo_volume_policy(&mixed, "child-1_a.bad!", "acme", "parent", 99)
+                .expect("should branch RWO volume");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].volume_id, "pgdata-f-child-1_abad");
+        assert_eq!(reqs[0].tenant, "acme");
+        assert_eq!(reqs[0].size_mib, Some(128));
+        assert_eq!(
+            reqs[0]
+                .labels
+                .get("mabox.forked_from_volume")
+                .map(String::as_str),
+            Some("pgdata")
+        );
+        assert_eq!(
+            reqs[0]
+                .labels
+                .get("mabox.forked_from_sandbox")
+                .map(String::as_str),
+            Some("parent")
+        );
+        assert_eq!(branched.mounts[0].kind, crate::MountKind::HostPath);
+        assert_eq!(
+            branched.mounts[1]
+                .volume
+                .as_ref()
+                .expect("shared vol")
+                .volume_id,
+            "ws-shared"
+        );
+        assert_eq!(
+            branched.mounts[2]
+                .volume
+                .as_ref()
+                .expect("rwo vol")
+                .volume_id,
+            "pgdata-f-child-1_abad"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn wake_sandbox_typed_restores_evicted_sandbox_onto_non_preempting_node_and_fork_branches_rwo_volume()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-ctl-wake-fork-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let server = super::ControlServer::new(dir.join("state.json"));
+
+        // Register two nodes via repo heartbeat: node-preempt is preempting, node-healthy is schedulable.
+        for (node_id, preempting) in [("node-preempt", true), ("node-healthy", false)] {
+            server
+                .repo
+                .heartbeat_with_metrics(
+                    &crate::NodeId::new(node_id).expect("node id"),
+                    crate::NodeHeartbeatMetrics {
+                        capacity_cpu: 8,
+                        capacity_memory_mib: 16384,
+                        preempting,
+                        ..crate::NodeHeartbeatMetrics::default()
+                    },
+                    1_000,
+                )
+                .await
+                .expect("heartbeat node");
+        }
+
+        // Create RWO volume & private network.
+        let vol_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/volumes",
+                None,
+                serde_json::json!({
+                    "tenant": "acme",
+                    "volume_id": "pg-vol",
+                    "size_mib": 64,
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .await;
+        assert!(
+            matches!(vol_resp.status, 200 | 201),
+            "create volume: {:?}",
+            vol_resp.body
+        );
+
+        let net_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/networks",
+                None,
+                serde_json::json!({
+                    "tenant": "acme",
+                    "network_id": "mesh-1",
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .await;
+        assert!(
+            matches!(net_resp.status, 200 | 201),
+            "create network: {:?}",
+            net_resp.body
+        );
+
+        // Create sandbox attached to pg-vol + mesh-1, assign & run it, snapshot it, then evict it.
+        let create_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/command",
+                None,
+                serde_json::json!({
+                    "op": "create",
+                    "tenant": "acme",
+                    "sandbox": "sb-wake",
+                    "spec": {
+                        "image_ref": "oci://example/pg:16",
+                        "vcpu_count": 1,
+                        "memory_mib": 256,
+                        "renewal_window_ms": 30000,
+                    },
+                    "policy": {
+                        "network": {
+                            "private_network_id": "mesh-1",
+                            "private_dns_name": "pg",
+                        },
+                        "mounts": [{
+                            "name": "vol-0",
+                            "source": "pg-vol",
+                            "mount_path": "/var/lib/postgresql/data",
+                            "kind": "volume",
+                            "volume": {
+                                "volume_id": "pg-vol",
+                                "driver": "block_ublk",
+                                "size_mib": 64,
+                            }
+                        }]
+                    },
+                    "idempotency_key": "create-sb-wake",
+                    "now_unix_ms": 1_000,
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .await;
+        assert_eq!(create_resp.status, 200, "create: {:?}", create_resp.body);
+
+        let assign_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/command",
+                None,
+                serde_json::json!({
+                    "op": "assign",
+                    "tenant": "acme",
+                    "sandbox": "sb-wake",
+                    "node_id": "node-healthy",
+                    "expected_revision": 1,
+                    "idempotency_key": "assign-sb-wake",
+                    "now_unix_ms": 1_010,
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .await;
+        assert_eq!(assign_resp.status, 200, "assign: {:?}", assign_resp.body);
+        let assign_json: serde_json::Value =
+            serde_json::from_slice(&assign_resp.body).expect("assign json");
+        let assigned_rec = server
+            .get_sandbox_typed("acme", "sb-wake")
+            .await
+            .expect("rec");
+        let running = server
+            .apply_node_event_typed(
+                "acme",
+                "sb-wake",
+                &crate::NodeEvent {
+                    operation_id: assign_json["operation_id"]
+                        .as_str()
+                        .expect("op id")
+                        .to_owned(),
+                    sandbox: "sb-wake".to_owned(),
+                    generation: assigned_rec.runtime_generation,
+                    fence_token: assigned_rec.fence_token,
+                    observed: crate::SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("apply running");
+
+        let snap_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/command",
+                None,
+                serde_json::json!({
+                    "op": "snapshot",
+                    "tenant": "acme",
+                    "sandbox": "sb-wake",
+                    "checkpoint_id": "cp-wake-1",
+                    "expected_revision": running.revision,
+                    "idempotency_key": "snap-sb-wake",
+                    "now_unix_ms": 1_030,
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .await;
+        assert_eq!(snap_resp.status, 200, "snap: {:?}", snap_resp.body);
+        let snap_json: serde_json::Value =
+            serde_json::from_slice(&snap_resp.body).expect("snap json");
+        let snap_rec = server
+            .get_sandbox_typed("acme", "sb-wake")
+            .await
+            .expect("rec");
+        let paused = server
+            .apply_node_event_typed(
+                "acme",
+                "sb-wake",
+                &crate::NodeEvent {
+                    operation_id: snap_json["operation_id"]
+                        .as_str()
+                        .expect("op id")
+                        .to_owned(),
+                    sandbox: "sb-wake".to_owned(),
+                    generation: snap_rec.runtime_generation,
+                    fence_token: snap_rec.fence_token,
+                    observed: crate::SandboxStateWire::Paused,
+                    checkpoint: Some(crate::CheckpointRef {
+                        source_sandbox: "sb-wake".to_owned(),
+                        checkpoint_id: "cp-wake-1".to_owned(),
+                    }),
+                    error: None,
+                    attestation: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("apply paused");
+
+        // Fork child without policy_override must auto-branch pg-vol -> pg-vol-f-sb-child!
+        let fork_body = serde_json::json!({
+            "op": "fork",
+            "source_tenant": "acme",
+            "source_sandbox": "sb-wake",
+            "child_tenant": "acme",
+            "child_sandbox": "sb-child",
+            "idempotency_key": "fork-sb-child",
+            "now_unix_ms": 1_050,
+        })
+        .to_string();
+        let fork_resp = server
+            .dispatch_async("POST", "/v1/command", None, fork_body.as_bytes())
+            .await;
+        assert_eq!(fork_resp.status, 200, "fork: {:?}", fork_resp.body);
+        let fork_json: serde_json::Value =
+            serde_json::from_slice(&fork_resp.body).expect("fork json");
+        assert_eq!(
+            fork_json["sandbox"]["policy"]["mounts"][0]["volume"]["volume_id"],
+            "pg-vol-f-sb-child"
+        );
+        // Replay with same idempotency_key returns existing child cleanly.
+        assert!(super::should_branch_fork_rwo_volumes(false, false));
+        assert!(!super::should_branch_fork_rwo_volumes(true, false));
+        assert!(!super::should_branch_fork_rwo_volumes(false, true));
+        assert!(!super::should_branch_fork_rwo_volumes(true, true));
+        let replay_resp = server
+            .dispatch_async("POST", "/v1/command", None, fork_body.as_bytes())
+            .await;
+        assert_eq!(replay_resp.status, 200);
+        let replay_json: serde_json::Value =
+            serde_json::from_slice(&replay_resp.body).expect("replay json");
+        assert_eq!(
+            replay_json["sandbox"]["policy"]["mounts"][0]["volume"]["volume_id"],
+            "pg-vol-f-sb-child"
+        );
+
+        // 1) `sb-wake` is Paused with `assigned_node == Some("node-healthy")`:
+        // `wake_private_network_sandbox_typed` exercises the `Resume` path & returns the endpoint.
+        let ep = server
+            .wake_private_network_sandbox_typed("acme", "sb-wake", "mesh-1", 10)
+            .await
+            .expect("wake mesh endpoint");
+        assert_eq!(ep.sandbox_id, "sb-wake");
+        assert_eq!(ep.network_id, "mesh-1");
+
+        // 2) Emergency-checkpoint `sb-wake` so `observed == Paused`, `assigned_node == None`,
+        // `checkpoint.is_some()`: `wake_sandbox_typed` must restore onto `node-healthy` (NOT `node-preempt`).
+        let pre_ec = server
+            .get_sandbox_typed("acme", "sb-wake")
+            .await
+            .expect("rec");
+        let ec_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/node/emergency-checkpoint",
+                None,
+                serde_json::json!({
+                    "tenant": "acme",
+                    "sandbox": "sb-wake",
+                    "node_id": "node-healthy",
+                    "generation": pre_ec.runtime_generation,
+                    "fence_token": pre_ec.fence_token,
+                    "checkpoint": {
+                        "source_sandbox": "sb-wake",
+                        "checkpoint_id": "cp-wake-1",
+                    },
+                    "at_unix_ms": 1_060,
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .await;
+        assert_eq!(
+            ec_resp.status, 200,
+            "emergency-checkpoint: {:?}",
+            ec_resp.body
+        );
+        assert_eq!(paused.observed, mabox_core::SandboxState::Paused);
+
+        let woke = server
+            .wake_sandbox_typed("acme", "sb-wake", 10)
+            .await
+            .expect("wake evicted sandbox");
+        assert_eq!(woke.key.sandbox.as_str(), "sb-wake");
+        assert_eq!(
+            woke.assigned_node.as_ref().map(crate::NodeId::as_str),
+            Some("node-healthy")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

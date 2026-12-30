@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "module": "local_volume_and_container_lifecycle",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-13T07:15:00Z",
+  "updated_at_utc": "2026-12-13T07:15:00Z",
+  "spec_path": "formal/ilvm/local_volume_and_container_lifecycle.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/local_volume_container.rs",
+  "paper_tracks": ["ilvm", "runtime", "storage"],
+  "issue": 240,
+  "pr": 241,
+  "invariants": {
+    "safety": [
+      "INV_NO_CONCURRENT_VZ_DISK_LOCK",
+      "INV_NO_REFORMAT_EXISTING_VOLUME",
+      "INV_STOP_ACK_RELEASES_DISK_AND_VOLUME",
+      "INV_DOCKER_HOST_CONFIG_FAIL_CLOSED",
+      "INV_ACK_SOUNDNESS"
+    ],
+    "liveness": [
+      "LIVE_STOP_CONVERGES_AND_RELEASES_LOCK",
+      "LIVE_RECONCILE_CONVERGES"
+    ]
+  },
+  "verification": {
+    "states_explored": 114,
+    "edges_explored": 327,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "unreachable_checkpoints": 0,
+    "check_wall_ms": 3.6,
+    "mutate_wall_ms": 6.5,
+    "mutant_kill": {
+      "killed": 19,
+      "total": 19
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "ILVM-240-SPEC-1",
+      "summary": "Initial mutation run killed only 13/18 non-equivalent mutants (72%, 4 equivalent excluded) because @create_a, @boot_a, and @reconcile_a lacked caller-visible ack latches and defensive effect guards silently absorbed out-of-order invocations. Adding explicit create/start/stop ack soundness and pure reconcile refresh raised mutant kill to 19/19 (100%, 0 equivalent).",
+      "invariant": "INV_ACK_SOUNDNESS",
+      "steps": 0
+    },
+    {
+      "id": "ILVM-240-1",
+      "summary": "ILVM surfaced a 4-step Cancel(applied=true) crash-retry counterexample at @create_a(apply_create_a): when the server committed a_phase=Created,a_rev=1 before crash-retry, the naive non-idempotent else-branch misclassified idempotent replay as a dual-lock fault (INV_NO_CONCURRENT_VZ_DISK_LOCK). Fixed by distinguishing unacknowledged idempotent replay from conflicting cross-phase re-entry.",
+      "invariant": "INV_NO_CONCURRENT_VZ_DISK_LOCK",
+      "steps": 4
+    }
+  ],
+  "hardware_escaped_bugs": [
+    {
+      "id": "HW-240-VZ-1",
+      "summary": "On live Apple Silicon Virtualization.framework (macOS arm64) under real `docker compose v5.7.1 down && up -d`, `handle_container_stop` queried `/v1/state?tenant=...` (missing top-level `revision`, defaulting to `1` while sandbox was at `rev=3`), causing `destroy` to fail 409 Conflict silently. The old `mabox-vz-helper` stayed alive holding macOS's exclusive `VZDiskImageStorageDeviceAttachment` lock, causing immediate recreate to fail with `The storage device attachment is invalid` / `ReadWriteOnce volume is already attached`.",
+      "modeling_gap": "Initial Docker shim stop handler lacked an ILVM-verified stop-destroy-detach barrier (`INV_STOP_ACK_RELEASES_DISK_AND_VOLUME`) requiring authoritative `get_sandbox_typed` revision, terminal `destroy` operation wait, and explicit `/v1/volumes/{id}/detach` before returning 204.",
+      "issue": 240
+    },
+    {
+      "id": "HW-240-VZ-2",
+      "summary": "On live Apple Silicon Linux 6.12.120-0-virt guest (BusyBox userland), `/sbin/blkid /dev/vdb` exits 0 with empty stdout on an unformatted sparse volume image, so `(blkid /dev/vdb >/dev/null 2>&1 || mkfs.ext4 ...)` skipped formatting and failed `mount` with `Invalid argument`.",
+      "modeling_gap": "BusyBox `blkid` exit-code semantics diverged from util-linux; fixed via mount-first-then-empty-blkid-stdout guard delegated to pure `evaluate_block_volume_mount_action` (`INV_NO_REFORMAT_EXISTING_VOLUME`).",
+      "issue": 240
+    }
+  ],
+  "live_hardware_verification": {
+    "testbed": {
+      "provider": "Apple Silicon Local Hardware (macOS arm64)",
+      "hypervisor": "Apple Virtualization.framework (`mabox-vz-helper`, Linux 6.12.120-0-virt aarch64)",
+      "clients": "Docker CLI v29.9.3 + Docker Compose v5.7.1 against `mabox dev --runtime apple-vz --docker-sock`"
+    },
+    "scenarios": [
+      {
+        "name": "docker_compose_up_persistent_ext4_volume_cold_boot",
+        "services": 2,
+        "cold_boot_secs": { "store": 1.7, "client": 1.9 },
+        "guest_volume_mount": "/dev/vdb (3.9G ext4, auto-formatted on blank sparse image, mounted at /data)",
+        "outcome": "PASS"
+      },
+      {
+        "name": "docker_compose_down_up_recreate_data_persistence",
+        "recreate_boot_secs": { "store": 0.2, "client": 0.5 },
+        "persisted_marker": "persisted-on-apple-vz-ext4-volume (survived full VM destroy + recreate without reformat)",
+        "vz_disk_lock_conflict": false,
+        "outcome": "PASS"
+      },
+      {
+        "name": "docker_compose_down_volumes_cleanup",
+        "containers_removed": 2,
+        "volumes_removed": 1,
+        "networks_removed": 1,
+        "outcome": "PASS"
+      }
+    ]
+  },
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/local_volume_and_container_lifecycle.ilvm --mutate && cargo test -p mabox-core --lib local_volume_container --locked && cargo test -p mabox-cli -p mabox-node --lib vz::tests --locked"
+}

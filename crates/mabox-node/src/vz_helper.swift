@@ -14,6 +14,7 @@ struct ShareConfig: Decodable {
 struct ExtraDiskConfig: Decodable {
     let path: String
     let read_only: Bool
+    let sync_full: Bool?
 }
 
 struct VmConfig: Decodable {
@@ -570,11 +571,12 @@ func main() {
         storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: diskAttachment))
         if let extraDisks = config.extra_disks {
             for extra in extraDisks {
+                let syncMode: VZDiskImageSynchronizationMode = (extra.sync_full ?? false) ? .full : .none
                 let extraAttachment = try VZDiskImageStorageDeviceAttachment(
                     url: URL(fileURLWithPath: extra.path),
                     readOnly: extra.read_only,
                     cachingMode: .cached,
-                    synchronizationMode: .none
+                    synchronizationMode: syncMode
                 )
                 storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: extraAttachment))
             }

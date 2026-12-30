@@ -12,11 +12,16 @@
 //!      tenant-isolated host directory (`0700`) with identical FSM, epoch-fencing,
 //!      refcounting, and `RESOLVE_BENEATH` containment semantics.
 //! - Shares that single host mount across ALL co-located sandboxes on this node:
-//!   - L1 `crun`: OCI bind mount (`rbind,rw|ro,nosuid,nodev`)
-//!   - L2 `gVisor`: `directfs` / `lisafs` shared bind mount (`share=shared`)
+//!   - L1 `crun`: OCI bind mount (`rbind,rw|ro,nosuid,nodev`) — full host kernel
+//!     coherence, native `flock`/`fcntl` advisory locks, and shared Page Cache
+//!     `mmap` (supports multi-sandbox SQLite `WAL`).
+//!   - L2 `gVisor`: `directfs` / `lisafs` shared bind mount (`share=shared`) —
+//!     immediate cross-sandbox read-after-write and atomic-rename visibility;
+//!     upstream gVisor Sentry keeps `flock`/`fcntl` advisory locks Sentry-local.
 //!   - L3 `Firecracker`: coherent zero-cache `FUSE-over-vsock:1028` via
 //!     [`mabox_vfs::LocalPosixBackend`] (`entry_valid=0`, `attr_valid=0`,
-//!     `FOPEN_DIRECT_IO`, host Linux OFD/`flock` locking)
+//!     `FOPEN_DIRECT_IO`, host Linux `flock(2)` / `F_OFD_SETLK` propagation —
+//!     supports multi-VM SQLite `TRUNCATE`/`DELETE` without cross-VM `-shm` mmap).
 //!   - L0 `Dormant`: host [`mabox_vfs::LocalPosixBackend`] (`RESOLVE_BENEATH`)
 //! - Guards mount/unmount/eviction/delete/snapshot-pin transitions through the
 //!   ILVM-verified Ring 1 [`SharedPosixWorkspaceFsm`] (`NoActiveMountEviction`)
@@ -1430,6 +1435,19 @@ fn ensure_ext4_image(path: &Path, size_mib: u64) -> Result<(), String> {
 fn unmount_host_dir(mount_dir: &Path) {
     #[cfg(target_os = "linux")]
     {
+        // Run synchronous umount2(empty) with bounded EBUSY retries FIRST so the
+        // ext4 superblock cleanly flushes and releases `/dev/ublkb*` BEFORE
+        // `UBLK_CMD_STOP_DEV` runs. Jumping straight to lazy `MNT_DETACH` can
+        // leave ext4 flushing asynchronously while `del_gendisk` blocks forever.
+        for attempt in 0..20_u32 {
+            match nix::mount::umount2(mount_dir, nix::mount::MntFlags::empty()) {
+                Ok(()) | Err(nix::errno::Errno::EINVAL | nix::errno::Errno::ENOENT) => return,
+                Err(nix::errno::Errno::EBUSY) if attempt < 19 => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
         if nix::mount::umount2(mount_dir, nix::mount::MntFlags::MNT_DETACH).is_err() {
             let _ = Command::new("umount").arg("-l").arg(mount_dir).output();
         }

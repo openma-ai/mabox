@@ -1384,6 +1384,19 @@ impl CloudHypervisorRuntime {
             let vsock_socket = rec.bundle_dir.join(CH_VSOCK_NAME);
             let guest_agent = GuestAgentClient::new(&vsock_socket, GUEST_AGENT_PORT)
                 .with_timeout(self.config.api_timeout);
+            let tap_attachment = rec.net_slot.and_then(|slot| {
+                let host_ip = rec.host_ip?;
+                let guest_ip = rec.container_ip?;
+                let _ = self.tap_allocator.reserve_slot(slot);
+                Some(reconstruct_reattached_tap_attachment(
+                    slot,
+                    host_ip,
+                    guest_ip,
+                    rec.host_veth,
+                    rec.nft_table,
+                    &self.config.tap_config,
+                ))
+            });
             let record = CloudHypervisorSandboxRecord {
                 sandbox_id: sb_id.clone(),
                 tenant: rec.tenant.unwrap_or_else(|| "default".to_owned()),
@@ -1393,7 +1406,7 @@ impl CloudHypervisorRuntime {
                 child: None,
                 pid,
                 guest_agent,
-                tap_attachment: None,
+                tap_attachment,
                 ublk_rootfs: None,
                 vfs_bridge: None,
                 pinned_cpus: None,
@@ -2279,6 +2292,35 @@ impl Drop for CloudHypervisorRuntime {
         for id in ids {
             let _ = self.destroy(&id);
         }
+    }
+}
+
+fn reconstruct_reattached_tap_attachment(
+    slot: u32,
+    host_ip: std::net::Ipv4Addr,
+    guest_ip: std::net::Ipv4Addr,
+    tap_name: Option<String>,
+    nft_table: Option<String>,
+    tap_config: &TapNetworkConfig,
+) -> TapAttachment {
+    let oct = guest_ip.octets();
+    TapAttachment {
+        slot,
+        tap_name: tap_name.unwrap_or_else(|| format!("mbxtap{slot}")),
+        nft_table: nft_table.unwrap_or_else(|| format!("mbx_fw_{slot}")),
+        host_ip,
+        guest_ip,
+        prefix_len: 30,
+        guest_mac: format!(
+            "06:00:{:02x}:{:02x}:{:02x}:{:02x}",
+            oct[0], oct[1], oct[2], oct[3]
+        ),
+        mtu: tap_config.mtu,
+        dns_servers: tap_config.dns_servers.clone(),
+        netns_name: None,
+        host_veth: None,
+        in_guest_ip: None,
+        in_guest_gateway: None,
     }
 }
 
@@ -3283,13 +3325,16 @@ mod tests {
             nvproxy_enabled: false,
             started_unix_ms: 1,
         };
+        let mut live_ledger_rec =
+            make_ledger_rec("sb-ch-reattach", "cloud-hypervisor", live_dir.clone());
+        live_ledger_rec.net_slot = Some(7);
+        live_ledger_rec.host_ip = Some(Ipv4Addr::new(172, 16, 0, 29));
+        live_ledger_rec.container_ip = Some(Ipv4Addr::new(172, 16, 0, 30));
+        live_ledger_rec.host_veth = Some("mbxtap7".to_owned());
+        live_ledger_rec.nft_table = Some("mbx_fw_7".to_owned());
         rt.platform
             .reattach_ledger()
-            .record(&make_ledger_rec(
-                "sb-ch-reattach",
-                "cloud-hypervisor",
-                live_dir.clone(),
-            ))
+            .record(&live_ledger_rec)
             .unwrap();
         rt.platform
             .reattach_ledger()
@@ -3303,6 +3348,20 @@ mod tests {
             .reattach_ledger()
             .record(&make_ledger_rec("sb-crun-foreign", "crun", foreign_dir))
             .unwrap();
+
+        let fallback_tap = reconstruct_reattached_tap_attachment(
+            9,
+            Ipv4Addr::new(172, 16, 0, 37),
+            Ipv4Addr::new(172, 16, 0, 38),
+            None,
+            None,
+            &rt.config.tap_config,
+        );
+        assert_eq!(fallback_tap.slot, 9);
+        assert_eq!(fallback_tap.tap_name, "mbxtap9");
+        assert_eq!(fallback_tap.nft_table, "mbx_fw_9");
+        assert_eq!(fallback_tap.guest_mac, "06:00:ac:10:00:26");
+        assert_eq!(fallback_tap.prefix_len, 30);
 
         let reattach = rt.reattach_sandboxes_matching(|_| true).unwrap();
         assert_eq!(reattach.reattached.len(), 1);
@@ -3328,11 +3387,34 @@ mod tests {
             "foreign crun ledger entry must NOT be pruned by CloudHypervisor reattach"
         );
 
-        // Destroy reattached sandbox (child == None, pid > 0) terminates PID cleanly!
+        // Reattach MUST restore TAP attachment + reserve slot 7 so post-reattach
+        // fencing works and destroy() tears down mbxtap7 + mbx_fw_7 with zero leaks.
         let reattached_id = SandboxId::new("sb-ch-reattach").unwrap();
+        assert!(
+            rt.tap_allocator.allocated_slots().contains(&7),
+            "reattached TAP slot 7 must be reserved in TapSlotAllocator"
+        );
+        let restored_tap = rt.sandboxes[&reattached_id]
+            .tap_attachment
+            .as_ref()
+            .expect("reattached TAP attachment must be restored");
+        assert_eq!(restored_tap.slot, 7);
+        assert_eq!(restored_tap.tap_name, "mbxtap7");
+        assert_eq!(restored_tap.nft_table, "mbx_fw_7");
+        assert_eq!(restored_tap.host_ip, Ipv4Addr::new(172, 16, 0, 29));
+        assert_eq!(restored_tap.guest_ip, Ipv4Addr::new(172, 16, 0, 30));
+        assert_eq!(restored_tap.guest_mac, "06:00:ac:10:00:1e");
+        rt.fence_egress(&reattached_id).unwrap();
+        assert!(live_dir.join("nftables.conf").exists());
+
+        // Destroy reattached sandbox (child == None, pid > 0) terminates PID & releases TAP slot 7!
         rt.destroy(&reattached_id).unwrap();
         let _ = live_reattach_child.kill();
         let _ = live_reattach_child.wait();
+        assert!(
+            !rt.tap_allocator.allocated_slots().contains(&7),
+            "destroy on reattached sandbox must release TAP slot 7"
+        );
         assert!(!live_dir.exists());
 
         let _ = fs::remove_dir_all(&root);

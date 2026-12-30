@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "module": "cloud_hypervisor_vfio_dax",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-30T02:10:00Z",
+  "updated_at_utc": "2026-12-30T02:10:00Z",
+  "spec_path": "formal/ilvm/cloud_hypervisor_vfio_dax.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/cloud_hypervisor.rs",
+  "paper_tracks": ["ilvm", "security", "vmm", "gpu"],
+  "issue": 107,
+  "pr": null,
+  "invariants": {
+    "safety": [
+      "INV-S46 (INV_EXCLUSIVE_VFIO_OWNERSHIP)",
+      "INV-SEC12 (INV_CROSS_TENANT_FLR_RESET_FENCE)",
+      "INV-SEC12 (INV_IMDS_BLOCKED_AND_READONLY_DAX)",
+      "INV-S46 (INV_BOUNDED_HOTPLUG_AND_ACK_SOUNDNESS)"
+    ],
+    "liveness": [
+      "INV-L34 (LIVE_STARTING_CONVERGES)",
+      "INV-L34 (LIVE_RESETTING_CONVERGES)",
+      "INV-L34 (LIVE_RECONCILE_CONVERGES)"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 128,
+    "edges_explored": 471,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "boot_vm_a_dax",
+      "boot_vm_a_vfio",
+      "destroy_vm_a",
+      "flr_reset"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 23,
+      "total": 23
+    }
+  },
+  "bugs_caught_by_ilvm": [
+    {
+      "id": "BUG-107-ILVM-01",
+      "summary": "Unconditionally unwinding VFIO slot reservation and nftables IMDS drop in the Rejected handler of vm.boot violated INV_EXCLUSIVE_VFIO_OWNERSHIP under Cancel(applied=true) followed by Rejected (freeing an actively attached physical VFIO PCIe GPU and removing the IMDS firewall while the Cloud Hypervisor microVM was Running). Guarding rollback on confirmed non-application (vm_a_phase == Starting) and preserving needs_reconcile otherwise closed the race.",
+      "caught_by": "INV_EXCLUSIVE_VFIO_OWNERSHIP"
+    }
+  ],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/cloud_hypervisor_vfio_dax.ilvm --mutate && cargo test -p mabox-core cloud_hypervisor --locked && python3 scripts/check_fvdd.py"
+}

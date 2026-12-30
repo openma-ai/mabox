@@ -4825,7 +4825,9 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
     }
 
     match meta.runtime {
-        RuntimeBackendKind::AppleVz | RuntimeBackendKind::Firecracker => {
+        RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::CloudHypervisor => {
             let vsock_socket =
                 local_attach::resolve_local_vsock_socket(&state_dir, meta.runtime, &sandbox_id)
                     .ok_or_else(|| {
@@ -5198,7 +5200,9 @@ async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
     };
 
     match meta.runtime {
-        RuntimeBackendKind::AppleVz | RuntimeBackendKind::Firecracker => {
+        RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::CloudHypervisor => {
             let vsock_socket =
                 local_attach::resolve_local_vsock_socket(&state_dir, meta.runtime, &sandbox_id)
                     .ok_or_else(|| {
@@ -5409,7 +5413,9 @@ async fn cmd_port_forward(globals: &mut GlobalOpts, args: &[String]) -> Result<(
     }
 
     match meta.runtime {
-        RuntimeBackendKind::AppleVz | RuntimeBackendKind::Firecracker => {
+        RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::CloudHypervisor => {
             let vsock_socket =
                 local_attach::resolve_local_vsock_socket(&state_dir, meta.runtime, &sandbox_id)
                     .ok_or_else(|| {

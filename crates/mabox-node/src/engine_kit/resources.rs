@@ -628,7 +628,7 @@ impl EngineHostPresetConfig {
                     net_prewarm_slots: 4,
                 },
             },
-            RuntimeBackendKind::Firecracker => match preset {
+            RuntimeBackendKind::Firecracker | RuntimeBackendKind::CloudHypervisor => match preset {
                 HostPreset::Balanced => Self {
                     overcommit: OvercommitConfig {
                         cpu_ratio: base.cpu_overcommit_ratio,

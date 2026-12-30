@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ActiveExecProcess, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeError, CheckpointRef,
+    CloudHypervisorCapabilities, CloudHypervisorRuntime, CloudHypervisorRuntimeError,
     ContainerCapabilities, ContainerExecHandle, ContainerRuntime, ContainerRuntimeError,
     CrunCapabilities, CrunExecHandle, CrunRuntime, CrunRuntimeError, ExecRequest, ExecSignal,
     FirecrackerExecHandle, FirecrackerRuntime, FirecrackerRuntimeError, GVisorExecHandle,
@@ -48,9 +49,9 @@ use super::{
     LinuxNamespaceRuntime, ReattachReport, RunscErofsCapabilities, RuntimeControl,
     SandboxTelemetrySnapshot, TemplateBuildOutcome, UpgradeDrainReport, VzExecHandle,
     WslCapabilities, WslRuntime, WslRuntimeError, probe_apple_vz_capabilities,
-    probe_container_capabilities, probe_crun_capabilities, probe_host_capabilities,
-    probe_isolate_capabilities, probe_lazy_memory_capabilities, probe_linux_namespace_capabilities,
-    probe_runsc_erofs_support, probe_wsl_capabilities,
+    probe_cloud_hypervisor_capabilities, probe_container_capabilities, probe_crun_capabilities,
+    probe_host_capabilities, probe_isolate_capabilities, probe_lazy_memory_capabilities,
+    probe_linux_namespace_capabilities, probe_runsc_erofs_support, probe_wsl_capabilities,
 };
 
 static NEXT_HANDLE_RPC_ID: AtomicU64 = AtomicU64::new(1_000_000);
@@ -64,6 +65,7 @@ fn next_handle_rpc_id() -> u64 {
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeBackendKind {
     Firecracker,
+    CloudHypervisor,
     AppleVz,
     #[serde(rename = "gvisor")]
     GVisor,
@@ -80,7 +82,9 @@ impl RuntimeBackendKind {
     #[must_use]
     pub const fn isolation_class(self) -> IsolationClass {
         match self {
-            Self::Firecracker | Self::AppleVz | Self::Wsl => IsolationClass::MicroVm,
+            Self::Firecracker | Self::CloudHypervisor | Self::AppleVz | Self::Wsl => {
+                IsolationClass::MicroVm
+            }
             Self::GVisor => IsolationClass::UserKernel,
             Self::Crun | Self::LinuxNamespace | Self::Container | Self::InMemory => {
                 IsolationClass::Container
@@ -141,6 +145,15 @@ impl RuntimeBackendKind {
                 RuntimeCapability::TapNetworking,
                 RuntimeCapability::GuestFuse,
             ],
+            Self::CloudHypervisor => vec![
+                RuntimeCapability::InvokeHttp,
+                RuntimeCapability::PosixExec,
+                RuntimeCapability::FilesystemRpc,
+                RuntimeCapability::Pty,
+                RuntimeCapability::TapNetworking,
+                RuntimeCapability::GuestFuse,
+                RuntimeCapability::L3Dax,
+            ],
             Self::Wsl => vec![
                 RuntimeCapability::InvokeHttp,
                 RuntimeCapability::PosixExec,
@@ -189,10 +202,17 @@ impl RuntimeBackendKind {
         if has_gpu
             && matches!(
                 self,
-                Self::GVisor | Self::Crun | Self::LinuxNamespace | Self::Container
+                Self::CloudHypervisor
+                    | Self::GVisor
+                    | Self::Crun
+                    | Self::LinuxNamespace
+                    | Self::Container
             )
         {
             caps.push(RuntimeCapability::GpuNvidia);
+            if matches!(self, Self::CloudHypervisor) {
+                caps.push(RuntimeCapability::VfioGpu);
+            }
             if matches!(self, Self::GVisor | Self::Crun) && cuda_checkpoint_available {
                 caps.push(RuntimeCapability::GpuMemoryCheckpoint);
             }
@@ -222,6 +242,7 @@ impl fmt::Display for RuntimeBackendKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Firecracker => formatter.write_str("firecracker"),
+            Self::CloudHypervisor => formatter.write_str("cloud-hypervisor"),
             Self::AppleVz => formatter.write_str("apple-vz"),
             Self::GVisor => formatter.write_str("gvisor"),
             Self::Crun => formatter.write_str("crun"),
@@ -316,6 +337,7 @@ pub enum RuntimeSelection {
     #[default]
     Auto,
     Firecracker,
+    CloudHypervisor,
     AppleVz,
     GVisor,
     Crun,
@@ -343,6 +365,7 @@ impl RuntimeSelection {
         match value.to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "firecracker" | "kvm" => Ok(Self::Firecracker),
+            "cloud-hypervisor" | "cloud_hypervisor" | "ch" => Ok(Self::CloudHypervisor),
             "apple-vz" | "apple_vz" | "vz" | "virtualization" => Ok(Self::AppleVz),
             "gvisor" | "runsc" => Ok(Self::GVisor),
             "crun" => Ok(Self::Crun),
@@ -354,7 +377,7 @@ impl RuntimeSelection {
             "container" | "docker" | "podman" => Ok(Self::Container),
             "in-memory" | "in_memory" | "memory" => Ok(Self::InMemory),
             other => Err(format!(
-                "unsupported runtime {other:?}; use auto, firecracker, apple-vz, gvisor, crun, isolate, wasmtime, workerd, linux-ns, wsl, container, or in-memory"
+                "unsupported runtime {other:?}; use auto, firecracker, cloud-hypervisor, apple-vz, gvisor, crun, isolate, wasmtime, workerd, linux-ns, wsl, container, or in-memory"
             )),
         }
     }
@@ -475,6 +498,26 @@ impl RuntimeSelection {
                         Ok(RuntimeBackendKind::Firecracker)
                     } else {
                         Err("cloud mode requires Linux KVM (/dev/kvm) and Firecracker; weaker fallbacks are forbidden".to_owned())
+                    }
+                }
+                Self::CloudHypervisor => {
+                    if !allows_micro_vm {
+                        return Err(
+                            "cloud mode forbids cloud-hypervisor (micro_vm) because MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES excludes micro_vm"
+                                .to_owned(),
+                        );
+                    }
+                    if report.cloud_hypervisor.available {
+                        Ok(RuntimeBackendKind::CloudHypervisor)
+                    } else {
+                        let detail = report
+                            .cloud_hypervisor
+                            .detail
+                            .as_deref()
+                            .unwrap_or("Linux /dev/kvm and cloud-hypervisor binary are required");
+                        Err(format!(
+                            "cloud cloud-hypervisor runtime requested but unavailable ({detail})"
+                        ))
                     }
                 }
                 Self::AppleVz if allows_micro_vm && policy.allow_cloud_apple_vz => {
@@ -608,6 +651,20 @@ impl RuntimeSelection {
                     );
                 }
                 Ok(RuntimeBackendKind::Firecracker)
+            }
+            Self::CloudHypervisor => {
+                if report.cloud_hypervisor.available {
+                    Ok(RuntimeBackendKind::CloudHypervisor)
+                } else {
+                    let detail = report
+                        .cloud_hypervisor
+                        .detail
+                        .as_deref()
+                        .unwrap_or("Linux /dev/kvm and cloud-hypervisor binary are required");
+                    Err(format!(
+                        "cloud-hypervisor runtime requested but unavailable ({detail})"
+                    ))
+                }
             }
             Self::AppleVz => {
                 if report.apple_vz.available {
@@ -877,6 +934,8 @@ pub struct HostRuntimeReport {
     pub firecracker: FirecrackerHostReport,
     #[serde(default)]
     pub firecracker_caps: mabox_firecracker::FirecrackerCapabilities,
+    #[serde(default)]
+    pub cloud_hypervisor: CloudHypervisorCapabilities,
     pub firecracker_artifacts_configured: bool,
     pub uffd_supported: bool,
     pub lazy_memory: LazyMemoryReport,
@@ -939,6 +998,7 @@ impl From<LazyMemoryCapabilities> for LazyMemoryReport {
 #[must_use]
 pub fn probe_host_runtime_report() -> HostRuntimeReport {
     let host = probe_host_capabilities();
+    let cloud_hypervisor = probe_cloud_hypervisor_capabilities();
     let lazy = probe_lazy_memory_capabilities();
     let apple_vz = probe_apple_vz_capabilities();
     let gvisor = probe_gvisor_capabilities();
@@ -987,6 +1047,7 @@ pub fn probe_host_runtime_report() -> HostRuntimeReport {
         host_kernel,
         firecracker: host.into(),
         firecracker_caps,
+        cloud_hypervisor,
         firecracker_artifacts_configured,
         uffd_supported: uffd_is_supported(),
         lazy_memory: lazy.into(),
@@ -1178,6 +1239,7 @@ pub fn detect_local_host_memory_mib() -> Option<u64> {
 #[derive(Debug)]
 pub enum ManagedRuntimeError {
     Firecracker(FirecrackerRuntimeError),
+    CloudHypervisor(CloudHypervisorRuntimeError),
     AppleVz(AppleVzRuntimeError),
     GVisor(GVisorRuntimeError),
     Crun(CrunRuntimeError),
@@ -1192,6 +1254,7 @@ impl fmt::Display for ManagedRuntimeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Firecracker(error) => error.fmt(formatter),
+            Self::CloudHypervisor(error) => error.fmt(formatter),
             Self::AppleVz(error) => error.fmt(formatter),
             Self::GVisor(error) => error.fmt(formatter),
             Self::Crun(error) => error.fmt(formatter),
@@ -1213,6 +1276,7 @@ impl std::error::Error for ManagedRuntimeError {}
 #[derive(Debug)]
 pub enum ManagedRuntime {
     Firecracker(Box<FirecrackerRuntime>),
+    CloudHypervisor(Box<CloudHypervisorRuntime>),
     AppleVz(Box<AppleVzRuntime>),
     GVisor(Box<GVisorRuntime>),
     Crun(Box<CrunRuntime>),
@@ -1611,6 +1675,7 @@ impl ManagedRuntime {
     pub const fn backend_kind(&self) -> RuntimeBackendKind {
         match self {
             Self::Firecracker(_) => RuntimeBackendKind::Firecracker,
+            Self::CloudHypervisor(_) => RuntimeBackendKind::CloudHypervisor,
             Self::AppleVz(_) => RuntimeBackendKind::AppleVz,
             Self::GVisor(_) => RuntimeBackendKind::GVisor,
             Self::Crun(_) => RuntimeBackendKind::Crun,
@@ -1632,6 +1697,7 @@ impl ManagedRuntime {
             Self::GVisor(runtime) => Some((runtime.state_dir().to_path_buf(), "gvisor-oci-v1")),
             Self::Isolate(runtime) => Some((runtime.work_dir().to_path_buf(), "isolate-oci-v1")),
             Self::Firecracker(_)
+            | Self::CloudHypervisor(_)
             | Self::AppleVz(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -1685,6 +1751,9 @@ impl ManagedRuntime {
                 )
                 .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .cleanup_orphaned_sandboxes_skipping(skip_sandboxes)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .cleanup_orphaned_processes()
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -1736,6 +1805,9 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .reattach_sandboxes_matching(predicate)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .reattach_sandboxes_matching(predicate)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::GVisor(runtime) => runtime
                 .reattach_sandboxes_matching(predicate)
                 .map_err(ManagedRuntimeError::GVisor),
@@ -1756,6 +1828,7 @@ impl ManagedRuntime {
     pub fn prepare_for_upgrade(&mut self) -> UpgradeDrainReport {
         match self {
             Self::Firecracker(runtime) => runtime.prepare_for_upgrade(),
+            Self::CloudHypervisor(runtime) => runtime.prepare_for_upgrade(),
             Self::GVisor(runtime) => runtime.prepare_for_upgrade(),
             Self::Crun(runtime) => runtime.prepare_for_upgrade(),
             Self::AppleVz(_)
@@ -1773,7 +1846,7 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.take_last_telemetry(id),
             Self::AppleVz(runtime) => runtime.take_last_telemetry(id),
             Self::GVisor(runtime) => runtime.take_last_telemetry(id),
-            Self::Crun(_) | Self::Isolate(_) | Self::InMemory(_) => None,
+            Self::Crun(_) | Self::Isolate(_) | Self::InMemory(_) | Self::CloudHypervisor(_) => None,
             Self::LinuxNamespace(runtime) => runtime.take_last_telemetry(id),
             Self::Wsl(runtime) => runtime.take_last_telemetry(id),
             Self::Container(runtime) => runtime.take_last_telemetry(id),
@@ -1786,6 +1859,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.take_last_consumed_cpu_usec(id),
             Self::AppleVz(_)
+            | Self::CloudHypervisor(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -1802,7 +1876,8 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.take_last_checkpoint_upload_pending(id),
             Self::GVisor(runtime) => runtime.take_last_checkpoint_upload_pending(id),
-            Self::AppleVz(_)
+            Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
             | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
@@ -1817,7 +1892,8 @@ impl ManagedRuntime {
     pub fn take_last_checkpoint_local_only(&mut self, id: &SandboxId) -> bool {
         match self {
             Self::Firecracker(runtime) => runtime.take_last_checkpoint_local_only(id),
-            Self::AppleVz(_)
+            Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -1837,6 +1913,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.take_last_restore_outcome(id),
             Self::AppleVz(_)
+            | Self::CloudHypervisor(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -1854,6 +1931,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.shared_upload_manager(),
             Self::AppleVz(_)
+            | Self::CloudHypervisor(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -1870,6 +1948,7 @@ impl ManagedRuntime {
     pub fn shared_layer_store(&self) -> Option<mabox_storage::LayerStore> {
         match self {
             Self::Firecracker(runtime) => Some(runtime.storage().clone()),
+            Self::CloudHypervisor(runtime) => Some(runtime.storage().clone()),
             Self::GVisor(runtime) => Some(runtime.storage().clone()),
             Self::Crun(runtime) => Some(runtime.storage().clone()),
             Self::Isolate(runtime) => Some(runtime.storage().clone()),
@@ -1892,7 +1971,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .wait_for_pending_uploads(timeout)
                 .map_err(ManagedRuntimeError::Firecracker),
-            Self::AppleVz(_)
+            Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -1911,7 +1991,8 @@ impl ManagedRuntime {
             Self::AppleVz(runtime) => runtime.reclaim_memory_under_pressure(),
             Self::GVisor(runtime) => runtime.reclaim_memory_under_pressure(),
             Self::Crun(runtime) => runtime.reclaim_memory_under_pressure(),
-            Self::Isolate(_)
+            Self::CloudHypervisor(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1927,7 +2008,8 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.deflate_balloon_under_relief(),
             Self::AppleVz(runtime) => runtime.deflate_balloon_under_relief(),
-            Self::GVisor(_)
+            Self::CloudHypervisor(_)
+            | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
@@ -1945,7 +2027,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.reclaim_sandbox_memory(id, reclaim_bytes),
             Self::GVisor(runtime) => runtime.reclaim_memory(id, reclaim_bytes),
             Self::Crun(runtime) => runtime.reclaim_memory(id, reclaim_bytes),
-            Self::AppleVz(_)
+            Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -1962,7 +2045,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.sandbox_memory_limit_bytes(id),
             Self::GVisor(runtime) => runtime.sandbox_memory_limit_bytes(id),
             Self::Crun(runtime) => runtime.sandbox_memory_limit_bytes(id),
-            Self::AppleVz(_)
+            Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -1985,6 +2069,7 @@ impl ManagedRuntime {
                 .ensure_slot_resident(id)
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::Firecracker(_)
+            | Self::CloudHypervisor(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -2011,6 +2096,10 @@ impl ManagedRuntime {
                 .exec_handle(id)
                 .map(|handle| Some(ConcurrentExecHandle::Firecracker(handle)))
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .concurrent_exec_handle(id)
+                .map(|handle| Some(ConcurrentExecHandle::Firecracker(handle)))
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .exec_handle(id)
                 .map(|handle| Some(ConcurrentExecHandle::AppleVz(handle)))
@@ -2055,6 +2144,7 @@ impl ManagedRuntime {
                 .prewarm_golden(vcpu_count, memory_mib)
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::Firecracker(_)
+            | Self::CloudHypervisor(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -2073,7 +2163,8 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => Some(runtime.host_runtime_compat().compat_class_id),
             Self::GVisor(runtime) => runtime.host_runtime_compat().map(|c| c.compat_class_id),
-            Self::AppleVz(_)
+            Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
             | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
@@ -2090,6 +2181,7 @@ impl ManagedRuntime {
     pub fn shared_storage(&self) -> Option<mabox_storage::LayerStore> {
         match self {
             Self::Firecracker(runtime) => Some(runtime.storage().clone()),
+            Self::CloudHypervisor(runtime) => Some(runtime.storage().clone()),
             Self::AppleVz(runtime) => Some(runtime.storage().clone()),
             Self::GVisor(runtime) => Some(runtime.storage().clone()),
             Self::Crun(runtime) => Some(runtime.storage().clone()),
@@ -2108,6 +2200,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.shared_tap_pool(),
             Self::AppleVz(_)
+            | Self::CloudHypervisor(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -2129,6 +2222,7 @@ impl ManagedRuntime {
             Self::Crun(runtime) => Some(runtime.shared_platform()),
             Self::GVisor(runtime) => Some(runtime.shared_platform()),
             Self::Firecracker(_)
+            | Self::CloudHypervisor(_)
             | Self::AppleVz(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
@@ -2145,6 +2239,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => Some(runtime.shared_cpu_allocator()),
             Self::AppleVz(_)
+            | Self::CloudHypervisor(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -2162,7 +2257,8 @@ impl ManagedRuntime {
     pub fn active_tap_slots(&self) -> Vec<u32> {
         match self {
             Self::Firecracker(runtime) => runtime.active_tap_slots(),
-            Self::AppleVz(_)
+            Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -2179,6 +2275,7 @@ impl ManagedRuntime {
     pub fn storage_root(&self) -> Option<PathBuf> {
         match self {
             Self::Firecracker(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::CloudHypervisor(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::AppleVz(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::GVisor(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::Crun(runtime) => Some(runtime.storage().root().to_path_buf()),
@@ -2200,6 +2297,7 @@ impl ManagedRuntime {
                 .parent()
                 .map(|work_dir| work_dir.join("checkpoints")),
             Self::Firecracker(_)
+            | Self::CloudHypervisor(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -2247,6 +2345,13 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.storage().gc(now).map(Some).map_err(|error| {
                 ManagedRuntimeError::Firecracker(FirecrackerRuntimeError::Storage(error))
             }),
+            Self::CloudHypervisor(runtime) => {
+                runtime.storage().gc(now).map(Some).map_err(|error| {
+                    ManagedRuntimeError::CloudHypervisor(CloudHypervisorRuntimeError::Io(
+                        error.to_string(),
+                    ))
+                })
+            }
             Self::AppleVz(runtime) => {
                 runtime.storage().gc(now).map(Some).map_err(|error| {
                     ManagedRuntimeError::AppleVz(AppleVzRuntimeError::Storage(error))
@@ -2325,6 +2430,9 @@ impl ManagedRuntime {
                 Self::Wsl(_) => ManagedRuntimeError::Wsl(WslRuntimeError::Io(io::Error::other(
                     error.to_string(),
                 ))),
+                Self::CloudHypervisor(_) => ManagedRuntimeError::CloudHypervisor(
+                    CloudHypervisorRuntimeError::Io(error.to_string()),
+                ),
                 Self::Firecracker(_) | Self::Container(_) | Self::InMemory(_) => {
                     ManagedRuntimeError::Firecracker(FirecrackerRuntimeError::Storage(error))
                 }
@@ -2367,6 +2475,9 @@ impl ManagedRuntime {
                 Self::Wsl(_) => ManagedRuntimeError::Wsl(WslRuntimeError::Io(io::Error::other(
                     error.to_string(),
                 ))),
+                Self::CloudHypervisor(_) => ManagedRuntimeError::CloudHypervisor(
+                    CloudHypervisorRuntimeError::Io(error.to_string()),
+                ),
                 Self::Firecracker(_) | Self::Container(_) | Self::InMemory(_) => {
                     ManagedRuntimeError::Firecracker(FirecrackerRuntimeError::Storage(error))
                 }
@@ -2387,6 +2498,9 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .remove_volume(tenant, volume_id)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .remove_volume(tenant, volume_id)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::Crun(runtime) => runtime
                 .remove_volume(tenant, volume_id)
                 .map_err(ManagedRuntimeError::Crun),
@@ -2422,6 +2536,10 @@ impl ManagedRuntime {
                 .fork_volume(tenant, source_volume_id, target_volume_id, size_mib)
                 .map(Some)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .fork_volume(tenant, source_volume_id, target_volume_id, size_mib)
+                .map(Some)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::Crun(runtime) => runtime
                 .fork_volume(tenant, source_volume_id, target_volume_id, size_mib)
                 .map(Some)
@@ -2461,7 +2579,8 @@ impl ManagedRuntime {
                 runtime.remove_checkpoint_local_only(source_sandbox, checkpoint_id);
                 Ok(None)
             }
-            Self::AppleVz(_)
+            Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -2494,7 +2613,7 @@ impl ManagedRuntime {
                 .remove_checkpoint(source_sandbox, checkpoint_id)
                 .map(|()| None)
                 .map_err(ManagedRuntimeError::GVisor),
-            Self::Crun(_) | Self::Isolate(_) => Ok(None),
+            Self::CloudHypervisor(_) | Self::Crun(_) | Self::Isolate(_) => Ok(None),
             Self::LinuxNamespace(runtime) => runtime
                 .remove_checkpoint(source_sandbox, checkpoint_id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -2518,6 +2637,7 @@ impl ManagedRuntime {
         match self {
             Self::Container(runtime) => Some(runtime.container_name(id)),
             Self::Firecracker(_)
+            | Self::CloudHypervisor(_)
             | Self::AppleVz(_)
             | Self::GVisor(_)
             | Self::Crun(_)
@@ -2664,6 +2784,11 @@ impl ManagedRuntime {
             Self::Isolate(runtime) => runtime
                 .build_template_with_parent(tenant, template_id, version, spec, parent)
                 .map_err(ManagedRuntimeError::Isolate),
+            Self::CloudHypervisor(_) => Err(ManagedRuntimeError::CloudHypervisor(
+                CloudHypervisorRuntimeError::UnsupportedOperation(
+                    "template builds should run on Firecracker, crun, or gVisor nodes",
+                ),
+            )),
             Self::Wsl(_) => Err(ManagedRuntimeError::Wsl(WslRuntimeError::CommandFailed(
                 "template builds on Windows require WSL2 Firecracker or --runtime container"
                     .to_owned(),
@@ -2677,6 +2802,7 @@ impl ManagedRuntime {
     pub fn sandbox_vsock_path(&self, id: &SandboxId) -> Option<PathBuf> {
         match self {
             Self::Firecracker(runtime) => runtime.sandbox_vsock_path(id),
+            Self::CloudHypervisor(runtime) => runtime.sandbox_vsock_path(id),
             Self::AppleVz(runtime) => runtime.sandbox_vsock_path(id),
             Self::GVisor(_)
             | Self::Crun(_)
@@ -2824,7 +2950,11 @@ impl ManagedRuntime {
                     env: env.clone(),
                 })
             }
-            Self::Firecracker(_) | Self::AppleVz(_) | Self::Isolate(_) | Self::InMemory(_) => None,
+            Self::Firecracker(_)
+            | Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
+            | Self::Isolate(_)
+            | Self::InMemory(_) => None,
         }
     }
 
@@ -2835,7 +2965,8 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.sandbox_policy(id),
             Self::InMemory(runtime) => runtime.sandbox_policy(id),
-            Self::AppleVz(_)
+            Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -2860,7 +2991,8 @@ impl ManagedRuntime {
             Self::InMemory(runtime) => {
                 runtime.update_sandbox_fence_metadata(id, generation, fence_token);
             }
-            Self::AppleVz(_)
+            Self::CloudHypervisor(_)
+            | Self::AppleVz(_)
             | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
@@ -2876,6 +3008,7 @@ impl ManagedRuntime {
     pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
         match self {
             Self::Firecracker(runtime) => runtime.observed_egress_hosts(id),
+            Self::CloudHypervisor(_) => Vec::new(),
             Self::AppleVz(runtime) => runtime.observed_egress_hosts(id),
             Self::GVisor(runtime) => runtime.observed_egress_hosts(id),
             Self::Crun(runtime) => runtime.observed_egress_hosts(id),
@@ -2913,7 +3046,7 @@ impl ManagedRuntime {
             Self::InMemory(runtime) => runtime
                 .observed_egress_hosts_shared(id)
                 .map_or(EgressHostsReader::Empty, EgressHostsReader::InMemory),
-            Self::Isolate(_) | Self::Wsl(_) => EgressHostsReader::Empty,
+            Self::CloudHypervisor(_) | Self::Isolate(_) | Self::Wsl(_) => EgressHostsReader::Empty,
         }
     }
 
@@ -2936,6 +3069,10 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .update_egress_proxy_policy(id, network, drain_active)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .update_network_policy(id, network)
+                .map(|()| (None, None))
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .update_egress_proxy_policy(id, network, drain_active)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -2972,6 +3109,7 @@ impl ManagedRuntime {
             Self::Crun(runtime) => runtime.sandbox_rootfs_dir(id),
             Self::LinuxNamespace(runtime) => runtime.sandbox_rootfs_dir(id),
             Self::Firecracker(_)
+            | Self::CloudHypervisor(_)
             | Self::AppleVz(_)
             | Self::Isolate(_)
             | Self::Wsl(_)
@@ -3005,6 +3143,9 @@ impl ManagedRuntime {
             Self::GVisor(_) => Err(ManagedRuntimeError::GVisor(
                 GVisorRuntimeError::Unsupported("apply_dormant_upper_tar"),
             )),
+            Self::CloudHypervisor(_) => Err(ManagedRuntimeError::CloudHypervisor(
+                CloudHypervisorRuntimeError::UnsupportedOperation("apply_dormant_upper_tar"),
+            )),
             Self::Crun(_) => Err(ManagedRuntimeError::Crun(
                 CrunRuntimeError::UnsupportedOperation("apply_dormant_upper_tar".to_owned()),
             )),
@@ -3037,6 +3178,9 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .sandbox_vsock_path(id)
                 .map(SandboxIngressTarget::firecracker_vsock),
+            Self::CloudHypervisor(runtime) => runtime
+                .sandbox_vsock_path(id)
+                .map(SandboxIngressTarget::firecracker_vsock),
             Self::GVisor(runtime) => runtime.ingress_target(id),
             Self::Crun(runtime) => runtime.ingress_target(id),
             Self::Isolate(runtime) => runtime
@@ -3059,6 +3203,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .launch(id, spec)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .launch(id, spec)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .launch(id, spec)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3092,6 +3239,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .launch_with_policy(id, spec, policy)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .launch_with_policy(id, spec, policy)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .launch_with_policy(id, spec, policy)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3128,6 +3278,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .exec(id, request)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .exec(id, request)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .exec(id, request)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3156,6 +3309,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => {
                 runtime.pause(id).map_err(ManagedRuntimeError::Firecracker)
             }
+            Self::CloudHypervisor(runtime) => runtime
+                .pause(id)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime.pause(id).map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(runtime) => runtime.pause(id).map_err(ManagedRuntimeError::GVisor),
             Self::Crun(runtime) => runtime.pause(id).map_err(ManagedRuntimeError::Crun),
@@ -3174,6 +3330,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .snapshot(id, checkpoint)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .snapshot(id, checkpoint)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .snapshot(id, checkpoint)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3211,6 +3370,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .live_disk_snapshot(id, checkpoint, metadata)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .live_disk_snapshot(id, checkpoint, metadata)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .live_disk_snapshot(id, checkpoint, metadata)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3243,6 +3405,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .restore(id, checkpoint)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .restore(id, checkpoint)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .restore(id, checkpoint)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3280,6 +3445,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .restore_with_policy(id, checkpoint, policy)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .restore_with_policy(id, checkpoint, policy)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .restore_with_policy(id, checkpoint, policy)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3317,6 +3485,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .restore_from(id, source_sandbox, checkpoint)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .restore_from(id, source_sandbox, checkpoint)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .restore_from(id, source_sandbox, checkpoint)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3355,6 +3526,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3394,6 +3568,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3426,6 +3603,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => {
                 runtime.resume(id).map_err(ManagedRuntimeError::Firecracker)
             }
+            Self::CloudHypervisor(runtime) => runtime
+                .resume(id)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime.resume(id).map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(runtime) => runtime.resume(id).map_err(ManagedRuntimeError::GVisor),
             Self::Crun(runtime) => runtime.resume(id).map_err(ManagedRuntimeError::Crun),
@@ -3444,6 +3624,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .destroy(id)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .destroy(id)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime.destroy(id).map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(runtime) => runtime.destroy(id).map_err(ManagedRuntimeError::GVisor),
             Self::Crun(runtime) => runtime.destroy(id).map_err(ManagedRuntimeError::Crun),
@@ -3462,6 +3645,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .fence_egress(id)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .fence_egress(id)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .fence_egress(id)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3488,6 +3674,7 @@ impl RuntimeControl for ManagedRuntime {
     fn is_egress_fenced(&self, id: &SandboxId) -> bool {
         match self {
             Self::Firecracker(runtime) => runtime.is_egress_fenced(id),
+            Self::CloudHypervisor(runtime) => runtime.is_egress_fenced(id),
             Self::AppleVz(runtime) => runtime.is_egress_fenced(id),
             Self::GVisor(runtime) => runtime.is_egress_fenced(id),
             Self::Crun(runtime) => runtime.is_egress_fenced(id),
@@ -3510,6 +3697,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .copy_host_file_into_sandbox(id, host_src, dest, mode)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::CloudHypervisor(runtime) => runtime
+                .copy_host_file_into_sandbox(id, host_src, dest, mode)
+                .map_err(ManagedRuntimeError::CloudHypervisor),
             Self::AppleVz(runtime) => runtime
                 .copy_host_file_into_sandbox(id, host_src, dest, mode)
                 .map_err(ManagedRuntimeError::AppleVz),
@@ -3561,6 +3751,7 @@ mod tests {
                 tun: false,
             },
             firecracker_caps: mabox_firecracker::FirecrackerCapabilities::default(),
+            cloud_hypervisor: CloudHypervisorCapabilities::default(),
             firecracker_artifacts_configured: artifacts,
             uffd_supported: false,
             lazy_memory: LazyMemoryReport {
@@ -4874,6 +5065,302 @@ Pages occupied by compressor:                 200000.
                 .expect("rm src")
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cloud_hypervisor_selection_capabilities_and_managed_dispatch_issue_107() {
+        assert_eq!(
+            RuntimeSelection::parse(Some("cloud-hypervisor")).expect("parse cloud-hypervisor"),
+            RuntimeSelection::CloudHypervisor
+        );
+        assert_eq!(
+            RuntimeSelection::parse(Some("cloud_hypervisor")).expect("parse alias"),
+            RuntimeSelection::CloudHypervisor
+        );
+        assert_eq!(
+            RuntimeSelection::parse(Some("ch")).expect("parse ch alias"),
+            RuntimeSelection::CloudHypervisor
+        );
+        assert_eq!(
+            RuntimeBackendKind::CloudHypervisor.to_string(),
+            "cloud-hypervisor"
+        );
+        assert_eq!(
+            RuntimeBackendKind::CloudHypervisor.isolation_class(),
+            IsolationClass::MicroVm
+        );
+
+        // Capability separation: Firecracker owns MemoryCheckpoint/CrossSandboxFork,
+        // Cloud Hypervisor owns L3Dax + VfioGpu (when GPUs present).
+        let ch_without_gpu = RuntimeBackendKind::CloudHypervisor.default_capabilities(false);
+        assert!(ch_without_gpu.contains(&RuntimeCapability::L3Dax));
+        assert!(ch_without_gpu.contains(&RuntimeCapability::GuestFuse));
+        assert!(ch_without_gpu.contains(&RuntimeCapability::TapNetworking));
+        assert!(!ch_without_gpu.contains(&RuntimeCapability::VfioGpu));
+        assert!(!ch_without_gpu.contains(&RuntimeCapability::GpuNvidia));
+        assert!(!ch_without_gpu.contains(&RuntimeCapability::MemoryCheckpoint));
+        assert!(!ch_without_gpu.contains(&RuntimeCapability::CrossSandboxFork));
+
+        let ch_with_gpu = RuntimeBackendKind::CloudHypervisor.default_capabilities(true);
+        assert!(ch_with_gpu.contains(&RuntimeCapability::VfioGpu));
+        assert!(ch_with_gpu.contains(&RuntimeCapability::GpuNvidia));
+        assert!(ch_with_gpu.contains(&RuntimeCapability::L3Dax));
+        assert!(!ch_with_gpu.contains(&RuntimeCapability::GpuMemoryCheckpoint));
+
+        let fc_gpu = RuntimeBackendKind::Firecracker.default_capabilities(true);
+        assert!(!fc_gpu.contains(&RuntimeCapability::VfioGpu));
+        assert!(!fc_gpu.contains(&RuntimeCapability::L3Dax));
+        assert!(fc_gpu.contains(&RuntimeCapability::MemoryCheckpoint));
+
+        // Cloud policy admission: requires IsolationClass::MicroVm AND available binary+KVM.
+        let mut report = sample_report(true, true, false, false, false, false);
+        assert!(
+            RuntimeSelection::CloudHypervisor
+                .resolve(&report, true)
+                .is_err(),
+            "unavailable cloud-hypervisor must fail closed in cloud mode"
+        );
+        assert!(
+            RuntimeSelection::CloudHypervisor
+                .resolve(&report, false)
+                .is_err(),
+            "unavailable cloud-hypervisor must fail closed in local mode"
+        );
+        report.cloud_hypervisor = CloudHypervisorCapabilities {
+            supported: true,
+            available: true,
+            binary: Some(PathBuf::from("/usr/local/bin/cloud-hypervisor")),
+            version: Some("44.0".to_owned()),
+            vfio_gpus: Vec::new(),
+            detail: None,
+        };
+        assert_eq!(
+            RuntimeSelection::CloudHypervisor
+                .resolve(&report, true)
+                .expect("micro_vm cloud policy allows available cloud-hypervisor"),
+            RuntimeBackendKind::CloudHypervisor
+        );
+        assert_eq!(
+            RuntimeSelection::CloudHypervisor
+                .resolve(&report, false)
+                .expect("local mode allows available cloud-hypervisor"),
+            RuntimeBackendKind::CloudHypervisor
+        );
+        // Auto continues preferring Firecracker when KVM exists so CPU defaults stay untouched.
+        assert_eq!(
+            RuntimeSelection::Auto
+                .resolve(&report, true)
+                .expect("auto keeps Firecracker as default L3"),
+            RuntimeBackendKind::Firecracker
+        );
+        let uk_only = CloudRuntimePolicy {
+            allowed_classes: vec![IsolationClass::UserKernel],
+            ..CloudRuntimePolicy::default()
+        };
+        assert!(
+            RuntimeSelection::CloudHypervisor
+                .resolve_for_node_with_policy(&report, true, &uk_only)
+                .is_err(),
+            "cloud policy excluding micro_vm must forbid cloud-hypervisor"
+        );
+
+        // ManagedRuntime::CloudHypervisor lifecycle/storage/volume dispatch sanity check.
+        let dir = env::temp_dir().join(format!(
+            "mabox-rt-ch-dispatch-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ch_rt = crate::CloudHypervisorRuntime::with_vfio_devices(
+            crate::CloudHypervisorRuntimeConfig::new(
+                dir.join("cloud-hypervisor"),
+                dir.join("vmlinux"),
+                dir.join("ch-state"),
+            ),
+            Vec::new(),
+        )
+        .expect("init CloudHypervisorRuntime");
+        let mut managed = ManagedRuntime::CloudHypervisor(Box::new(ch_rt));
+        assert_eq!(managed.backend_kind(), RuntimeBackendKind::CloudHypervisor);
+        assert!(managed.shared_storage().is_some());
+        assert!(managed.shared_layer_store().is_some());
+        assert!(managed.storage_root().is_some());
+        assert_eq!(managed.cleanup_orphans().expect("cleanup"), 0);
+        assert_eq!(
+            managed
+                .reattach_sandboxes()
+                .expect("reattach")
+                .reattached
+                .len(),
+            0
+        );
+        assert_eq!(managed.prepare_for_upgrade().detached_for_reattach.len(), 0);
+        assert!(!managed.remove_volume("acme", "missing").expect("rm vol"));
+        assert!(managed.fork_volume("acme", "a", "b", 64).is_err());
+        let sb_id = SandboxId::new("sb-ch-missing").expect("id");
+        assert!(!managed.is_egress_fenced(&sb_id));
+        assert!(managed.sandbox_vsock_path(&sb_id).is_none());
+        assert!(managed.sandbox_ingress_target(&sb_id).is_none());
+        assert!(managed.oci_prewarm_target().is_none());
+        assert!(managed.take_last_telemetry(&sb_id).is_none());
+        assert!(managed.take_last_consumed_cpu_usec(&sb_id).is_none());
+        assert!(!managed.take_last_checkpoint_upload_pending(&sb_id));
+        assert!(!managed.take_last_checkpoint_local_only(&sb_id));
+        assert!(managed.take_last_restore_outcome(&sb_id).is_none());
+        assert!(managed.shared_upload_manager().is_none());
+        assert!(
+            managed
+                .wait_for_pending_uploads(std::time::Duration::from_millis(1))
+                .is_ok()
+        );
+        assert_eq!(managed.reclaim_memory_under_pressure(), 0);
+        assert_eq!(managed.deflate_balloon_under_relief(), (0, 0));
+        assert!(!managed.reclaim_sandbox_memory(&sb_id, 4096));
+        assert!(managed.sandbox_memory_limit_bytes(&sb_id).is_none());
+        assert!(!managed.ensure_slot_resident(&sb_id).expect("resident"));
+        assert!(managed.concurrent_exec_handle(&sb_id).is_err());
+        assert!(!managed.prewarm_golden(1, 512).expect("prewarm"));
+        assert!(managed.host_compat_class_id().is_none());
+        assert!(managed.shared_tap_pool().is_none());
+        assert!(managed.shared_engine_platform().is_none());
+        assert!(managed.shared_cpu_allocator().is_none());
+        assert_eq!(managed.active_tap_slots(), Vec::<u32>::new());
+        assert!(managed.vz_checkpoints_root().is_none());
+        assert!(
+            managed
+                .run_local_gc(SystemTime::now())
+                .expect("gc")
+                .is_some()
+        );
+        assert!(
+            managed
+                .remove_checkpoint_local_only("sb", "cp")
+                .expect("rm cp local")
+                .is_none()
+        );
+        assert!(
+            managed
+                .remove_checkpoint("sb", "cp")
+                .expect("rm cp")
+                .is_none()
+        );
+        assert!(managed.container_name(&sb_id).is_none());
+        assert!(
+            managed
+                .local_pipe_exec_spec(
+                    &sb_id,
+                    "true",
+                    &[],
+                    None,
+                    &std::collections::BTreeMap::new(),
+                )
+                .is_none()
+        );
+        assert!(managed.sandbox_policy(&sb_id).is_none());
+        managed.update_sandbox_fence_metadata(&sb_id, 1, 1);
+        assert_eq!(managed.observed_egress_hosts(&sb_id), Vec::<String>::new());
+        assert_eq!(
+            managed.egress_hosts_reader(&sb_id).observed_egress_hosts(),
+            Vec::<String>::new()
+        );
+        assert!(
+            managed
+                .update_egress_proxy_policy(&sb_id, &mabox_control::NetworkPolicy::default(), false)
+                .is_err()
+        );
+        assert!(managed.sandbox_rootfs_dir(&sb_id).is_none());
+        assert!(managed.apply_dormant_upper_tar(&sb_id, Vec::new()).is_err());
+        assert!(managed.destroy(&sb_id).is_ok());
+        let cp = CheckpointRef::new("cp-1");
+        let spec = SandboxSpec {
+            image_ref: "/nonexistent/rootfs.ext4".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: std::time::Duration::from_secs(30),
+        };
+        assert!(managed.launch(&sb_id, &spec).is_err());
+        assert!(
+            managed
+                .launch_with_policy(&sb_id, &spec, &SandboxPolicy::default())
+                .is_err()
+        );
+        assert!(
+            managed
+                .exec(
+                    &sb_id,
+                    &ExecRequest {
+                        request_id: 1,
+                        program: "true".to_owned(),
+                        args: Vec::new(),
+                        cwd: None,
+                        env: std::collections::BTreeMap::new(),
+                        timeout_ms: None,
+                    }
+                )
+                .is_err()
+        );
+        assert!(managed.pause(&sb_id).is_err());
+        assert!(managed.resume(&sb_id).is_err());
+        assert!(managed.snapshot(&sb_id, &cp).is_err());
+        assert!(
+            managed
+                .live_disk_snapshot(&sb_id, &cp, &std::collections::BTreeMap::new())
+                .is_err()
+        );
+        assert!(managed.restore(&sb_id, &cp).is_err());
+        assert!(
+            managed
+                .restore_with_policy(&sb_id, &cp, &SandboxPolicy::default())
+                .is_err()
+        );
+        assert!(managed.restore_from(&sb_id, "src", &cp).is_err());
+        assert!(
+            managed
+                .restore_from_with_policy(&sb_id, "src", &cp, &SandboxPolicy::default())
+                .is_err()
+        );
+        assert!(
+            managed
+                .restore_from_with_spec_and_policy(
+                    &sb_id,
+                    &spec,
+                    "src",
+                    &cp,
+                    &SandboxPolicy::default()
+                )
+                .is_err()
+        );
+        assert!(managed.fence_egress(&sb_id).is_err());
+        assert_eq!(
+            managed
+                .copy_host_file_into_sandbox(
+                    &sb_id,
+                    std::path::Path::new("/nonexistent"),
+                    "/a",
+                    0o644
+                )
+                .expect("default copy_host_file_into_sandbox returns Ok(None)"),
+            None
+        );
+        // Exercise EngineHostPresetConfig::resolve for CloudHypervisor across all 3 presets.
+        for preset in [
+            crate::HostPreset::Balanced,
+            crate::HostPreset::AgentDensity,
+            crate::HostPreset::CiDedicated,
+        ] {
+            let resolved = crate::engine_kit::EngineHostPresetConfig::resolve(
+                RuntimeBackendKind::CloudHypervisor,
+                preset,
+            );
+            assert!(resolved.overcommit.cpu_ratio >= 1.0);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

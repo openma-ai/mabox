@@ -205,6 +205,13 @@ pub enum RuntimeCapability {
     /// (`/dev/infiniband/uverbs*` + `rdma_cm` + `CAP_IPC_LOCK` + unlimited
     /// `RLIMIT_MEMLOCK` on L1 `crun`; mutually exclusive with `GpuMemoryCheckpoint`; #233).
     RdmaPassthrough,
+    /// L3 hardware-virtualized VFIO `PCIe` physical GPU passthrough (e.g. Cloud
+    /// Hypervisor dedicated guest kernel + exclusive IOMMU group; Issue #107).
+    VfioGpu,
+    /// L3 `virtio-pmem` DAX over immutable `.erofs` images for single-copy
+    /// cross-VM host Page Cache sharing with zero Guest Page Cache duplication
+    /// (Issue #107).
+    L3Dax,
 }
 
 impl RuntimeCapability {
@@ -224,6 +231,8 @@ impl RuntimeCapability {
             Self::GuestFuse => "guest_fuse",
             Self::GpuMemoryCheckpoint => "gpu_memory_checkpoint",
             Self::RdmaPassthrough => "rdma_passthrough",
+            Self::VfioGpu => "vfio_gpu",
+            Self::L3Dax => "l3_dax",
         }
     }
 
@@ -251,6 +260,8 @@ impl RuntimeCapability {
             "rdma_passthrough" | "rdma-passthrough" | "rdma" | "infiniband" | "roce" => {
                 Ok(Self::RdmaPassthrough)
             }
+            "vfio_gpu" | "vfio-gpu" | "vfio" => Ok(Self::VfioGpu),
+            "l3_dax" | "l3-dax" | "pmem_dax" | "pmem-dax" => Ok(Self::L3Dax),
             other => Err(format!("unsupported runtime capability {other:?}")),
         }
     }
@@ -291,6 +302,8 @@ pub fn validate_runtime_capability_combination(
                 RuntimeCapability::GpuNvidia
                     | RuntimeCapability::GpuMemoryCheckpoint
                     | RuntimeCapability::RdmaPassthrough
+                    | RuntimeCapability::VfioGpu
+                    | RuntimeCapability::L3Dax
             )
         })
     {
@@ -859,6 +872,66 @@ mod tests {
                 ],
             ),
             Some(IsolationClass::Container)
+        );
+    }
+
+    #[test]
+    fn vfio_gpu_and_l3_dax_capabilities_parse_and_route_micro_vm_cleanly() {
+        assert_eq!(RuntimeCapability::VfioGpu.as_str(), "vfio_gpu");
+        assert_eq!(RuntimeCapability::L3Dax.as_str(), "l3_dax");
+        for alias in ["vfio_gpu", "vfio-gpu", "vfio"] {
+            assert_eq!(
+                RuntimeCapability::parse(alias).expect("parse vfio alias"),
+                RuntimeCapability::VfioGpu
+            );
+        }
+        for alias in ["l3_dax", "l3-dax", "pmem_dax", "pmem-dax"] {
+            assert_eq!(
+                RuntimeCapability::parse(alias).expect("parse l3_dax alias"),
+                RuntimeCapability::L3Dax
+            );
+        }
+        assert!(!default_micro_vm_capabilities().contains(&RuntimeCapability::VfioGpu));
+        assert!(!default_micro_vm_capabilities().contains(&RuntimeCapability::L3Dax));
+
+        // L0 Isolate rejects VfioGpu and L3Dax fail-closed.
+        for cap in [RuntimeCapability::VfioGpu, RuntimeCapability::L3Dax] {
+            let l0_req = IsolationRequirement {
+                min_class: IsolationClass::Isolate,
+                max_class: Some(IsolationClass::Isolate),
+                upgrade_policy: IsolationUpgradePolicy::PinExact,
+                required_capabilities: vec![cap],
+            };
+            assert!(l0_req.validate().is_err());
+        }
+
+        // Standard Firecracker caps match snapshot/fork, NOT vfio_gpu/l3_dax.
+        let firecracker_caps = default_micro_vm_capabilities();
+        let ch_caps = vec![
+            RuntimeCapability::InvokeHttp,
+            RuntimeCapability::PosixExec,
+            RuntimeCapability::FilesystemRpc,
+            RuntimeCapability::Pty,
+            RuntimeCapability::TapNetworking,
+            RuntimeCapability::GuestFuse,
+            RuntimeCapability::L3Dax,
+            RuntimeCapability::VfioGpu,
+            RuntimeCapability::GpuNvidia,
+        ];
+        let vfio_req = IsolationRequirement {
+            min_class: IsolationClass::MicroVm,
+            max_class: Some(IsolationClass::MicroVm),
+            upgrade_policy: IsolationUpgradePolicy::PinExact,
+            required_capabilities: vec![RuntimeCapability::VfioGpu, RuntimeCapability::L3Dax],
+        };
+        assert!(vfio_req.validate().is_ok());
+        assert_eq!(
+            vfio_req.resolve_matching_class(&[IsolationClass::MicroVm], &firecracker_caps),
+            None
+        );
+        assert_eq!(
+            vfio_req.resolve_matching_class(&[IsolationClass::MicroVm], &ch_caps),
+            Some(IsolationClass::MicroVm)
         );
     }
 }

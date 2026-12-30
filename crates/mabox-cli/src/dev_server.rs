@@ -40,16 +40,18 @@ use mabox_control::{
 };
 use mabox_node::private_mesh::{MeshAutoWakeCallback, MeshAutoWakeRequest};
 use mabox_node::{
-    AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
-    ControlTransport, CrunNetworkMode, CrunRuntime, CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY,
-    DEFAULT_WORKER_SHARDS, DormantFsHandler, FirecrackerRuntime, FirecrackerRuntimeConfig,
-    GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime,
-    InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig,
-    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent,
-    NodePrivateMeshManager, NodeShard, OvercommitConfig, RuntimeBackendKind, RuntimeSelection,
-    SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse,
-    WslRuntime, WslRuntimeConfig, compute_worker_advertised_capacity,
-    detect_local_host_memory_info, probe_host_runtime_report, run_sharded_worker,
+    AppleVzRuntime, AppleVzRuntimeConfig, CloudHypervisorRuntime, CloudHypervisorRuntimeConfig,
+    ContainerRuntime, ContainerRuntimeConfig, ControlTransport, CrunNetworkMode, CrunRuntime,
+    CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_WORKER_SHARDS, DormantFsHandler,
+    FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
+    GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
+    IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
+    ManagedRuntime, NodeAgent, NodePrivateMeshManager, NodeShard, OvercommitConfig,
+    RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
+    WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
+    compute_worker_advertised_capacity, detect_local_host_memory_info,
+    discover_cloud_hypervisor_bin, parse_vfio_pci_allowlist, probe_host_runtime_report,
+    run_sharded_worker,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -967,6 +969,7 @@ pub(crate) fn local_dev_advertised_isolation_and_capabilities(
             vec![backend_kind.isolation_class(), IsolationClass::MicroVm]
         }
         RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::CloudHypervisor
         | RuntimeBackendKind::AppleVz
         | RuntimeBackendKind::Wsl
         | RuntimeBackendKind::Isolate => vec![backend_kind.isolation_class()],
@@ -983,6 +986,7 @@ pub(crate) fn local_dev_advertised_isolation_and_capabilities(
             normalize_runtime_capabilities(caps)
         }
         RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::CloudHypervisor
         | RuntimeBackendKind::AppleVz
         | RuntimeBackendKind::Wsl
         | RuntimeBackendKind::Isolate => backend_kind.default_capabilities(false),
@@ -1016,6 +1020,7 @@ fn managed_runtime_storage_mode(runtime: &ManagedRuntime) -> Option<String> {
 
 fn managed_runtime_binary(runtime: &ManagedRuntime) -> Option<String> {
     match runtime {
+        ManagedRuntime::CloudHypervisor(rt) => Some(rt.binary().display().to_string()),
         ManagedRuntime::Crun(rt) => Some(rt.crun_bin().display().to_string()),
         ManagedRuntime::GVisor(rt) => Some(rt.runsc_bin().display().to_string()),
         ManagedRuntime::Container(rt) => Some(rt.config().engine_bin.display().to_string()),
@@ -1187,6 +1192,35 @@ fn build_managed_runtime(
                 ManagedRuntime::Firecracker(Box::new(FirecrackerRuntime::new(cfg))),
                 None,
             ))
+        }
+        RuntimeBackendKind::CloudHypervisor => {
+            let ch_bin = env::var_os("MABOX_CLOUD_HYPERVISOR_BIN")
+                .map(PathBuf::from)
+                .or_else(|| host_report.cloud_hypervisor.binary.clone())
+                .or_else(discover_cloud_hypervisor_bin)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "cloud-hypervisor binary not found; set MABOX_CLOUD_HYPERVISOR_BIN",
+                    )
+                })?;
+            let kernel_image = env::var_os("MABOX_KERNEL_IMAGE")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "MABOX_KERNEL_IMAGE is required for cloud-hypervisor runtime",
+                    )
+                })?;
+            let ch_state_dir = options.state_dir.join("cloud-hypervisor");
+            let mut cfg = CloudHypervisorRuntimeConfig::new(ch_bin, kernel_image, &ch_state_dir);
+            cfg.storage_config = mabox_node::layer_store_config_from_env();
+            cfg.vfio_pci_allowlist =
+                parse_vfio_pci_allowlist(env::var("MABOX_VFIO_PCI_DEVICES").ok().as_deref())
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            let rt = CloudHypervisorRuntime::new(cfg)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            Ok((ManagedRuntime::CloudHypervisor(Box::new(rt)), None))
         }
         RuntimeBackendKind::AppleVz => {
             let kernel = host_report.apple_vz.kernel_path.clone().ok_or_else(|| {
@@ -2753,6 +2787,31 @@ mod tests {
                 );
             }
         }
+        let (ch_classes, ch_caps) =
+            local_dev_advertised_isolation_and_capabilities(RuntimeBackendKind::CloudHypervisor);
+        assert_eq!(ch_classes, vec![IsolationClass::MicroVm]);
+        assert!(ch_caps.contains(&RuntimeCapability::L3Dax));
+        assert!(!ch_caps.contains(&RuntimeCapability::MemoryCheckpoint));
+
+        let ch_dir = env::temp_dir().join(format!("mabox-dev-ch-bin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ch_dir);
+        fs::create_dir_all(&ch_dir).expect("mkdir");
+        let ch_rt = ManagedRuntime::CloudHypervisor(Box::new(
+            CloudHypervisorRuntime::with_vfio_devices(
+                CloudHypervisorRuntimeConfig::new(
+                    ch_dir.join("cloud-hypervisor"),
+                    ch_dir.join("vmlinux"),
+                    ch_dir.join("state"),
+                ),
+                Vec::new(),
+            )
+            .expect("init ch runtime"),
+        ));
+        assert_eq!(
+            managed_runtime_binary(&ch_rt).as_deref(),
+            Some(ch_dir.join("cloud-hypervisor").to_string_lossy().as_ref())
+        );
+        let _ = fs::remove_dir_all(&ch_dir);
     }
 
     #[test]

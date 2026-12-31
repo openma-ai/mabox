@@ -2999,6 +2999,13 @@ impl UffdServerHandle {
         &self.socket_path
     }
 
+    /// Updates the tracked UDS path after the owning sandbox directory is
+    /// atomically moved into a generation-scoped reaping tombstone (`Issue #350`),
+    /// preventing asynchronous shutdown from unlinking a newer generation's socket.
+    pub fn relocate_socket_path(&mut self, new_path: PathBuf) {
+        self.socket_path = new_path;
+    }
+
     /// Captures a point-in-time snapshot of the server's atomic counters.
     #[must_use]
     pub fn stats(&self) -> UffdStatsSnapshot {
@@ -6524,5 +6531,42 @@ mod tests {
         );
         assert!(ops.copies.iter().all(|(_, data)| data.len() == 2 * two_mib));
         assert_eq!(stats.snapshot().replay_pages_zeroed, 4);
+    }
+
+    #[test]
+    fn relocate_socket_path_redirects_shutdown_unlink_to_tombstone() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-uffd-reloc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+                % 1_000_000
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let canonical = dir.join("canonical.sock");
+        let tombstone = dir.join("tombstone.sock");
+        std::fs::write(&canonical, b"gen2").expect("write canonical");
+        std::fs::write(&tombstone, b"gen1").expect("write tombstone");
+
+        let mut handle = crate::UffdServerHandle {
+            socket_path: canonical.clone(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(UffdStats::default()),
+            join_handle: None,
+        };
+        handle.relocate_socket_path(tombstone.clone());
+        assert_eq!(handle.socket_path(), tombstone.as_path());
+        handle.shutdown();
+        assert!(
+            canonical.exists(),
+            "relocated UffdServerHandle::shutdown must preserve canonical gen 2 socket"
+        );
+        assert!(
+            !tombstone.exists(),
+            "relocated UffdServerHandle::shutdown must unlink tombstone socket"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

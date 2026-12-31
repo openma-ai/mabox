@@ -1549,6 +1549,12 @@ pub struct FirecrackerRuntimeConfig {
     /// writable rootfs files after a durable checkpoint commit so paused
     /// sandboxes hold zero host RAM or local `NVMe`.
     pub evict_on_pause: bool,
+    /// Offloads paused-VM teardown (`SIGKILL`, TAP cooldown release, storage
+    /// unpin, and tombstone deletion) onto a bounded background reaper thread
+    /// with generation-scoped path isolation (`Issue #350`, `INV-S53`).
+    /// Fails closed to synchronous inline eviction under host memory pressure
+    /// or queue/RAM budget saturation. Defaults to `true`.
+    pub async_evict_reap: bool,
     /// Optional virtio-balloon device configuration applied during VM boot.
     pub balloon: Option<BalloonConfig>,
     /// Optional node-local service that exposes shared read-only memory
@@ -1945,6 +1951,7 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("startup_timeout", &self.startup_timeout)
             .field("incremental_snapshots", &self.incremental_snapshots)
             .field("evict_on_pause", &self.evict_on_pause)
+            .field("async_evict_reap", &self.async_evict_reap)
             .field("balloon", &self.balloon)
             .field("lazy_memory_socket", &self.lazy_memory_socket)
             .field("lazy_memory_timeout", &self.lazy_memory_timeout)
@@ -2035,6 +2042,7 @@ impl FirecrackerRuntimeConfig {
             startup_timeout: Duration::from_secs(5),
             incremental_snapshots: false,
             evict_on_pause: false,
+            async_evict_reap: true,
             balloon: None,
             lazy_memory_socket: None,
             lazy_memory_timeout: Duration::from_secs(1),
@@ -2613,6 +2621,10 @@ struct FirecrackerRecord {
     /// steps so non-ballooned VMs cannot be thrashed every 2s under sustained pressure
     /// (Issue #145).
     last_fallback_reclaim: Option<Instant>,
+    /// Monotonic per-node runtime generation assigned when this VM instance was
+    /// created/restored/reattached, isolating tombstones, pins, and cgroups
+    /// across rapid `pause -> immediate resume` cycles (`Issue #350`, `INV-S53`).
+    runtime_generation: u64,
 }
 
 /// Frozen (pre-loaded, still-paused) Firecracker microVM parked in the per-node
@@ -2648,6 +2660,7 @@ struct PreRestoredVmSlot {
     cpu_pin_lease: Option<CpuPinLease>,
     cgroup_dir: Option<PathBuf>,
     vfs_pmem_slab: Option<storage_mounts::PreparedVfsPmemSlab>,
+    runtime_generation: u64,
 }
 
 fn next_prewarm_slot_seq() -> u64 {
@@ -2974,6 +2987,243 @@ impl RootfsFingerprint {
     }
 }
 
+/// Point-in-time accounting snapshot for the bounded asynchronous VM reaper
+/// (`Issue #350`, `INV-S53`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AsyncReaperStats {
+    pub queued: usize,
+    pub accounted_reaping_bytes: u64,
+    pub enqueued_total: u64,
+    pub completed_total: u64,
+    pub sync_fallbacks_total: u64,
+}
+
+struct AsyncReapJob {
+    sandbox_id: String,
+    runtime_generation: u64,
+    process: FirecrackerProcess,
+    cgroup_dir: Option<PathBuf>,
+    ublk_rootfs: Option<ActiveUblkRootfs>,
+    uffd_server: Option<UffdServerHandle>,
+    lazy_memory_view: Option<MemorySnapshotView>,
+    egress_proxy: Option<ProxyServerHandle>,
+    tap_attachment: Option<TapAttachment>,
+    tap_pool: Option<TapSlotPool>,
+    lazy_memory_provider: Option<UnixLazyMemoryProvider>,
+    lazy_memory_lease: Option<LazyMemoryLease>,
+    _memory_sharing_guard: Option<SnapshotMemorySharingGuard>,
+    _cpu_pin_lease: Option<CpuPinLease>,
+    _vfs_pmem_slab: Option<storage_mounts::PreparedVfsPmemSlab>,
+    storage: LayerStore,
+    pin_owner: String,
+    tombstone_dir: PathBuf,
+    cow_device_path: Option<PathBuf>,
+    external_memory_file: Option<PathBuf>,
+}
+
+struct AsyncReapCompletion {
+    runtime_generation: u64,
+    deferred_tap_teardown: Option<(TapAttachment, PathBuf)>,
+}
+
+struct AsyncVmReaper {
+    job_tx: Option<std::sync::mpsc::SyncSender<Box<AsyncReapJob>>>,
+    completed_rx: Option<std::sync::mpsc::Receiver<AsyncReapCompletion>>,
+    worker: Option<thread::JoinHandle<()>>,
+    capacity: usize,
+}
+
+impl fmt::Debug for AsyncVmReaper {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AsyncVmReaper")
+            .field("active", &self.worker.is_some())
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncVmReaper {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            job_tx: None,
+            completed_rx: None,
+            worker: None,
+            capacity,
+        }
+    }
+
+    fn ensure_started(&mut self) -> bool {
+        if self.job_tx.is_some() {
+            return true;
+        }
+        let cap = self.capacity.max(1);
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Box<AsyncReapJob>>(cap);
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel::<AsyncReapCompletion>();
+        match thread::Builder::new()
+            .name("mabox-async-reaper".to_owned())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let completion = execute_async_reap_job(*job);
+                    if completed_tx.send(completion).is_err() {
+                        break;
+                    }
+                }
+            }) {
+            Ok(handle) => {
+                self.job_tx = Some(job_tx);
+                self.completed_rx = Some(completed_rx);
+                self.worker = Some(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn try_enqueue(&mut self, job: Box<AsyncReapJob>) -> Result<(), Box<AsyncReapJob>> {
+        if !self.ensure_started() {
+            return Err(job);
+        }
+        let Some(tx) = &self.job_tx else {
+            return Err(job);
+        };
+        tx.try_send(job).map_err(|err| match err {
+            std::sync::mpsc::TrySendError::Full(job)
+            | std::sync::mpsc::TrySendError::Disconnected(job) => job,
+        })
+    }
+
+    fn drain_completed(&self) -> Vec<AsyncReapCompletion> {
+        let mut out = Vec::new();
+        if let Some(rx) = &self.completed_rx {
+            while let Ok(item) = rx.try_recv() {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    fn recv_completion_timeout(&self, timeout: Duration) -> Option<AsyncReapCompletion> {
+        self.completed_rx
+            .as_ref()
+            .and_then(|rx| rx.recv_timeout(timeout).ok())
+    }
+
+    fn shutdown(&mut self) -> Vec<AsyncReapCompletion> {
+        drop(self.job_tx.take());
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        let mut out = Vec::new();
+        if let Some(rx) = self.completed_rx.take() {
+            while let Ok(item) = rx.try_recv() {
+                out.push(item);
+            }
+        }
+        out
+    }
+}
+
+fn execute_async_reap_job(mut job: AsyncReapJob) -> AsyncReapCompletion {
+    // 1. Terminate the paused Firecracker process FIRST so no open FDs, TAP
+    //    queues, ublk block devices, or cgroup tasks outlive teardown.
+    let _ = job.process.terminate();
+    if let Some(cg) = job.cgroup_dir.take() {
+        crate::engine_kit::remove_sandbox_cgroup_v2(&cg);
+    }
+    if let Some(cow_dev) = job.cow_device_path.as_deref() {
+        let _ = job.storage.release_writable_layer(cow_dev);
+    }
+    if let Some(mut ublk) = job.ublk_rootfs.take() {
+        emit_ublk_rootfs_stats(&job.sandbox_id, "evict_on_pause_async", ublk.device.stats());
+        ublk.shutdown_and_cleanup();
+    }
+    if let Some(mut uffd) = job.uffd_server.take() {
+        emit_uffd_stats(&job.sandbox_id, "evict_on_pause_async", uffd.stats());
+        uffd.shutdown();
+    }
+    if let Some(view) = job.lazy_memory_view.take() {
+        emit_lazy_memory_stats(
+            &job.sandbox_id,
+            "evict_on_pause_async",
+            view.is_lazy_remote(),
+            view.lazy_stats(),
+        );
+    }
+    if let Some(mut proxy) = job.egress_proxy.take() {
+        emit_proxy_stats(&job.sandbox_id, "evict_on_pause_async", proxy.stats());
+        proxy.shutdown();
+    }
+    let deferred_tap_teardown = match (job.tap_attachment.take(), job.tap_pool.take()) {
+        (Some(att), Some(pool)) => {
+            pool.release(&att, &job.tombstone_dir);
+            None
+        }
+        (Some(att), None) => Some((att, job.tombstone_dir.clone())),
+        (None, _) => None,
+    };
+    if let (Some(provider), Some(lease)) = (
+        job.lazy_memory_provider.as_ref(),
+        job.lazy_memory_lease.as_ref(),
+    ) && let Err(error) = provider.release(lease)
+    {
+        eprintln!(
+            "mabox evict_on_pause_async failed to release lazy memory lease sandbox_id={} error={error}",
+            job.sandbox_id
+        );
+    }
+    let _ = job.storage.unpin_owner(&job.pin_owner);
+    if let Some(mem) = job.external_memory_file.as_deref() {
+        let _ = remove_file_if_exists(mem);
+    }
+    if deferred_tap_teardown.is_none() {
+        let _ = remove_dir_all_if_exists(&job.tombstone_dir);
+    }
+    AsyncReapCompletion {
+        runtime_generation: job.runtime_generation,
+        deferred_tap_teardown,
+    }
+}
+
+fn relocate_path_into_tombstone(
+    path: &Path,
+    sandbox_dir: &Path,
+    tombstone_dir: &Path,
+) -> Option<PathBuf> {
+    path.strip_prefix(sandbox_dir)
+        .ok()
+        .map(|rel| tombstone_dir.join(rel))
+}
+
+fn host_memory_info_to_reaper_sample(info: Option<&HostMemoryInfo>) -> (u8, u64, u64) {
+    info.map_or((0, 0, 0), |info| {
+        let total_bytes = info.total_mib.saturating_mul(1024 * 1024);
+        let used_bytes = info
+            .total_mib
+            .saturating_sub(info.available_mib)
+            .saturating_mul(1024 * 1024);
+        (info.used_pct(), used_bytes, total_bytes)
+    })
+}
+
+fn estimate_record_rss_bytes(record: &FirecrackerRecord) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let pid = record.process.pid();
+        if pid != 0
+            && let Ok(statm) = fs::read_to_string(format!("/proc/{pid}/statm"))
+            && let Some(rss) = parse_proc_statm_rss_bytes(&statm)
+        {
+            return rss;
+        }
+    }
+    let mem_mib = record
+        .spec
+        .as_ref()
+        .map_or(512_u64, |s| u64::from(s.memory_mib));
+    mem_mib.saturating_mul(1024 * 1024)
+}
+
 /// `RuntimeControl` implementation that launches one Firecracker process per sandbox.
 #[derive(Debug)]
 pub struct FirecrackerRuntime {
@@ -3016,6 +3266,13 @@ pub struct FirecrackerRuntime {
     pre_restored_slots: HashMap<u64, PreRestoredVmSlot>,
     /// Node-wide co-located `SharedPosix` workspace manager (#144).
     shared_posix_volumes: Arc<shared_posix::SharedPosixVolumeManager>,
+    /// Pure Sans-I/O bounded admission & generation-isolation FSM for the
+    /// asynchronous paused-VM reaper (`Issue #350`, `INV-S53`, `INV-L41`).
+    reaper_budget: mabox_core::fsm::node::AsyncReaperBudgetFsm,
+    /// Lazy single-worker bounded background reaper thread (`Issue #350`).
+    async_reaper: AsyncVmReaper,
+    #[cfg(test)]
+    reaper_host_mem_override: Option<(u8, u64, u64)>,
 }
 
 impl FirecrackerRuntime {
@@ -3066,6 +3323,9 @@ impl FirecrackerRuntime {
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         let tap_pool = Self::build_tap_pool(&config);
         let pre_restored_fsm = Self::build_pre_restored_fsm(&config);
+        let reaper_budget = Self::build_async_reaper_budget(&config);
+        let async_reaper =
+            AsyncVmReaper::new(mabox_core::fsm::node::DEFAULT_ASYNC_REAP_MAX_QUEUED_JOBS);
         Self {
             storage,
             upload_manager: None,
@@ -3093,6 +3353,10 @@ impl FirecrackerRuntime {
                 state_dir.join("shared-posix"),
                 "firecracker-node",
             ),
+            reaper_budget,
+            async_reaper,
+            #[cfg(test)]
+            reaper_host_mem_override: None,
         }
     }
 
@@ -3124,6 +3388,9 @@ impl FirecrackerRuntime {
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         let tap_pool = Self::build_tap_pool(&config);
         let pre_restored_fsm = Self::build_pre_restored_fsm(&config);
+        let reaper_budget = Self::build_async_reaper_budget(&config);
+        let async_reaper =
+            AsyncVmReaper::new(mabox_core::fsm::node::DEFAULT_ASYNC_REAP_MAX_QUEUED_JOBS);
         Self {
             storage,
             upload_manager,
@@ -3151,6 +3418,10 @@ impl FirecrackerRuntime {
                 state_dir.join("shared-posix"),
                 "firecracker-node",
             ),
+            reaper_budget,
+            async_reaper,
+            #[cfg(test)]
+            reaper_host_mem_override: None,
         }
     }
 
@@ -3203,6 +3474,9 @@ impl FirecrackerRuntime {
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         let state_dir = config.state_dir.clone();
         let pre_restored_fsm = Self::build_pre_restored_fsm(&config);
+        let reaper_budget = Self::build_async_reaper_budget(&config);
+        let async_reaper =
+            AsyncVmReaper::new(mabox_core::fsm::node::DEFAULT_ASYNC_REAP_MAX_QUEUED_JOBS);
         Self {
             storage,
             upload_manager,
@@ -3230,7 +3504,117 @@ impl FirecrackerRuntime {
                 state_dir.join("shared-posix"),
                 "firecracker-node",
             ),
+            reaper_budget,
+            async_reaper,
+            #[cfg(test)]
+            reaper_host_mem_override: None,
         }
+    }
+
+    fn build_async_reaper_budget(
+        config: &FirecrackerRuntimeConfig,
+    ) -> mabox_core::fsm::node::AsyncReaperBudgetFsm {
+        if !config.async_evict_reap {
+            return mabox_core::fsm::node::AsyncReaperBudgetFsm::new(
+                mabox_core::fsm::node::AsyncReaperConfig::disabled(),
+            );
+        }
+        let pressure_threshold_pct = if config.overcommit.balloon_reclaim_threshold_pct != 0 {
+            config.overcommit.balloon_reclaim_threshold_pct
+        } else {
+            mabox_core::fsm::node::DEFAULT_ASYNC_REAP_PRESSURE_PCT
+        };
+        let hard_memory_threshold_pct = if config.overcommit.max_host_memory_utilization_pct != 0 {
+            config
+                .overcommit
+                .max_host_memory_utilization_pct
+                .max(pressure_threshold_pct)
+        } else {
+            mabox_core::fsm::node::DEFAULT_ASYNC_REAP_HARD_MEM_PCT.max(pressure_threshold_pct)
+        };
+        mabox_core::fsm::node::AsyncReaperBudgetFsm::new(mabox_core::fsm::node::AsyncReaperConfig {
+            max_queued_jobs: mabox_core::fsm::node::DEFAULT_ASYNC_REAP_MAX_QUEUED_JOBS,
+            max_reaping_ram_bytes: mabox_core::fsm::node::DEFAULT_ASYNC_REAP_MAX_RAM_BYTES,
+            pressure_threshold_pct,
+            hard_memory_threshold_pct,
+        })
+    }
+
+    #[allow(clippy::unused_self)]
+    fn async_reaper_host_memory_sample(&self) -> (u8, u64, u64) {
+        #[cfg(test)]
+        if let Some(sample) = self.reaper_host_mem_override {
+            return sample;
+        }
+        host_memory_info_to_reaper_sample(detect_host_memory().as_ref())
+    }
+
+    fn handle_async_reap_completion(&mut self, completion: AsyncReapCompletion) {
+        if let Some((att, tombstone_dir)) = completion.deferred_tap_teardown {
+            tap_network::teardown_tap_network(
+                &mut self.tap_allocator,
+                &self.config.tap_network,
+                &att,
+                &tombstone_dir,
+            );
+            let _ = remove_dir_all_if_exists(&tombstone_dir);
+        }
+        let _ = self
+            .reaper_budget
+            .record_completed(completion.runtime_generation);
+    }
+
+    fn drain_completed_reaps(&mut self) {
+        let completed = self.async_reaper.drain_completed();
+        for item in completed {
+            self.handle_async_reap_completion(item);
+        }
+    }
+
+    fn shutdown_async_reaper(&mut self) {
+        let remaining = self.async_reaper.shutdown();
+        for item in remaining {
+            self.handle_async_reap_completion(item);
+        }
+    }
+
+    /// Drains completed background reaping jobs and returns current accounting
+    /// counters for the bounded asynchronous VM reaper (`Issue #350`).
+    #[must_use]
+    pub fn async_reaper_stats(&mut self) -> AsyncReaperStats {
+        self.drain_completed_reaps();
+        AsyncReaperStats {
+            queued: self.reaper_budget.queued_count(),
+            accounted_reaping_bytes: self.reaper_budget.accounted_reaping_bytes(),
+            enqueued_total: self.reaper_budget.enqueued_total(),
+            completed_total: self.reaper_budget.completed_total(),
+            sync_fallbacks_total: self.reaper_budget.sync_fallbacks_total(),
+        }
+    }
+
+    /// Blocks until all queued/in-flight asynchronous reaping jobs finish
+    /// (bounded by a 10-second per-job safeguard so teardown never deadlocks).
+    pub fn wait_for_async_reaper_idle(&mut self) {
+        while self.reaper_budget.queued_count() != 0 {
+            let Some(item) = self
+                .async_reaper
+                .recv_completion_timeout(Duration::from_secs(10))
+            else {
+                break;
+            };
+            self.handle_async_reap_completion(item);
+        }
+    }
+
+    #[cfg(test)]
+    fn set_reaper_host_mem_override(&mut self, sample: Option<(u8, u64, u64)>) {
+        self.reaper_host_mem_override = sample;
+    }
+
+    #[cfg(test)]
+    fn set_reaper_budget_config(&mut self, cfg: mabox_core::fsm::node::AsyncReaperConfig) {
+        self.wait_for_async_reaper_idle();
+        self.reaper_budget = mabox_core::fsm::node::AsyncReaperBudgetFsm::new(cfg);
     }
 
     fn build_pre_restored_fsm(
@@ -6659,9 +7043,33 @@ impl FirecrackerRuntime {
         crate::engine_kit::trigger_cgroup_v2_memory_reclaim(cgroup_dir, reclaim_bytes)
     }
 
+    #[cfg(test)]
     fn attach_firecracker_cgroup(
         &self,
         id: &SandboxId,
+        pid: u32,
+        guest_memory_mib: u32,
+        cpu_burst: Option<&mabox_core::fsm::node::ResolvedCpuBurst>,
+    ) -> Option<PathBuf> {
+        self.attach_firecracker_cgroup_with_label(id.as_str(), pid, guest_memory_mib, cpu_burst)
+    }
+
+    fn attach_firecracker_cgroup_for_gen(
+        &self,
+        id: &SandboxId,
+        runtime_generation: u64,
+        pid: u32,
+        guest_memory_mib: u32,
+        cpu_burst: Option<&mabox_core::fsm::node::ResolvedCpuBurst>,
+    ) -> Option<PathBuf> {
+        let label =
+            mabox_core::fsm::node::format_generation_cgroup_name(id.as_str(), runtime_generation);
+        self.attach_firecracker_cgroup_with_label(&label, pid, guest_memory_mib, cpu_burst)
+    }
+
+    fn attach_firecracker_cgroup_with_label(
+        &self,
+        cgroup_label: &str,
         pid: u32,
         guest_memory_mib: u32,
         cpu_burst: Option<&mabox_core::fsm::node::ResolvedCpuBurst>,
@@ -6739,7 +7147,7 @@ impl FirecrackerRuntime {
         if let Some(partition) = &self.config.surplus_partition {
             return crate::engine_kit::attach_pid_to_surplus_cgroup_v2(
                 &cgroup_root,
-                id.as_str(),
+                cgroup_label,
                 pid,
                 partition,
                 u64::from(guest_memory_mib),
@@ -6747,7 +7155,7 @@ impl FirecrackerRuntime {
             )
             .ok();
         }
-        crate::engine_kit::attach_pid_to_sandbox_cgroup_v2(&cgroup_root, id.as_str(), pid, &limits)
+        crate::engine_kit::attach_pid_to_sandbox_cgroup_v2(&cgroup_root, cgroup_label, pid, &limits)
             .ok()
     }
 
@@ -6756,6 +7164,7 @@ impl FirecrackerRuntime {
     /// `cgroup v2` `memory.reclaim` on active microVMs when host physical memory
     /// crosses the soft reclaim threshold. Returns the number of microVMs reclaimed.
     pub fn reclaim_memory_under_pressure(&mut self) -> usize {
+        self.drain_completed_reaps();
         let mut reclaimed = self.evict_pre_restored_pool_under_pressure();
         for (id, record) in &mut self.sandboxes {
             let mut did_reclaim = false;
@@ -6872,6 +7281,7 @@ impl FirecrackerRuntime {
             lease_ttl: None,
             renewal_window: Duration::from_secs(30),
         };
+        let runtime_generation = self.reaper_budget.allocate_generation();
         self.sandboxes.insert(
             id,
             FirecrackerRecord {
@@ -6909,6 +7319,7 @@ impl FirecrackerRuntime {
                 pre_restored_slot_dir: None,
                 pre_restored_owner_id: None,
                 last_fallback_reclaim: None,
+                runtime_generation,
             },
         );
     }
@@ -7739,8 +8150,14 @@ impl FirecrackerRuntime {
             spec.vcpu_count,
             settings.pin_physical_cores && !resolved_cpu.is_burstable(),
         );
-        let cgroup_dir =
-            self.attach_firecracker_cgroup(id, child.id(), spec.memory_mib, Some(&resolved_cpu));
+        let runtime_generation = self.reaper_budget.allocate_generation();
+        let cgroup_dir = self.attach_firecracker_cgroup_for_gen(
+            id,
+            runtime_generation,
+            child.id(),
+            spec.memory_mib,
+            Some(&resolved_cpu),
+        );
         let fc_nic = tap_attachment
             .as_ref()
             .map(|att| att.to_firecracker_interface(&self.config.tap_network));
@@ -7874,6 +8291,7 @@ impl FirecrackerRuntime {
             pre_restored_slot_dir: None,
             pre_restored_owner_id: None,
             last_fallback_reclaim: None,
+            runtime_generation,
         };
         let _ = self.write_reattach_manifest(id, &record);
         self.evicted_paused.remove(id);
@@ -8012,6 +8430,7 @@ impl FirecrackerRuntime {
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), FirecrackerRuntimeError> {
+        self.drain_completed_reaps();
         validate_path_component(id.as_str())?;
         if self.sandboxes.contains_key(id) {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
@@ -8165,6 +8584,57 @@ impl FirecrackerRuntime {
         )
     }
 
+    fn sweep_reaping_tombstones_dir(&self, reaping_dir: &Path) -> u32 {
+        let mut cleaned = 0_u32;
+        let sandboxes_root = self.config.state_dir.join("sandboxes");
+        let Ok(tombstones) = fs::read_dir(reaping_dir) else {
+            return 0;
+        };
+        for tombstone_entry in tombstones.flatten() {
+            let tombstone_dir = tombstone_entry.path();
+            if !tombstone_dir.is_dir() {
+                continue;
+            }
+            let tombstone_name = tombstone_entry.file_name().to_string_lossy().into_owned();
+            let manifest_path = tombstone_dir.join(REATTACH_MANIFEST_FILENAME);
+            let parsed_manifest = fs::read_to_string(&manifest_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<ReattachManifest>(&raw).ok());
+            let pid_path = tombstone_dir.join("firecracker.pid");
+            let pid = fs::read_to_string(&pid_path)
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .or_else(|| parsed_manifest.as_ref().map(|m| m.pid));
+            if let Some(pid) = pid.filter(|pid| process_is_firecracker(*pid)) {
+                terminate_process(pid);
+                cleaned = cleaned.saturating_add(1);
+            }
+            tap_network::cleanup_orphaned_tap_in_dir(
+                &tombstone_dir,
+                self.config.tap_network.backend,
+            );
+            if let Some(manifest) = parsed_manifest.as_ref() {
+                if let Some(cg) = manifest.cgroup_dir.as_deref() {
+                    crate::engine_kit::remove_sandbox_cgroup_v2(cg);
+                }
+                // Only unlink external memory files outside `<state_dir>/sandboxes/`
+                // so a stale tombstone manifest can NEVER clobber a reattached newer
+                // generation occupying the canonical sandbox directory.
+                if manifest.owns_memory_file
+                    && let Some(mem) = manifest.memory_file.as_deref()
+                    && !mem.starts_with(&sandboxes_root)
+                {
+                    let _ = remove_file_if_exists(mem);
+                }
+            }
+            let _ = self
+                .storage
+                .unpin_owner(&format!("reaping-{tombstone_name}"));
+            let _ = remove_dir_all_if_exists(&tombstone_dir);
+        }
+        cleaned
+    }
+
     /// Terminates orphaned Firecracker processes and reclaims orphaned host
     /// network slots while preserving every sandbox in `skip_sandboxes`, every
     /// TAP slot in `extra_preserve_slots` (collected across all worker shards),
@@ -8190,6 +8660,10 @@ impl FirecrackerRuntime {
                 continue;
             }
             let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if dir_name == mabox_core::fsm::node::REAPING_TOMBSTONE_SUBDIR {
+                cleaned = cleaned.saturating_add(self.sweep_reaping_tombstones_dir(&sandbox_dir));
+                continue;
+            }
             if skip_sandboxes.contains(&dir_name) {
                 continue;
             }
@@ -8294,7 +8768,8 @@ impl FirecrackerRuntime {
                     continue;
                 }
                 let dir_name = entry.file_name().to_string_lossy().into_owned();
-                if active_ids.contains(&dir_name)
+                if dir_name == mabox_core::fsm::node::REAPING_TOMBSTONE_SUBDIR
+                    || active_ids.contains(&dir_name)
                     || self.sandboxes.keys().any(|id| id.as_str() == dir_name)
                 {
                     continue;
@@ -8432,7 +8907,8 @@ impl FirecrackerRuntime {
                 continue;
             }
             let dir_name = entry.file_name().to_string_lossy().into_owned();
-            if !predicate(&dir_name) {
+            if dir_name == mabox_core::fsm::node::REAPING_TOMBSTONE_SUBDIR || !predicate(&dir_name)
+            {
                 continue;
             }
             let raw = match fs::read_to_string(&manifest_path) {
@@ -8585,6 +9061,7 @@ impl FirecrackerRuntime {
                     );
                 }
             }
+            let runtime_generation = self.reaper_budget.allocate_generation();
             let record = FirecrackerRecord {
                 process: FirecrackerProcess::Reattached { pid: manifest.pid },
                 session,
@@ -8620,6 +9097,7 @@ impl FirecrackerRuntime {
                 pre_restored_slot_dir: None,
                 pre_restored_owner_id: None,
                 last_fallback_reclaim: None,
+                runtime_generation,
             };
             let _ = self.write_reattach_manifest(&id, &record);
             self.sandboxes.insert(id.clone(), record);
@@ -8775,15 +9253,14 @@ impl FirecrackerRuntime {
         }
     }
 
-    fn evict_paused_sandbox(
+    #[allow(clippy::too_many_lines)]
+    fn reap_sandbox_record_sync(
         &mut self,
         id: &SandboxId,
+        mut record: FirecrackerRecord,
         checkpoint: &CheckpointRef,
-    ) -> Result<(), FirecrackerRuntimeError> {
-        let mut record = self
-            .sandboxes
-            .remove(id)
-            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+    ) {
+        let started_at = Instant::now();
         let _ = record.process.terminate();
         if let Some(cg) = record.cgroup_dir.take() {
             crate::engine_kit::remove_sandbox_cgroup_v2(&cg);
@@ -8842,6 +9319,193 @@ impl FirecrackerRuntime {
         let _ = remove_file_if_exists(&record.pid_path);
         self.cleanup_writable_rootfs(&record.writable_rootfs);
         let _ = remove_dir_all_if_exists(&sandbox_dir);
+        self.evicted_paused.insert(
+            id.clone(),
+            EvictedPausedRecord {
+                checkpoint: checkpoint.clone(),
+                spec: record.spec,
+                policy: record.policy,
+            },
+        );
+        emit_checkpoint_timing(
+            id.as_str(),
+            checkpoint.id.as_str(),
+            "evict_on_pause_sync",
+            started_at.elapsed(),
+        );
+    }
+
+    #[allow(clippy::too_many_lines, clippy::used_underscore_binding)]
+    fn evict_paused_sandbox(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        self.drain_completed_reaps();
+        let mut record = self
+            .sandboxes
+            .remove(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        let runtime_generation = if record.runtime_generation != 0 {
+            record.runtime_generation
+        } else {
+            self.reaper_budget.allocate_generation()
+        };
+        let rss_bytes = estimate_record_rss_bytes(&record);
+        let (host_used_pct, host_used_bytes, host_total_bytes) =
+            self.async_reaper_host_memory_sample();
+        let decision = self.reaper_budget.evaluate_admission(
+            rss_bytes,
+            host_used_pct,
+            host_used_bytes,
+            host_total_bytes,
+        );
+        if decision != mabox_core::fsm::node::ReapAdmissionDecision::EnqueueAsync {
+            self.reaper_budget.record_sync_fallback();
+            self.reap_sandbox_record_sync(id, record, checkpoint);
+            return Ok(());
+        }
+
+        let started_at = Instant::now();
+        let sandbox_dir = self.sandbox_dir(id);
+        let reaping_root = self
+            .config
+            .state_dir
+            .join("sandboxes")
+            .join(mabox_core::fsm::node::REAPING_TOMBSTONE_SUBDIR);
+        let tombstone_dir = reaping_root.join(
+            mabox_core::fsm::node::format_reaping_tombstone_name(id.as_str(), runtime_generation),
+        );
+        let pin_owner =
+            mabox_core::fsm::node::format_reaping_pin_owner(id.as_str(), runtime_generation);
+
+        let Ok(pin_renamed) = self.storage.rename_pin_owner(id.as_str(), &pin_owner) else {
+            self.reaper_budget.record_sync_fallback();
+            self.reap_sandbox_record_sync(id, record, checkpoint);
+            return Ok(());
+        };
+
+        let dir_relocated = fs::create_dir_all(&reaping_root).and_then(|()| {
+            if sandbox_dir.exists() {
+                fs::rename(&sandbox_dir, &tombstone_dir)
+            } else {
+                fs::create_dir_all(&tombstone_dir)
+            }
+        });
+        if dir_relocated.is_err() {
+            if pin_renamed {
+                let _ = self.storage.rename_pin_owner(&pin_owner, id.as_str());
+            }
+            self.reaper_budget.record_sync_fallback();
+            self.reap_sandbox_record_sync(id, record, checkpoint);
+            return Ok(());
+        }
+
+        // Vacate `<storage>/writable/<id>/` immediately via O(1) rename into the
+        // tombstone directory (or synchronous cleanup on EXDEV), while deferring
+        // ublk `/dev/ublkb*` release until after `process.terminate()`.
+        let mut cow_device_path = None;
+        if record.writable_rootfs.starts_with("/dev/") {
+            cow_device_path = Some(record.writable_rootfs.clone());
+        } else if !record.writable_rootfs.as_os_str().is_empty() {
+            let relocated_rootfs = tombstone_dir.join("writable-rootfs.ext4");
+            if fs::rename(&record.writable_rootfs, &relocated_rootfs).is_ok() {
+                let writable_root = self.storage.root().join("writable");
+                if let Some(parent) = record.writable_rootfs.parent()
+                    && parent != writable_root
+                    && parent.starts_with(&writable_root)
+                {
+                    let _ = fs::remove_dir(parent);
+                }
+            } else {
+                self.cleanup_writable_rootfs(&record.writable_rootfs);
+            }
+        }
+
+        // Shut down any co-located SharedPosix VFS bridge synchronously so its
+        // `sandbox_id`-keyed refcount release cannot race with an immediate Gen G+1 resume.
+        if let Some(mut bridge) = record.vfs_bridge.take() {
+            bridge.shutdown();
+        }
+        self.shared_posix_volumes.release_sandbox(id.as_str());
+
+        // Redirect socket/overlay cleanup paths inside handles to the relocated
+        // tombstone directory so Gen G teardown NEVER unlinks Gen G+1 live files.
+        if let Some(proxy) = record.egress_proxy.as_mut()
+            && let Some(old_sock) = proxy.unix_socket_path().map(Path::to_path_buf)
+            && let Some(new_sock) =
+                relocate_path_into_tombstone(&old_sock, &sandbox_dir, &tombstone_dir)
+        {
+            proxy.relocate_unix_socket_path(new_sock);
+        }
+        if let Some(uffd) = record.uffd_server.as_mut()
+            && let Some(new_sock) =
+                relocate_path_into_tombstone(uffd.socket_path(), &sandbox_dir, &tombstone_dir)
+        {
+            uffd.relocate_socket_path(new_sock);
+        }
+        if let Some(ublk) = record.ublk_rootfs.as_ref() {
+            ublk.device.detach_overlay_cleanup();
+        }
+        let external_memory_file = if record.owns_memory_file {
+            record
+                .memory_file
+                .take()
+                .filter(|mem| !mem.starts_with(&sandbox_dir))
+        } else {
+            None
+        };
+
+        let job = Box::new(AsyncReapJob {
+            sandbox_id: id.as_str().to_owned(),
+            runtime_generation,
+            process: record.process,
+            cgroup_dir: record.cgroup_dir.take(),
+            ublk_rootfs: record.ublk_rootfs.take(),
+            uffd_server: record.uffd_server.take(),
+            lazy_memory_view: record.lazy_memory_view.take(),
+            egress_proxy: record.egress_proxy.take(),
+            tap_attachment: record.tap_attachment.take(),
+            tap_pool: self.tap_pool.clone(),
+            lazy_memory_provider: record.lazy_memory_provider.take(),
+            lazy_memory_lease: record.lazy_memory_lease.take(),
+            _memory_sharing_guard: record._memory_sharing_guard.take(),
+            _cpu_pin_lease: record.cpu_pin_lease.take(),
+            _vfs_pmem_slab: record.vfs_pmem_slab.take(),
+            storage: self.storage.clone(),
+            pin_owner,
+            tombstone_dir,
+            cow_device_path,
+            external_memory_file,
+        });
+
+        if self
+            .reaper_budget
+            .record_enqueued(runtime_generation, rss_bytes)
+            .is_ok()
+        {
+            match self.async_reaper.try_enqueue(job) {
+                Ok(()) => {
+                    emit_checkpoint_timing(
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        "evict_on_pause_async_handoff",
+                        started_at.elapsed(),
+                    );
+                }
+                Err(rejected_job) => {
+                    let _ = self.reaper_budget.record_completed(runtime_generation);
+                    self.reaper_budget.record_sync_fallback();
+                    let completion = execute_async_reap_job(*rejected_job);
+                    self.handle_async_reap_completion(completion);
+                }
+            }
+        } else {
+            self.reaper_budget.record_sync_fallback();
+            let completion = execute_async_reap_job(*job);
+            self.handle_async_reap_completion(completion);
+        }
+
         self.evicted_paused.insert(
             id.clone(),
             EvictedPausedRecord {
@@ -9364,6 +10028,9 @@ impl Drop for FirecrackerRuntime {
             let _ = self.destroy(&id);
         }
         self.sandboxes.clear();
+        // Join the bounded background reaper thread and drain any deferred TAP
+        // teardowns so zero threads, processes, or tombstones outlive the runtime.
+        self.shutdown_async_reaper();
     }
 }
 
@@ -9381,6 +10048,7 @@ impl RuntimeControl for FirecrackerRuntime {
         spec: &SandboxSpec,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
+        self.drain_completed_reaps();
         validate_path_component(id.as_str())?;
         if self.sandboxes.contains_key(id) || self.evicted_paused.contains_key(id) {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
@@ -10464,6 +11132,7 @@ impl RuntimeControl for FirecrackerRuntime {
 
     #[allow(clippy::too_many_lines)]
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        self.drain_completed_reaps();
         // Check `self.sandboxes` FIRST so a live Firecracker VM is NEVER leaked
         // behind a stale ghost record in `self.evicted_paused`.
         if !self.sandboxes.contains_key(id) {
@@ -11383,8 +12052,10 @@ impl FirecrackerRuntime {
         .ok();
         let cpu_pin_lease =
             self.pin_firecracker_child(id, child.id(), restore_vcpus, settings.pin_physical_cores);
-        let cgroup_dir = self.attach_firecracker_cgroup(
+        let runtime_generation = self.reaper_budget.allocate_generation();
+        let cgroup_dir = self.attach_firecracker_cgroup_for_gen(
             id,
+            runtime_generation,
             child.id(),
             restore_mem_mib,
             resolved_restore_cpu.as_ref(),
@@ -11493,6 +12164,7 @@ impl FirecrackerRuntime {
             cpu_pin_lease,
             cgroup_dir,
             vfs_pmem_slab: restored_vfs_pmem_slab,
+            runtime_generation,
         })
     }
 
@@ -11628,6 +12300,7 @@ impl FirecrackerRuntime {
             pre_restored_slot_dir,
             pre_restored_owner_id,
             last_fallback_reclaim: None,
+            runtime_generation: slot.runtime_generation,
         };
         let _ = self.write_reattach_manifest(id, &record);
         self.evicted_paused.remove(id);
@@ -16451,6 +17124,7 @@ mod tests {
                 pre_restored_slot_dir: None,
                 pre_restored_owner_id: None,
                 last_fallback_reclaim: None,
+                runtime_generation: 1,
             },
         );
 
@@ -16604,6 +17278,7 @@ mod tests {
                 pre_restored_slot_dir: None,
                 pre_restored_owner_id: None,
                 last_fallback_reclaim: None,
+                runtime_generation: 1,
             },
         );
 
@@ -16615,10 +17290,18 @@ mod tests {
         assert!(runtime.evicted_paused.contains_key(&id));
         snapshot_server.join().expect("snapshot server should exit");
 
-        assert!(!super::process_alive(initial_pid));
+        // Canonical sandbox directory and writable rootfs are vacated IMMEDIATELY
+        // by O(1) rename into `.reaping/` before background reaping completes.
         assert!(!writable.path.exists());
         assert!(!writable_parent.exists());
         assert!(!sandbox_dir.exists());
+        runtime.wait_for_async_reaper_idle();
+        let reaper_stats = runtime.async_reaper_stats();
+        assert_eq!(reaper_stats.enqueued_total, 1);
+        assert_eq!(reaper_stats.completed_total, 1);
+        assert_eq!(reaper_stats.queued, 0);
+        assert_eq!(reaper_stats.sync_fallbacks_total, 0);
+        assert!(!super::process_alive(initial_pid));
         assert!(
             runtime
                 .storage
@@ -17451,6 +18134,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 pre_restored_slot_dir: None,
                 pre_restored_owner_id: None,
                 last_fallback_reclaim: None,
+                runtime_generation: 1,
             },
         );
 
@@ -17634,6 +18318,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                     pre_restored_slot_dir: None,
                     pre_restored_owner_id: None,
                     last_fallback_reclaim: None,
+                    runtime_generation: 1,
                 },
             );
             // Drop `rt` without calling `destroy` or `prepare_for_upgrade`.
@@ -20807,6 +21492,7 @@ pub(crate) mod test_script_util {
                     pre_restored_slot_dir: None,
                     pre_restored_owner_id: None,
                     last_fallback_reclaim: None,
+                    runtime_generation: 1,
                 },
             )
         };
@@ -21482,6 +22168,7 @@ pub(crate) mod test_script_util {
                 pre_restored_slot_dir: None,
                 pre_restored_owner_id: None,
                 last_fallback_reclaim: None,
+                runtime_generation: 1,
             },
         );
         let cp = crate::CheckpointRef::new("cp-enospc").with_local_only(true);
@@ -22022,5 +22709,834 @@ pub(crate) mod test_script_util {
             .expect("partial memory falls back to disk-only");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_reaper_helpers_budget_and_tombstone_relocation_issue_350() {
+        use std::path::{Path, PathBuf};
+
+        let sb_dir = PathBuf::from("/tmp/mabox/sandboxes/sb-1");
+        let tomb_dir = PathBuf::from("/tmp/mabox/sandboxes/.reaping/sb-1-g4");
+        assert_eq!(
+            crate::relocate_path_into_tombstone(&sb_dir.join("uffd.sock"), &sb_dir, &tomb_dir),
+            Some(tomb_dir.join("uffd.sock"))
+        );
+        assert_eq!(
+            crate::relocate_path_into_tombstone(
+                Path::new("/var/tmp/external.mem"),
+                &sb_dir,
+                &tomb_dir
+            ),
+            None
+        );
+
+        assert_eq!(crate::parse_proc_statm_rss_bytes("100 0 10 0 0 0 0"), None);
+        assert_eq!(
+            crate::parse_proc_statm_rss_bytes("100 256 10 0 0 0 0"),
+            Some(256 * 4096)
+        );
+        assert_eq!(crate::parse_proc_statm_rss_bytes("bad"), None);
+
+        assert_eq!(crate::host_memory_info_to_reaper_sample(None), (0, 0, 0));
+        let host_info = crate::HostMemoryInfo {
+            total_mib: 16_384,
+            available_mib: 4_096,
+            zram: None,
+        };
+        assert_eq!(
+            crate::host_memory_info_to_reaper_sample(Some(&host_info)),
+            (75, 12_288 * 1024 * 1024, 16_384 * 1024 * 1024)
+        );
+
+        let mut cfg_disabled =
+            crate::FirecrackerRuntimeConfig::new("/bin/true", "/vmlinux", "/tmp/mabox-dis");
+        cfg_disabled.async_evict_reap = false;
+        let disabled_fsm = crate::FirecrackerRuntime::build_async_reaper_budget(&cfg_disabled);
+        assert_eq!(
+            disabled_fsm.evaluate_admission(1024, 10, 100, 10_000),
+            mabox_core::fsm::node::ReapAdmissionDecision::FallbackSync(
+                mabox_core::fsm::node::SyncFallbackReason::Disabled
+            )
+        );
+
+        // Zero overcommit watermarks inherit defaults (75% pressure, 85% hard).
+        let cfg_default =
+            crate::FirecrackerRuntimeConfig::new("/bin/true", "/vmlinux", "/tmp/mabox-def");
+        let default_fsm = crate::FirecrackerRuntime::build_async_reaper_budget(&cfg_default);
+        assert_eq!(
+            default_fsm.evaluate_admission(1024, 74, 740, 10_000),
+            mabox_core::fsm::node::ReapAdmissionDecision::EnqueueAsync
+        );
+        assert_eq!(
+            default_fsm.evaluate_admission(1024, 75, 750, 10_000),
+            mabox_core::fsm::node::ReapAdmissionDecision::FallbackSync(
+                mabox_core::fsm::node::SyncFallbackReason::HostMemoryPressure
+            )
+        );
+        assert_eq!(
+            default_fsm.evaluate_admission(110, 74, 740, 1000),
+            mabox_core::fsm::node::ReapAdmissionDecision::FallbackSync(
+                mabox_core::fsm::node::SyncFallbackReason::ProjectedHardMemoryBreach
+            )
+        );
+
+        let mut cfg_overcommit =
+            crate::FirecrackerRuntimeConfig::new("/bin/true", "/vmlinux", "/tmp/mabox-oc");
+        cfg_overcommit.overcommit.balloon_reclaim_threshold_pct = 70;
+        cfg_overcommit.overcommit.max_host_memory_utilization_pct = 82;
+        let oc_fsm = crate::FirecrackerRuntime::build_async_reaper_budget(&cfg_overcommit);
+        assert_eq!(
+            oc_fsm.evaluate_admission(1024, 70, 700, 1000),
+            mabox_core::fsm::node::ReapAdmissionDecision::FallbackSync(
+                mabox_core::fsm::node::SyncFallbackReason::HostMemoryPressure
+            )
+        );
+        assert_eq!(
+            oc_fsm.evaluate_admission(120, 69, 690, 1000),
+            mabox_core::fsm::node::ReapAdmissionDecision::EnqueueAsync
+        );
+        assert_eq!(
+            oc_fsm.evaluate_admission(130, 69, 690, 1000),
+            mabox_core::fsm::node::ReapAdmissionDecision::FallbackSync(
+                mabox_core::fsm::node::SyncFallbackReason::ProjectedHardMemoryBreach
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn async_evict_reaper_generation_isolation_pressure_fallbacks_and_crash_sweep_issue_350() {
+        use std::collections::{BTreeMap, HashSet};
+        use std::fs;
+        use std::path::PathBuf;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let root = std::path::PathBuf::from("/tmp").join(format!(
+            "mb350-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+                % 1_000_000
+        ));
+        let state_dir = root.join("state");
+        let cgroup_root = root.join("cgroup");
+        fs::create_dir_all(&cgroup_root).expect("mkdir cgroup root");
+        let base_rootfs = root.join("base.ext4");
+        fs::write(&base_rootfs, b"base-rootfs-350").expect("write base");
+        let fake_fc = root.join("fake-fc-350.sh");
+        crate::test_script_util::write_executable_test_script(&fake_fc, "#!/bin/sh\nsleep 30\n");
+
+        let mut config = crate::FirecrackerRuntimeConfig::new(&fake_fc, "/vmlinux", &state_dir);
+        config.evict_on_pause = true;
+        config.async_evict_reap = true;
+        config.cgroup_v2_root = Some(cgroup_root.clone());
+        let mut rt = crate::FirecrackerRuntime::new(config);
+        rt.set_reaper_host_mem_override(Some((
+            20,
+            2 * 1024 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
+        )));
+
+        let base_blob = rt.storage.put_file(&base_rootfs).expect("put base");
+        let id = crate::SandboxId::new("sb-gen-iso").expect("id");
+
+        // 1. Verify generation-scoped cgroup leaf path isolation (`sb-<id>-g<gen>`).
+        let cg_g1 = rt
+            .attach_firecracker_cgroup_for_gen(&id, 1, std::process::id(), 256, None)
+            .expect("attach gen 1 cgroup");
+        let cg_g2 = rt
+            .attach_firecracker_cgroup_for_gen(&id, 2, std::process::id(), 256, None)
+            .expect("attach gen 2 cgroup");
+        assert_ne!(cg_g1, cg_g2);
+        assert!(cg_g1.ends_with("sb-sb-gen-iso-g1"));
+        assert!(cg_g2.ends_with("sb-sb-gen-iso-g2"));
+        // On non-cgroupfs tempdirs, `cgroup.procs` is a regular file so remove it
+        // to simulate cgroupfs `rmdir` semantics on the Gen 1 leaf.
+        let _ = fs::remove_file(cg_g1.join("cgroup.procs"));
+
+        // 2. Async reap Gen 1 while immediately recreating canonical Gen 2 artifacts
+        //    (directory, writable rootfs, UDS proxy socket, storage pin, cgroup).
+        let sb_dir = rt.sandbox_dir(&id);
+        fs::create_dir_all(&sb_dir).expect("mkdir sb_dir");
+        let writable = rt
+            .storage
+            .create_writable_layer(id.as_str(), &base_blob.digest)
+            .expect("writable");
+        let writable_parent = writable
+            .path
+            .parent()
+            .expect("writable parent")
+            .to_path_buf();
+        rt.storage
+            .pin(id.as_str(), &base_blob.digest)
+            .expect("pin gen 7");
+        let proxy_sock = sb_dir.join(format!("guest.vsock_{}", crate::GUEST_EGRESS_PROXY_PORT));
+        let egress_proxy = mabox_proxy::EgressProxyServer::spawn_unix(
+            &proxy_sock,
+            mabox_proxy::EgressProxyPolicy::default(),
+            None,
+        )
+        .expect("spawn uds proxy");
+        let ext_mem = root.join("external-gen1.mem");
+        fs::write(&ext_mem, b"ext-mem-gen1").expect("write external mem");
+        let child1 = std::process::Command::new(&fake_fc)
+            .spawn()
+            .expect("spawn child1");
+        let pid1 = child1.id();
+        let spec = crate::SandboxSpec {
+            image_ref: format!("cas://{}", base_blob.digest.as_str()),
+            vcpu_count: 1,
+            memory_mib: 128,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        rt.sandboxes.insert(
+            id.clone(),
+            crate::FirecrackerRecord {
+                process: crate::FirecrackerProcess::Spawned(child1),
+                session: mabox_firecracker::FirecrackerSession::new(
+                    sb_dir.join("firecracker.sock"),
+                ),
+                guest_agent: crate::GuestAgentClient::new(
+                    sb_dir.join("guest.vsock"),
+                    crate::GUEST_AGENT_PORT,
+                ),
+                socket_path: sb_dir.join("firecracker.sock"),
+                vsock_path: sb_dir.join("guest.vsock"),
+                base_layer: base_blob.digest.clone(),
+                writable_rootfs: writable.path.clone(),
+                ublk_rootfs: None,
+                memory_file: Some(ext_mem.clone()),
+                owns_memory_file: true,
+                uffd_server: None,
+                lazy_memory_view: None,
+                egress_proxy: Some(egress_proxy),
+                proxy_env: BTreeMap::new(),
+                balloon_enabled: false,
+                balloon_mib: 0,
+                huge_pages: None,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                _memory_sharing_guard: None,
+                pid_path: sb_dir.join("firecracker.pid"),
+                last_checkpoint: None,
+                spec: Some(spec.clone()),
+                policy: mabox_control::SandboxPolicy::default(),
+                tap_attachment: None,
+                cpu_pin_lease: None,
+                cgroup_dir: Some(cg_g1.clone()),
+                vfs_pmem_slab: None,
+                vfs_bridge: None,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::PausedFenced,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
+                runtime_generation: 7,
+            },
+        );
+        rt.evict_paused_sandbox(&id, &crate::CheckpointRef::new("cp-1"))
+            .expect("async evict gen 7");
+        // Generation 7 must be preserved verbatim (not replaced by auto-allocated gen 1).
+        assert!(
+            rt.reaper_budget.is_generation_reaping(7),
+            "explicit non-zero runtime_generation 7 must be tracked verbatim"
+        );
+        // Immediately recreate Gen 8 canonical paths BEFORE waiting for reaper!
+        assert!(
+            !sb_dir.exists(),
+            "canonical sandbox_dir must vacate immediately"
+        );
+        assert!(
+            !writable.path.exists(),
+            "canonical writable rootfs must vacate immediately"
+        );
+        assert!(
+            !writable_parent.exists(),
+            "empty canonical writable parent dir must vacate immediately"
+        );
+        fs::create_dir_all(&sb_dir).expect("recreate gen 8 sb_dir");
+        fs::write(&proxy_sock, b"gen2-live-proxy-sock").expect("write gen2 proxy sock");
+        let writable_g2 = rt
+            .storage
+            .create_writable_layer(id.as_str(), &base_blob.digest)
+            .expect("create gen2 writable");
+        rt.storage
+            .pin(id.as_str(), &base_blob.digest)
+            .expect("pin gen 8");
+
+        rt.wait_for_async_reaper_idle();
+        assert_eq!(
+            rt.reaper_budget.queued_count(),
+            0,
+            "wait_for_async_reaper_idle must drain in-flight jobs via recv_completion_timeout"
+        );
+        let st = rt.async_reaper_stats();
+        assert_eq!(st.enqueued_total, 1);
+        assert_eq!(st.completed_total, 1);
+        assert_eq!(st.queued, 0);
+        assert_eq!(st.accounted_reaping_bytes, 0);
+        assert!(!crate::process_alive(pid1), "gen 7 pid must be dead");
+        assert!(!ext_mem.exists(), "external gen 7 mem must be removed");
+        assert!(!cg_g1.exists(), "gen 7 cgroup must be removed");
+        assert!(
+            !state_dir
+                .join("sandboxes")
+                .join(mabox_core::fsm::node::REAPING_TOMBSTONE_SUBDIR)
+                .join("sb-gen-iso-g7")
+                .exists(),
+            "tombstone dir must be removed after reap"
+        );
+        assert!(
+            !rt.storage
+                .root()
+                .join("pins")
+                .join("reaping-sb-gen-iso-g7.json")
+                .exists(),
+            "reaping pin must be removed after reap"
+        );
+        // Gen 8 resources MUST be 100% intact!
+        assert_eq!(
+            fs::read(&proxy_sock).expect("gen2 proxy sock intact"),
+            b"gen2-live-proxy-sock"
+        );
+        assert!(
+            writable_g2.path.exists(),
+            "gen2 writable rootfs must survive"
+        );
+        assert!(cg_g2.exists(), "gen2 cgroup must survive");
+        assert!(
+            rt.storage
+                .root()
+                .join("pins")
+                .join("sb-gen-iso.json")
+                .exists(),
+            "gen2 pin must survive"
+        );
+
+        // 2b. Verify non-blocking `drain_completed_reaps()` drains completed jobs
+        //     without invoking `wait_for_async_reaper_idle()`.
+        let id_drain = crate::SandboxId::new("sb-drain-only").expect("id");
+        let drain_dir = rt.sandbox_dir(&id_drain);
+        fs::create_dir_all(&drain_dir).expect("mkdir drain_dir");
+        let child_drain = std::process::Command::new(&fake_fc)
+            .spawn()
+            .expect("spawn child drain");
+        let pid_drain = child_drain.id();
+        rt.sandboxes.insert(
+            id_drain.clone(),
+            crate::FirecrackerRecord {
+                process: crate::FirecrackerProcess::Spawned(child_drain),
+                session: mabox_firecracker::FirecrackerSession::new(
+                    drain_dir.join("firecracker.sock"),
+                ),
+                guest_agent: crate::GuestAgentClient::new(
+                    drain_dir.join("guest.vsock"),
+                    crate::GUEST_AGENT_PORT,
+                ),
+                socket_path: drain_dir.join("firecracker.sock"),
+                vsock_path: drain_dir.join("guest.vsock"),
+                base_layer: base_blob.digest.clone(),
+                writable_rootfs: PathBuf::new(),
+                ublk_rootfs: None,
+                memory_file: None,
+                owns_memory_file: false,
+                uffd_server: None,
+                lazy_memory_view: None,
+                egress_proxy: None,
+                proxy_env: BTreeMap::new(),
+                balloon_enabled: false,
+                balloon_mib: 0,
+                huge_pages: None,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                _memory_sharing_guard: None,
+                pid_path: drain_dir.join("firecracker.pid"),
+                last_checkpoint: None,
+                spec: Some(spec.clone()),
+                policy: mabox_control::SandboxPolicy::default(),
+                tap_attachment: None,
+                cpu_pin_lease: None,
+                cgroup_dir: None,
+                vfs_pmem_slab: None,
+                vfs_bridge: None,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::PausedFenced,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
+                runtime_generation: 8,
+            },
+        );
+        rt.evict_paused_sandbox(&id_drain, &crate::CheckpointRef::new("cp-drain"))
+            .expect("async evict drain test");
+        let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while rt.reaper_budget.queued_count() != 0 && std::time::Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            rt.drain_completed_reaps();
+        }
+        assert_eq!(
+            rt.reaper_budget.queued_count(),
+            0,
+            "non-blocking drain_completed_reaps must reconcile finished background jobs"
+        );
+        assert_eq!(rt.reaper_budget.enqueued_total(), 2);
+        assert_eq!(rt.reaper_budget.completed_total(), 2);
+        assert!(!crate::process_alive(pid_drain));
+
+        // 3. Fail-closed sync fallback under >= 75% host memory pressure.
+        rt.set_reaper_host_mem_override(Some((
+            75,
+            12 * 1024 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
+        )));
+        let id_press = crate::SandboxId::new("sb-pressure").expect("id");
+        let p_dir = rt.sandbox_dir(&id_press);
+        fs::create_dir_all(&p_dir).expect("mkdir pressure dir");
+        let child_p = std::process::Command::new(&fake_fc)
+            .spawn()
+            .expect("spawn child pressure");
+        let pid_p = child_p.id();
+        rt.sandboxes.insert(
+            id_press.clone(),
+            crate::FirecrackerRecord {
+                process: crate::FirecrackerProcess::Spawned(child_p),
+                session: mabox_firecracker::FirecrackerSession::new(p_dir.join("firecracker.sock")),
+                guest_agent: crate::GuestAgentClient::new(
+                    p_dir.join("guest.vsock"),
+                    crate::GUEST_AGENT_PORT,
+                ),
+                socket_path: p_dir.join("firecracker.sock"),
+                vsock_path: p_dir.join("guest.vsock"),
+                base_layer: base_blob.digest.clone(),
+                writable_rootfs: p_dir.join("rootfs.ext4"),
+                ublk_rootfs: None,
+                memory_file: None,
+                owns_memory_file: false,
+                uffd_server: None,
+                lazy_memory_view: None,
+                egress_proxy: None,
+                proxy_env: BTreeMap::new(),
+                balloon_enabled: false,
+                balloon_mib: 0,
+                huge_pages: None,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                _memory_sharing_guard: None,
+                pid_path: p_dir.join("firecracker.pid"),
+                last_checkpoint: None,
+                spec: Some(spec.clone()),
+                policy: mabox_control::SandboxPolicy::default(),
+                tap_attachment: None,
+                cpu_pin_lease: None,
+                cgroup_dir: None,
+                vfs_pmem_slab: None,
+                vfs_bridge: None,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::PausedFenced,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
+                runtime_generation: 0,
+            },
+        );
+        rt.evict_paused_sandbox(&id_press, &crate::CheckpointRef::new("cp-p"))
+            .expect("sync fallback under pressure");
+        assert!(
+            !crate::process_alive(pid_p),
+            "sync fallback must terminate process inline before returning"
+        );
+        let st_p = rt.async_reaper_stats();
+        assert_eq!(st_p.sync_fallbacks_total, 1);
+        assert_eq!(st_p.enqueued_total, 2);
+
+        // 4. Fail-closed sync fallback when reaping RAM cap is exceeded.
+        rt.set_reaper_host_mem_override(Some((10, 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)));
+        rt.set_reaper_budget_config(mabox_core::fsm::node::AsyncReaperConfig {
+            max_queued_jobs: 4,
+            max_reaping_ram_bytes: 1,
+            pressure_threshold_pct: 75,
+            hard_memory_threshold_pct: 85,
+        });
+        let id_cap = crate::SandboxId::new("sb-ram-cap").expect("id");
+        let c_dir = rt.sandbox_dir(&id_cap);
+        fs::create_dir_all(&c_dir).expect("mkdir cap dir");
+        let child_c = std::process::Command::new(&fake_fc)
+            .spawn()
+            .expect("spawn child cap");
+        let pid_c = child_c.id();
+        rt.sandboxes.insert(
+            id_cap.clone(),
+            crate::FirecrackerRecord {
+                process: crate::FirecrackerProcess::Spawned(child_c),
+                session: mabox_firecracker::FirecrackerSession::new(c_dir.join("firecracker.sock")),
+                guest_agent: crate::GuestAgentClient::new(
+                    c_dir.join("guest.vsock"),
+                    crate::GUEST_AGENT_PORT,
+                ),
+                socket_path: c_dir.join("firecracker.sock"),
+                vsock_path: c_dir.join("guest.vsock"),
+                base_layer: base_blob.digest.clone(),
+                writable_rootfs: c_dir.join("rootfs.ext4"),
+                ublk_rootfs: None,
+                memory_file: None,
+                owns_memory_file: false,
+                uffd_server: None,
+                lazy_memory_view: None,
+                egress_proxy: None,
+                proxy_env: BTreeMap::new(),
+                balloon_enabled: false,
+                balloon_mib: 0,
+                huge_pages: None,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                _memory_sharing_guard: None,
+                pid_path: c_dir.join("firecracker.pid"),
+                last_checkpoint: None,
+                spec: Some(spec),
+                policy: mabox_control::SandboxPolicy::default(),
+                tap_attachment: None,
+                cpu_pin_lease: None,
+                cgroup_dir: None,
+                vfs_pmem_slab: None,
+                vfs_bridge: None,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::PausedFenced,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
+                runtime_generation: 2,
+            },
+        );
+        rt.evict_paused_sandbox(&id_cap, &crate::CheckpointRef::new("cp-c"))
+            .expect("sync fallback on RAM cap");
+        assert!(!crate::process_alive(pid_c));
+        assert_eq!(rt.async_reaper_stats().sync_fallbacks_total, 1);
+
+        // 5. Crash-restart `.reaping/*` sweep cleans stale tombstones, cgroup, pin,
+        //    and ONLY owned external memory files WITHOUT clobbering a live generation.
+        let reaping_root = state_dir
+            .join("sandboxes")
+            .join(mabox_core::fsm::node::REAPING_TOMBSTONE_SUBDIR);
+        let tomb_dir = reaping_root.join("sb-crashed-g9");
+        fs::create_dir_all(&tomb_dir).expect("mkdir tombstone");
+        // Regular stray file inside `.reaping/` must be ignored (kills `delete !` on `is_dir()`).
+        fs::write(reaping_root.join(".sentinel"), b"keep").expect("write sentinel");
+
+        let live_g10_dir = state_dir.join("sandboxes").join("sb-crashed");
+        fs::create_dir_all(&live_g10_dir).expect("mkdir live gen10");
+        let live_g10_mem = live_g10_dir.join("restore.mem");
+        fs::write(&live_g10_mem, b"gen10-live-mem").expect("write gen10 mem");
+        let crashed_cg = cgroup_root.join("mabox.slice").join("sb-sb-crashed-g9");
+        fs::create_dir_all(&crashed_cg).expect("mkdir crashed cg");
+        let crashed_manifest = crate::ReattachManifest {
+            version: crate::REATTACH_MANIFEST_VERSION,
+            sandbox_id: "sb-crashed".to_owned(),
+            pid: 999_999,
+            socket_path: live_g10_dir.join("firecracker.sock"),
+            vsock_path: live_g10_dir.join("guest.vsock"),
+            base_layer_hex: base_blob.digest.as_str().to_owned(),
+            writable_rootfs: live_g10_dir.join("rootfs.ext4"),
+            memory_file: Some(live_g10_mem.clone()),
+            owns_memory_file: true,
+            uffd_active: false,
+            balloon_enabled: false,
+            balloon_mib: 0,
+            last_checkpoint: None,
+            policy: mabox_control::SandboxPolicy::default(),
+            tap_attachment: None,
+            egress_fenced: true,
+            cgroup_dir: Some(crashed_cg.clone()),
+            state: crate::SandboxStateWire::Paused,
+        };
+        fs::write(
+            tomb_dir.join(crate::REATTACH_MANIFEST_FILENAME),
+            serde_json::to_vec(&crashed_manifest).expect("manifest json"),
+        )
+        .expect("write tombstone manifest");
+        rt.storage
+            .pin("reaping-sb-crashed-g9", &base_blob.digest)
+            .expect("pin crashed tombstone");
+
+        // Second tombstone with owned external memory file (MUST be deleted) and
+        // third tombstone with non-owned external memory file (MUST survive).
+        let tomb_ext_owned = reaping_root.join("sb-ext-owned-g1");
+        fs::create_dir_all(&tomb_ext_owned).expect("mkdir ext owned");
+        let ext_owned_mem = root.join("tomb-ext-owned.mem");
+        fs::write(&ext_owned_mem, b"delete-me").expect("write ext owned");
+        let mut ext_owned_manifest = crashed_manifest.clone();
+        ext_owned_manifest.sandbox_id = "sb-ext-owned".to_owned();
+        ext_owned_manifest.memory_file = Some(ext_owned_mem.clone());
+        ext_owned_manifest.owns_memory_file = true;
+        ext_owned_manifest.cgroup_dir = None;
+        fs::write(
+            tomb_ext_owned.join(crate::REATTACH_MANIFEST_FILENAME),
+            serde_json::to_vec(&ext_owned_manifest).expect("ext owned json"),
+        )
+        .expect("write ext owned manifest");
+
+        let tomb_ext_shared = reaping_root.join("sb-ext-shared-g1");
+        fs::create_dir_all(&tomb_ext_shared).expect("mkdir ext shared");
+        let ext_shared_mem = root.join("tomb-ext-shared.mem");
+        fs::write(&ext_shared_mem, b"preserve-shared-cas").expect("write ext shared");
+        let mut ext_shared_manifest = ext_owned_manifest;
+        ext_shared_manifest.sandbox_id = "sb-ext-shared".to_owned();
+        ext_shared_manifest.memory_file = Some(ext_shared_mem.clone());
+        ext_shared_manifest.owns_memory_file = false;
+        fs::write(
+            tomb_ext_shared.join(crate::REATTACH_MANIFEST_FILENAME),
+            serde_json::to_vec(&ext_shared_manifest).expect("ext shared json"),
+        )
+        .expect("write ext shared manifest");
+
+        // Periodic stale-orphan GC must skip `.reaping` (even though `.reaping` is
+        // never listed in `active`) while keeping active `sb-crashed` Gen 10 intact.
+        let mut active = HashSet::new();
+        active.insert("sb-crashed".to_owned());
+        active.insert("sb-gen-iso".to_owned());
+        let _ = rt
+            .reclaim_stale_orphan_sandbox_dirs(&active, Duration::ZERO)
+            .expect("reclaim stale orphans");
+        assert!(tomb_dir.exists(), "periodic GC must skip .reaping");
+
+        // Startup orphan sweep MUST clean `.reaping/*` while preserving live gen 10 & shared mem!
+        let cleaned = rt
+            .cleanup_orphaned_processes_skipping_with_slots(
+                &active,
+                &std::collections::BTreeSet::new(),
+            )
+            .expect("startup sweep");
+        assert_eq!(cleaned, 0);
+        assert!(
+            !tomb_dir.exists(),
+            "startup sweep must remove tombstone dir"
+        );
+        assert!(
+            !tomb_ext_owned.exists() && !tomb_ext_shared.exists(),
+            "startup sweep must remove all tombstone dirs"
+        );
+        assert!(
+            !ext_owned_mem.exists(),
+            "startup sweep must delete owned external memory file"
+        );
+        assert_eq!(
+            fs::read(&ext_shared_mem).expect("shared non-owned memory file must survive"),
+            b"preserve-shared-cas"
+        );
+        assert!(
+            !crashed_cg.exists(),
+            "startup sweep must remove tombstone cgroup"
+        );
+        assert!(
+            !rt.storage
+                .root()
+                .join("pins")
+                .join("reaping-sb-crashed-g9.json")
+                .exists(),
+            "startup sweep must unpin reaping-sb-crashed-g9"
+        );
+        assert_eq!(
+            fs::read(&live_g10_mem).expect("gen10 live mem must survive tombstone sweep"),
+            b"gen10-live-mem"
+        );
+
+        // 6. Verify `Debug` formatting, `runtime_generation == 0` auto-allocation,
+        //    canonical `restore.mem` preservation, and `Drop` joining active async reap.
+        assert!(format!("{rt:?}").contains("AsyncVmReaper"));
+        assert_eq!(
+            rt.async_reaper_host_memory_sample(),
+            (10, 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
+        );
+        rt.set_reaper_budget_config(mabox_core::fsm::node::AsyncReaperConfig::default());
+        let id_drop = crate::SandboxId::new("sb-drop-join").expect("id");
+        let drop_dir = rt.sandbox_dir(&id_drop);
+        fs::create_dir_all(&drop_dir).expect("mkdir drop_dir");
+        let drop_restore_mem = drop_dir.join("restore.mem");
+        fs::write(&drop_restore_mem, b"gen1-restore-mem").expect("write gen1 restore.mem");
+        let child_drop = std::process::Command::new(&fake_fc)
+            .spawn()
+            .expect("spawn child drop");
+        let pid_drop = child_drop.id();
+        let drop_spec = crate::SandboxSpec {
+            image_ref: format!("cas://{}", base_blob.digest.as_str()),
+            vcpu_count: 1,
+            memory_mib: 64,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let drop_record = crate::FirecrackerRecord {
+            process: crate::FirecrackerProcess::Spawned(child_drop),
+            session: mabox_firecracker::FirecrackerSession::new(drop_dir.join("firecracker.sock")),
+            guest_agent: crate::GuestAgentClient::new(
+                drop_dir.join("guest.vsock"),
+                crate::GUEST_AGENT_PORT,
+            ),
+            socket_path: drop_dir.join("firecracker.sock"),
+            vsock_path: drop_dir.join("guest.vsock"),
+            base_layer: base_blob.digest,
+            writable_rootfs: PathBuf::new(),
+            ublk_rootfs: None,
+            memory_file: Some(drop_restore_mem.clone()),
+            owns_memory_file: true,
+            uffd_server: None,
+            lazy_memory_view: None,
+            egress_proxy: None,
+            proxy_env: BTreeMap::new(),
+            balloon_enabled: false,
+            balloon_mib: 0,
+            huge_pages: None,
+            lazy_memory_provider: None,
+            lazy_memory_lease: None,
+            _memory_sharing_guard: None,
+            pid_path: drop_dir.join("firecracker.pid"),
+            last_checkpoint: None,
+            spec: Some(drop_spec),
+            policy: mabox_control::SandboxPolicy::default(),
+            tap_attachment: None,
+            cpu_pin_lease: None,
+            cgroup_dir: None,
+            vfs_pmem_slab: None,
+            vfs_bridge: None,
+            lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::PausedFenced,
+            admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+            pre_restored_slot_dir: None,
+            pre_restored_owner_id: None,
+            last_fallback_reclaim: None,
+            runtime_generation: 0,
+        };
+        assert_eq!(
+            crate::estimate_record_rss_bytes(&crate::FirecrackerRecord {
+                process: crate::FirecrackerProcess::Reattached { pid: 0 },
+                session: mabox_firecracker::FirecrackerSession::new(drop_dir.join("s.sock")),
+                guest_agent: crate::GuestAgentClient::new(
+                    drop_dir.join("v.sock"),
+                    crate::GUEST_AGENT_PORT,
+                ),
+                socket_path: drop_dir.join("s.sock"),
+                vsock_path: drop_dir.join("v.sock"),
+                base_layer: drop_record.base_layer.clone(),
+                writable_rootfs: PathBuf::new(),
+                ublk_rootfs: None,
+                memory_file: None,
+                owns_memory_file: false,
+                uffd_server: None,
+                lazy_memory_view: None,
+                egress_proxy: None,
+                proxy_env: BTreeMap::new(),
+                balloon_enabled: false,
+                balloon_mib: 0,
+                huge_pages: None,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                _memory_sharing_guard: None,
+                pid_path: drop_dir.join("p.pid"),
+                last_checkpoint: None,
+                spec: drop_record.spec.clone(),
+                policy: mabox_control::SandboxPolicy::default(),
+                tap_attachment: None,
+                cpu_pin_lease: None,
+                cgroup_dir: None,
+                vfs_pmem_slab: None,
+                vfs_bridge: None,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::PausedFenced,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
+                runtime_generation: 1,
+            }),
+            64 * 1024 * 1024
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let linux_spec = crate::SandboxSpec {
+                image_ref: "cas://self".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 1,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(30),
+            };
+            let self_rss = crate::estimate_record_rss_bytes(&crate::FirecrackerRecord {
+                process: crate::FirecrackerProcess::Reattached {
+                    pid: std::process::id(),
+                },
+                session: mabox_firecracker::FirecrackerSession::new(drop_dir.join("s2.sock")),
+                guest_agent: crate::GuestAgentClient::new(
+                    drop_dir.join("v2.sock"),
+                    crate::GUEST_AGENT_PORT,
+                ),
+                socket_path: drop_dir.join("s2.sock"),
+                vsock_path: drop_dir.join("v2.sock"),
+                base_layer: drop_record.base_layer.clone(),
+                writable_rootfs: PathBuf::new(),
+                ublk_rootfs: None,
+                memory_file: None,
+                owns_memory_file: false,
+                uffd_server: None,
+                lazy_memory_view: None,
+                egress_proxy: None,
+                proxy_env: BTreeMap::new(),
+                balloon_enabled: false,
+                balloon_mib: 0,
+                huge_pages: None,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                _memory_sharing_guard: None,
+                pid_path: drop_dir.join("p2.pid"),
+                last_checkpoint: None,
+                spec: Some(linux_spec),
+                policy: mabox_control::SandboxPolicy::default(),
+                tap_attachment: None,
+                cpu_pin_lease: None,
+                cgroup_dir: None,
+                vfs_pmem_slab: None,
+                vfs_bridge: None,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::PausedFenced,
+                admission: mabox_core::fsm::node::PostRestoreAdmissionFsm::new_fresh_boot(),
+                pre_restored_slot_dir: None,
+                pre_restored_owner_id: None,
+                last_fallback_reclaim: None,
+                runtime_generation: 1,
+            });
+            assert!(
+                self_rss > 1024 * 1024,
+                "Linux estimate_record_rss_bytes must read /proc/<pid>/statm for non-zero pid (got {self_rss})"
+            );
+        }
+        rt.sandboxes.insert(id_drop.clone(), drop_record);
+        rt.evict_paused_sandbox(&id_drop, &crate::CheckpointRef::new("cp-drop"))
+            .expect("async evict with auto-allocated gen");
+        // Immediately recreate canonical `restore.mem` for Gen 2 BEFORE shutdown.
+        fs::create_dir_all(&drop_dir).expect("recreate drop_dir gen2");
+        fs::write(&drop_restore_mem, b"gen2-restore-mem").expect("write gen2 restore.mem");
+        // Shut down directly WITHOUT calling `wait_for_async_reaper_idle()` or
+        // `drain_completed_reaps()` first: `shutdown_async_reaper` must join the
+        // worker and reconcile every completion back into `reaper_budget`.
+        rt.shutdown_async_reaper();
+        assert_eq!(
+            rt.reaper_budget.queued_count(),
+            0,
+            "shutdown_async_reaper must drain remaining completions into reaper_budget"
+        );
+        assert!(
+            rt.async_reaper.worker.is_none(),
+            "shutdown_async_reaper must join background worker thread"
+        );
+        drop(rt);
+        assert!(
+            !crate::process_alive(pid_drop),
+            "shutdown_async_reaper must terminate in-flight VMM"
+        );
+        assert_eq!(
+            fs::read(&drop_restore_mem).expect("gen2 canonical restore.mem must survive"),
+            b"gen2-restore-mem"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

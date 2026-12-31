@@ -355,3 +355,18 @@ fn node_agent_serve_control_rejects_invalid_pressure_thresholds_issue_145() {
         "mabox-node-agent must fail closed when balloon_deflate >= soft_reclaim"
     );
 }
+
+#[test]
+fn node_agent_help_documents_async_evict_reap_flag_issue_350() {
+    let bin = env!("CARGO_BIN_EXE_mabox-node-agent");
+    let out = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run mabox-node-agent --help");
+    assert!(out.status.success(), "mabox-node-agent --help must succeed");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("MABOX_ASYNC_EVICT_REAP"),
+        "help output must document MABOX_ASYNC_EVICT_REAP: {stdout}"
+    );
+}

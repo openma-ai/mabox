@@ -943,6 +943,12 @@ struct StandbyOverlayGen {
     dirty_bitmap: Vec<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OverlayCleanupMode {
+    RemoveCanonicalFiles,
+    RelocatedToTombstone,
+}
+
 struct OverlayChainState {
     /// Authoritative pure Sans-I/O generation overlay roll FSM (`INV-S14`).
     fsm: UblkGenRollState,
@@ -950,6 +956,7 @@ struct OverlayChainState {
     sealed: Vec<Arc<SealedOverlayGen>>,
     standby: Option<StandbyOverlayGen>,
     bg_compacting: bool,
+    overlay_cleanup: OverlayCleanupMode,
     total_rolls: u64,
     total_compactions: u64,
     last_roll_duration_ns: u64,
@@ -1789,6 +1796,7 @@ impl LazyCowRootfsDevice {
                 dirty_bitmap: vec![0_u64; bitmap_words],
             }),
             bg_compacting: false,
+            overlay_cleanup: OverlayCleanupMode::RemoveCanonicalFiles,
             total_rolls: 0,
             total_compactions: 0,
             last_roll_duration_ns: 0,
@@ -2306,6 +2314,19 @@ impl LazyCowRootfsDevice {
         }
     }
 
+    /// Detaches canonical overlay path removal when the owning sandbox directory
+    /// has already been atomically renamed into a generation-scoped reaping
+    /// tombstone (`Issue #350`), preventing asynchronous teardown from unlinking
+    /// a newly resumed generation's live `cow.overlay`.
+    pub fn detach_overlay_cleanup(&self) {
+        let mut guard = self
+            .shared
+            .chain
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.overlay_cleanup = OverlayCleanupMode::RelocatedToTombstone;
+    }
+
     /// Shuts down background maintenance and removes all local sparse overlay
     /// generation files (`active`, `sealed`, and `standby`) from disk.
     pub fn remove_overlay_file(&self) {
@@ -2316,6 +2337,9 @@ impl LazyCowRootfsDevice {
                 .chain
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.overlay_cleanup == OverlayCleanupMode::RelocatedToTombstone {
+                return;
+            }
             let mut paths = vec![
                 self.shared.overlay_base_path.clone(),
                 guard.active.file.path.clone(),
@@ -4915,5 +4939,42 @@ mod tests {
         drop(after_roll);
 
         dev.remove_overlay_file();
+    }
+
+    #[test]
+    fn detach_overlay_cleanup_preserves_canonical_overlay_path_issue_350() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-ublk-detach-350-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+                % 1_000_000
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let base_path = dir.join("base.ext4");
+        fs::write(&base_path, vec![0x11_u8; COW_BLOCK_BYTES * 2]).expect("write base");
+
+        let keep_overlay = dir.join("keep.overlay");
+        let dev_keep =
+            LazyCowRootfsDevice::from_local_file(&base_path, keep_overlay.clone()).expect("keep");
+        dev_keep.detach_overlay_cleanup();
+        dev_keep.remove_overlay_file();
+        assert!(
+            keep_overlay.exists(),
+            "detached overlay cleanup must preserve canonical overlay path"
+        );
+
+        let drop_overlay = dir.join("drop.overlay");
+        let dev_drop =
+            LazyCowRootfsDevice::from_local_file(&base_path, drop_overlay.clone()).expect("drop");
+        dev_drop.remove_overlay_file();
+        assert!(
+            !drop_overlay.exists(),
+            "normal remove_overlay_file must delete canonical overlay path"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

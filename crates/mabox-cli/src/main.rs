@@ -17,6 +17,7 @@ mod duck_cli;
 mod git_cli;
 mod http_client;
 mod local_attach;
+mod migrate;
 mod worktree;
 mod wt_mcp;
 mod wt_tui;
@@ -511,6 +512,10 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             cmd_promote(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "migrate" => {
+            migrate::cmd_migrate(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "worktree" | "wt" => worktree::cmd_worktree(&mut globals, args).await,
@@ -12121,5 +12126,13 @@ mod tests {
                 .await
                 .is_err()
         );
+        let migrate_help = dispatch_cli(&["migrate".to_owned(), "--help".to_owned()])
+            .await
+            .expect("dispatch migrate --help");
+        assert_eq!(migrate_help, ExitCode::SUCCESS);
+        let migrate_err = dispatch_cli(&["migrate".to_owned(), "sb-1".to_owned()])
+            .await
+            .expect_err("dispatch migrate without --to must fail");
+        assert!(migrate_err.contains("--to"), "{migrate_err}");
     }
 }

@@ -969,13 +969,22 @@ pub async fn start_dev_server(
     let http_server = Arc::clone(&server);
     let stdio_server = Arc::clone(&server);
     let stdio_shards = Arc::downgrade(&shards);
+    let migration_state = Arc::new(crate::migrate::MigrationServerState::new(
+        Arc::clone(&server),
+        options.node_id.clone(),
+        migration_runtime_kind_for_backend(backend_kind),
+    ));
     let upgrade_interceptor: HttpUpgradeInterceptor = Arc::new(move |req| {
         let srv = Arc::clone(&stdio_server);
         let sh = stdio_shards.upgrade();
+        let mig = Arc::clone(&migration_state);
         Box::pin(async move {
             let Some(shards) = sh else {
                 return mabox_control::http_server::InterceptDecision::PassThrough;
             };
+            if req.path.starts_with("/v1/migration/") {
+                return crate::migrate::intercept_migration_route(req, mig, shards).await;
+            }
             let domain_decision = crate::dev_ingress::intercept_local_domain_ingress(
                 req.clone(),
                 Arc::clone(&srv),
@@ -1020,6 +1029,25 @@ pub async fn start_dev_server(
         ingress_task: Some(ingress_task),
         docker_shim,
     })
+}
+
+#[must_use]
+pub(crate) const fn migration_runtime_kind_for_backend(
+    backend_kind: RuntimeBackendKind,
+) -> mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind {
+    use mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind;
+    match backend_kind {
+        RuntimeBackendKind::Firecracker => MigrationRuntimeKind::Firecracker,
+        RuntimeBackendKind::CloudHypervisor => MigrationRuntimeKind::CloudHypervisor,
+        RuntimeBackendKind::AppleVz => MigrationRuntimeKind::AppleVz,
+        RuntimeBackendKind::LinuxNamespace => MigrationRuntimeKind::LinuxNs,
+        RuntimeBackendKind::Wsl => MigrationRuntimeKind::Wsl,
+        RuntimeBackendKind::InMemory => MigrationRuntimeKind::InMemory,
+        RuntimeBackendKind::GVisor
+        | RuntimeBackendKind::Crun
+        | RuntimeBackendKind::Isolate
+        | RuntimeBackendKind::Container => MigrationRuntimeKind::Container,
+    }
 }
 
 /// Computes the isolation classes and runtime capabilities advertised by the
@@ -3187,6 +3215,54 @@ mod tests {
                 .expect("start with docker sock");
             assert_eq!(running.docker_sock.as_deref(), Some(sock.as_path()));
             assert!(sock.exists(), "docker socket file should exist");
+
+            // Verify /v1/migration/capabilities is wired on the dev server HTTP interceptor.
+            let client =
+                crate::http_client::ApiClient::new(&format!("http://{}", running.addr), None)
+                    .expect("client");
+            let caps: crate::migrate::MigrationCapabilities = client
+                .get_json("/v1/migration/capabilities")
+                .await
+                .expect("migration capabilities");
+            assert_eq!(caps.runtime, "in-memory");
+            assert_eq!(caps.node_id, "local-docker-test");
+
+            assert_eq!(
+                migration_runtime_kind_for_backend(RuntimeBackendKind::Firecracker),
+                mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::Firecracker
+            );
+            assert_eq!(
+                migration_runtime_kind_for_backend(RuntimeBackendKind::CloudHypervisor),
+                mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::CloudHypervisor
+            );
+            assert_eq!(
+                migration_runtime_kind_for_backend(RuntimeBackendKind::AppleVz),
+                mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::AppleVz
+            );
+            assert_eq!(
+                migration_runtime_kind_for_backend(RuntimeBackendKind::LinuxNamespace),
+                mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::LinuxNs
+            );
+            assert_eq!(
+                migration_runtime_kind_for_backend(RuntimeBackendKind::Wsl),
+                mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::Wsl
+            );
+            assert_eq!(
+                migration_runtime_kind_for_backend(RuntimeBackendKind::InMemory),
+                mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::InMemory
+            );
+            for ctr_kind in [
+                RuntimeBackendKind::GVisor,
+                RuntimeBackendKind::Crun,
+                RuntimeBackendKind::Isolate,
+                RuntimeBackendKind::Container,
+            ] {
+                assert_eq!(
+                    migration_runtime_kind_for_backend(ctr_kind),
+                    mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::Container
+                );
+            }
+
             running.shutdown().await;
             assert!(!sock.exists(), "shutdown must remove docker socket file");
         }

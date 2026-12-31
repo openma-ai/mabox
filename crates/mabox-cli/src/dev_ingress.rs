@@ -22,7 +22,7 @@ use mabox_node::worker_shard_index;
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task::JoinHandle;
 
 #[cfg(unix)]
@@ -289,7 +289,22 @@ struct BindingKey {
 
 struct ActiveBinding {
     bound_addr: SocketAddr,
+    shutdown: oneshot::Sender<()>,
     task: JoinHandle<()>,
+}
+
+impl ActiveBinding {
+    /// Signals the accept loop to exit, synchronously drop its `TcpListener`,
+    /// and awaits task completion so the OS socket fd is guaranteed closed
+    /// before any immediate rebind (`docker restart`, explicit port reclaim).
+    ///
+    /// Using `JoinHandle::abort()` + `.await` is racy in Tokio: `.await` can
+    /// observe `Err(Cancelled)` before the runtime finishes dropping the task's
+    /// future and closing its owned `TcpListener`, causing spurious `EADDRINUSE`.
+    async fn stop(self) {
+        let _ = self.shutdown.send(());
+        let _ = self.task.await;
+    }
 }
 
 /// Spawns the live TCP accept -> wake -> vsock splice I/O shell for one bound
@@ -297,6 +312,7 @@ struct ActiveBinding {
 #[cfg_attr(mutants, mutants::skip)]
 fn spawn_tcp_ingress_forwarder(
     listener: TcpListener,
+    mut shutdown_rx: oneshot::Receiver<()>,
     srv: Arc<ControlServer>,
     shards: Arc<Vec<NodeShard>>,
     tenant_owned: String,
@@ -305,8 +321,13 @@ fn spawn_tcp_ingress_forwarder(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let Ok((mut client, _peer)) = listener.accept().await else {
-                break;
+            let (mut client, _peer) = tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => break,
+                res = listener.accept() => match res {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                },
             };
             let srv = Arc::clone(&srv);
             let shards = Arc::clone(&shards);
@@ -347,6 +368,7 @@ fn spawn_tcp_ingress_forwarder(
                 }
             });
         }
+        drop(listener);
     })
 }
 
@@ -406,8 +428,7 @@ impl LocalIngressManager {
                 Err(_) => true,
             };
             if old_stopped && let Some(old_binding) = guard.remove(&old_key) {
-                old_binding.task.abort();
-                let _ = old_binding.task.await;
+                old_binding.stop().await;
             }
         }
         let bind_addr = SocketAddr::new(spec.bind_ip, spec.host_port);
@@ -421,8 +442,10 @@ impl LocalIngressManager {
             .local_addr()
             .map_err(|err| format!("failed to read bound address: {err}"))?;
 
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = spawn_tcp_ingress_forwarder(
             listener,
+            shutdown_rx,
             Arc::clone(&self.control_server),
             Arc::clone(&self.shards),
             tenant.to_owned(),
@@ -430,7 +453,14 @@ impl LocalIngressManager {
             spec.guest_port,
         );
 
-        guard.insert(key, ActiveBinding { bound_addr, task });
+        guard.insert(
+            key,
+            ActiveBinding {
+                bound_addr,
+                shutdown: shutdown_tx,
+                task,
+            },
+        );
         Ok(bound_addr)
     }
 
@@ -451,20 +481,18 @@ impl LocalIngressManager {
                 .collect()
         };
         for binding in removed {
-            binding.task.abort();
-            let _ = binding.task.await;
+            binding.stop().await;
         }
     }
 
-    /// Aborts all active port listeners on server shutdown and awaits socket drop.
+    /// Stops all active port listeners on server shutdown and awaits socket drop.
     pub(crate) async fn shutdown_all(&self) {
         let removed: Vec<ActiveBinding> = {
             let mut guard = self.bindings.lock().await;
             guard.drain().map(|(_, binding)| binding).collect()
         };
         for binding in removed {
-            binding.task.abort();
-            let _ = binding.task.await;
+            binding.stop().await;
         }
     }
 
@@ -1379,32 +1407,38 @@ mod tests {
         assert_eq!(bound1, bound1_again);
 
         // Find a free explicit port outside the OS ephemeral range (32768..60999)
-        // so parallel tests binding `:0` cannot steal it during reclaim, bind it to
-        // sb-old (not in ControlServer => stopped), then reclaim it cleanly for sb-new.
+        // seeded by PID bucket so concurrent test processes never collide on the
+        // same starting port, bind it to sb-old (not in ControlServer => stopped),
+        // then reclaim it repeatedly for sb-new without any abort/drop EADDRINUSE race.
         let pick_non_ephemeral_port = |start: u16| -> u16 {
-            for port in start..start.saturating_add(500) {
+            for offset in 0..500u16 {
+                let port = 20_000 + ((start.saturating_sub(20_000) + offset) % 9_000);
                 if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
                     return port;
                 }
             }
             panic!("failed to find free non-ephemeral port near {start}");
         };
-        let explicit_port = pick_non_ephemeral_port(24_100);
+        let pid_port_base = 20_000 + u16::try_from((std::process::id() % 900) * 10).unwrap_or(0);
+        let explicit_port = pick_non_ephemeral_port(pid_port_base);
         let spec_explicit = PublishedPortSpec {
             bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             host_port: explicit_port,
             guest_port: 80,
         };
-        let b_old = mgr
-            .bind_port("default", "sb-old", spec_explicit.clone())
-            .await
-            .expect("bind old");
-        assert_eq!(b_old.port(), explicit_port);
-        let b_new = mgr
-            .bind_port("default", "sb-new", spec_explicit)
-            .await
-            .expect("reclaim explicit port");
-        assert_eq!(b_new.port(), explicit_port);
+        for round in 0..10u8 {
+            let old_sb = format!("sb-old-{round}");
+            let b_old = mgr
+                .bind_port("default", &old_sb, spec_explicit.clone())
+                .await
+                .expect("bind old");
+            assert_eq!(b_old.port(), explicit_port);
+            let b_new = mgr
+                .bind_port("default", "sb-new", spec_explicit.clone())
+                .await
+                .expect("reclaim explicit port");
+            assert_eq!(b_new.port(), explicit_port);
+        }
 
         // unbind_sandbox releases only sb-new, leaving sb-a bound until shutdown_all.
         mgr.unbind_sandbox("sb-new").await;
@@ -1575,6 +1609,10 @@ mod tests {
             .expect("reconciler timeout on true")
             .expect("reconciler exit");
         assert!(mgr.bindings.lock().await.is_empty());
+        assert!(
+            TcpListener::bind(("127.0.0.1", rec_port)).await.is_ok(),
+            "shutdown_all must release bound port before returning"
+        );
 
         let (tx2, rx2) = watch::channel(false);
         let task2 = spawn_local_ingress_reconciler(Arc::clone(&mgr), rx2);

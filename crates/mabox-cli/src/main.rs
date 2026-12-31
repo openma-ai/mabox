@@ -11,6 +11,7 @@ mod compose;
 mod dev_ingress;
 mod dev_server;
 mod dev_stdio_ws;
+mod docker_api;
 mod dockerfile;
 mod duck_cli;
 mod git_cli;
@@ -499,6 +500,11 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "compose" => compose::cmd_compose(&mut globals, args).await,
+        "docker-shim" => {
+            let forwarded = build_docker_shim_dev_args(args);
+            cmd_dev(&forwarded).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         "promote" => {
             if args_request_help_before_separator(args) {
                 print_promote_help();
@@ -1067,6 +1073,45 @@ async fn init_crun_runtime(
     }
 }
 
+fn build_docker_shim_dev_args(args: &[String]) -> Vec<String> {
+    let mut forwarded = vec!["--docker-sock".to_owned()];
+    let mut i = 0;
+    while i < args.len() {
+        if (args[i] == "--sock" || args[i] == "--docker-sock")
+            && let Some(path) = args.get(i.saturating_add(1))
+        {
+            forwarded = vec!["--docker-sock".to_owned(), path.clone()];
+            i = i.saturating_add(2);
+            continue;
+        }
+        forwarded.push(args[i].clone());
+        i = i.saturating_add(1);
+    }
+    forwarded
+}
+
+fn apply_dev_docker_sock_flag(next: Option<&String>, opts: &mut DevServerOptions) -> bool {
+    if opts.docker_context_mode == dev_server::DockerContextMode::Disabled {
+        opts.docker_context_mode = dev_server::DockerContextMode::Register;
+    }
+    if let Some(next) = next
+        && !next.starts_with('-')
+    {
+        opts.docker_sock = Some(PathBuf::from(next));
+        true
+    } else {
+        opts.docker_sock = Some(docker_api::default_docker_sock_path());
+        false
+    }
+}
+
+fn apply_dev_use_context_flag(opts: &mut DevServerOptions) {
+    opts.docker_context_mode = dev_server::DockerContextMode::RegisterAndUse;
+    if opts.docker_sock.is_none() {
+        opts.docker_sock = Some(docker_api::default_docker_sock_path());
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn cmd_dev(args: &[String]) -> Result<(), String> {
     let addr = env::var("MABOX_CONTROL_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
@@ -1118,6 +1163,15 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
             }
             "--store" => {
                 opts.store = LocalStoreKind::parse(Some(&take_value(args, &mut i, "--store")?))?;
+            }
+            "--docker-sock" => {
+                let consumed_next =
+                    apply_dev_docker_sock_flag(args.get(i.saturating_add(1)), &mut opts);
+                i = i.saturating_add(if consumed_next { 2 } else { 1 });
+            }
+            "--use-context" => {
+                apply_dev_use_context_flag(&mut opts);
+                i = i.saturating_add(1);
             }
             "--concurrency" => {
                 let raw = take_value(args, &mut i, "--concurrency")?;
@@ -1494,11 +1548,12 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
     }
     let parsed = parse_exec_args(globals, args)?;
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &parsed.sandbox_id).await?;
     if parsed.auto_apple.enabled {
         return apple_routing::execute_auto_apple(
             &client,
             &globals.tenant,
-            &parsed.sandbox_id,
+            &sandbox_id,
             &parsed.command,
             parsed.cwd,
             parsed.env_vars,
@@ -1512,7 +1567,7 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
         let resp = submit_exec_request(
             &client,
             &globals.tenant,
-            &parsed.sandbox_id,
+            &sandbox_id,
             &parsed.command,
             parsed.cwd,
             parsed.env_vars,
@@ -1538,7 +1593,7 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
         return execute_command_streaming(
             &client,
             &globals.tenant,
-            &parsed.sandbox_id,
+            &sandbox_id,
             &parsed.command,
             parsed.cwd,
             parsed.env_vars,
@@ -1550,7 +1605,7 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
     execute_command(
         &client,
         &globals.tenant,
-        &parsed.sandbox_id,
+        &sandbox_id,
         &parsed.command,
         parsed.cwd,
         parsed.env_vars,
@@ -2098,6 +2153,7 @@ async fn cmd_pause(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Stri
         sandbox_id.ok_or_else(|| "usage: mabox pause <sandbox> [--checkpoint ID]".to_owned())?;
     let cp_id = checkpoint_id.unwrap_or_else(|| next_id("cp"));
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let latest = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     let rev = latest["revision"].as_u64().unwrap_or(0);
     let resp: Value = client
@@ -2133,6 +2189,7 @@ async fn cmd_pause(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Stri
 async fn cmd_resume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let sandbox_id = parse_single_sandbox_arg(globals, args, "mabox resume <sandbox>")?;
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let latest = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     let rev = latest["revision"].as_u64().unwrap_or(0);
     let resp: Value = client
@@ -2224,6 +2281,7 @@ async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
         "usage: mabox restore <sandbox> [--checkpoint ID] [--node NODE|auto] [--mode memory|disk|auto] [--vcpu N] [--memory-mib N] [--disk-size-mib N]".to_owned()
     })?;
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let latest = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     let rev = latest["revision"].as_u64().unwrap_or(0);
     let resizing = vcpu_count.is_some() || memory_mib.is_some() || disk_size_mib.is_some();
@@ -2397,6 +2455,7 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
         "usage: mabox fork <source-sandbox> [--count N] [--id CHILD] [--checkpoint ID] [--node NODE|auto] [--mode memory|disk|auto] [--vcpu N] [--memory-mib N] [--disk-size-mib N]".to_owned()
     })?;
     let client = globals.client()?;
+    let source = resolve_sandbox_ref(&client, &globals.tenant, &source).await?;
     let mut body = json!({
         "tenant": globals.tenant,
         "child_tenant": globals.tenant,
@@ -4761,6 +4820,7 @@ fn parse_copy_flag(raw: &str) -> Result<(String, String), String> {
 async fn cmd_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let sandbox_id = parse_single_sandbox_arg(globals, args, "mabox inspect <sandbox>")?;
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let record = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     println!(
         "{}",
@@ -4798,7 +4858,9 @@ async fn cmd_cp(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String>
     let src = &positional[0];
     let dst = &positional[1];
     match (parse_remote_spec(src), parse_remote_spec(dst)) {
-        (None, Some((sandbox, guest_path))) => {
+        (None, Some((sandbox_raw, guest_path))) => {
+            let sandbox_owned = resolve_sandbox_ref(&client, &globals.tenant, sandbox_raw).await?;
+            let sandbox = sandbox_owned.as_str();
             let bytes = fs::read(src).map_err(|e| format!("failed to read {src}: {e}"))?;
             let fs_route = format!(
                 "/v1/sandboxes/{}/fs?tenant={}&path={}&create_parents=true",
@@ -4846,7 +4908,9 @@ async fn cmd_cp(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String>
             println!("copied {} bytes -> {sandbox}:{guest_path}", bytes.len());
             Ok(())
         }
-        (Some((sandbox, guest_path)), None) => {
+        (Some((sandbox_raw, guest_path)), None) => {
+            let sandbox_owned = resolve_sandbox_ref(&client, &globals.tenant, sandbox_raw).await?;
+            let sandbox = sandbox_owned.as_str();
             let fs_route = format!(
                 "/v1/sandboxes/{}/fs?tenant={}&path={}",
                 percent_encode_query_value(sandbox),
@@ -4940,6 +5004,7 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
 
     // Always verify sandbox state via the unified control-plane API first.
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let record = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     if record["observed"].as_str() != Some("Running") {
         return Err(format!(
@@ -5528,6 +5593,7 @@ async fn cmd_port_forward(globals: &mut GlobalOpts, args: &[String]) -> Result<(
         .map_err(|_| format!("invalid --bind IP address: {bind_raw:?}"))?;
 
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let record = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     if record["observed"].as_str() != Some("Running") {
         return Err(format!(
@@ -6373,6 +6439,109 @@ fn extract_exec_result(result: &Value) -> (i32, Vec<u8>, Vec<u8>) {
     (exit_code, stdout, stderr)
 }
 
+/// Resolves a user-supplied sandbox reference against a list of sandbox records
+/// by exact sandbox ID, Docker container name (`mabox.docker.container_name`),
+/// Docker container ID (exact or `>=6`-char prefix), Compose service name
+/// (`mabox.compose.service`), or `PrivateMesh` DNS name.
+///
+/// Prefers active/paused sandboxes over stopped sandboxes and fails closed on
+/// ambiguity.
+fn resolve_sandbox_id_from_list(
+    items: &[Value],
+    name_or_id: &str,
+) -> Result<Option<String>, String> {
+    let needle = name_or_id.trim().trim_start_matches('/');
+    if needle.is_empty() {
+        return Ok(None);
+    }
+    let mut active_matches: Vec<String> = Vec::new();
+    let mut stopped_matches: Vec<String> = Vec::new();
+
+    for item in items {
+        let Some(sb_id) = item.get("sandbox").and_then(Value::as_str) else {
+            continue;
+        };
+        if sb_id == needle {
+            return Ok(Some(sb_id.to_owned()));
+        }
+        let labels = item.pointer("/policy/labels").and_then(Value::as_object);
+        let docker_name = labels
+            .and_then(|l| l.get("mabox.docker.container_name"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim_start_matches('/'));
+        let docker_cid = labels
+            .and_then(|l| l.get("mabox.docker.container_id"))
+            .and_then(Value::as_str);
+        let compose_svc = labels
+            .and_then(|l| l.get("mabox.compose.service"))
+            .and_then(Value::as_str);
+        let private_dns = item
+            .pointer("/policy/network/private_dns_name")
+            .and_then(Value::as_str);
+
+        let matched = docker_name == Some(needle)
+            || docker_cid
+                .is_some_and(|cid| cid == needle || (needle.len() >= 6 && cid.starts_with(needle)))
+            || compose_svc == Some(needle)
+            || private_dns == Some(needle);
+        if !matched {
+            continue;
+        }
+        let observed = item
+            .get("observed")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(observed, "Stopped" | "Failed") {
+            stopped_matches.push(sb_id.to_owned());
+        } else {
+            active_matches.push(sb_id.to_owned());
+        }
+    }
+
+    match active_matches.len() {
+        0 => match stopped_matches.len() {
+            0 => Ok(None),
+            1 => Ok(stopped_matches.into_iter().next()),
+            _ => Err(format!(
+                "ambiguous sandbox/container name {name_or_id:?}; matches stopped sandboxes: {}",
+                stopped_matches.join(", ")
+            )),
+        },
+        1 => Ok(active_matches.into_iter().next()),
+        _ => Err(format!(
+            "ambiguous sandbox/container name {name_or_id:?}; matches active sandboxes: {}",
+            active_matches.join(", ")
+        )),
+    }
+}
+
+/// Resolves a CLI sandbox argument that may be either a canonical `mabox`
+/// sandbox ID or a Docker container name / short container ID / Compose service name.
+#[cfg_attr(mutants, mutants::skip)]
+async fn resolve_sandbox_ref(
+    client: &ApiClient,
+    tenant: &str,
+    name_or_id: &str,
+) -> Result<String, String> {
+    if get_sandbox(client, tenant, name_or_id).await.is_ok() {
+        return Ok(name_or_id.to_owned());
+    }
+    let route = format!(
+        "/v1/sandboxes?tenant={}&limit=500",
+        percent_encode_query_value(tenant)
+    );
+    let Ok(list_resp) = client.get_json::<Value>(&route).await else {
+        return Ok(name_or_id.to_owned());
+    };
+    let Some(items) = list_resp.get("sandboxes").and_then(Value::as_array) else {
+        return Ok(name_or_id.to_owned());
+    };
+    match resolve_sandbox_id_from_list(items, name_or_id)? {
+        Some(resolved) => Ok(resolved),
+        None => Ok(name_or_id.to_owned()),
+    }
+}
+
 async fn get_sandbox(client: &ApiClient, tenant: &str, sandbox_id: &str) -> Result<Value, String> {
     client
         .post_json(
@@ -6392,6 +6561,8 @@ pub(crate) async fn destroy_sandbox(
     tenant: &str,
     sandbox_id: &str,
 ) -> Result<Value, String> {
+    let resolved = resolve_sandbox_ref(client, tenant, sandbox_id).await?;
+    let sandbox_id = resolved.as_str();
     let latest = get_sandbox(client, tenant, sandbox_id).await?;
     if latest["observed"].as_str() == Some("Stopped") {
         return Ok(latest);
@@ -8469,6 +8640,7 @@ fn parse_logs_args(globals: &mut GlobalOpts, args: &[String]) -> Result<(String,
 async fn cmd_logs(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let (sandbox_id, tail_bytes) = parse_logs_args(globals, args)?;
     let client = globals.client()?;
+    let sandbox_id = resolve_sandbox_ref(&client, &globals.tenant, &sandbox_id).await?;
     let resp: Value = client
         .get_json(&format!(
             "/_mabox/agent/{sandbox_id}/logs?tail={tail_bytes}"
@@ -10889,17 +11061,29 @@ mod tests {
         let captured_srv = std::sync::Arc::clone(&captured);
 
         let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.expect("accept");
-            let mut buf = vec![0_u8; 8192];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            *captured_srv.lock().expect("lock") = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let body = r#"{"fork_source":"live","checkpoint_ms":12,"fork_ms":18,"sandbox":{"sandbox":"c-0"},"sandboxes":[{"sandbox":"c-0"},{"sandbox":"c-1"}]}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = if raw.starts_with("POST /v1/sandboxes/") {
+                    *captured_srv.lock().expect("lock") = raw;
+                    r#"{"fork_source":"live","checkpoint_ms":12,"fork_ms":18,"sandbox":{"sandbox":"c-0"},"sandboxes":[{"sandbox":"c-0"},{"sandbox":"c-1"}]}"#
+                } else {
+                    r#"{"sandbox":"sb-parent","revision":1,"observed":"Running"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                if !captured_srv.lock().expect("lock").is_empty() {
+                    break;
+                }
+            }
         });
 
         let mut globals = GlobalOpts {
@@ -11686,5 +11870,256 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn resolve_sandbox_id_from_list_and_docker_shim_flags_cover_all_edges() {
+        let items = vec![
+            json!({
+                "sandbox": "dkr-deadbeef0001",
+                "observed": "Stopped",
+                "policy": {
+                    "labels": {
+                        "mabox.docker.container_id": "deadbeef0001aaaaaaaaaaaaaaaaaaaa",
+                        "mabox.docker.container_name": "/pg-dev"
+                    }
+                }
+            }),
+            json!({
+                "sandbox": "dkr-cafebabe0002",
+                "observed": "Running",
+                "policy": {
+                    "labels": {
+                        "mabox.docker.container_id": "cafebabe0002bbbbbbbbbbbbbbbbbbbb",
+                        "mabox.docker.container_name": "pg-dev"
+                    }
+                }
+            }),
+            json!({
+                "sandbox": "compose-app-web",
+                "observed": "Running",
+                "policy": {
+                    "labels": {
+                        "mabox.compose.service": "web"
+                    },
+                    "network": {
+                        "private_dns_name": "mesh-web"
+                    }
+                }
+            }),
+            json!({
+                "sandbox": "stopped-only",
+                "observed": "Failed",
+                "policy": {
+                    "labels": {
+                        "mabox.docker.container_name": "old-job"
+                    }
+                }
+            }),
+        ];
+
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, " / ").expect("empty"),
+            None
+        );
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "compose-app-web").expect("exact id"),
+            Some("compose-app-web".to_owned())
+        );
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "/pg-dev").expect("resolve name"),
+            Some("dkr-cafebabe0002".to_owned())
+        );
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "cafeba").expect("6-char prefix"),
+            Some("dkr-cafebabe0002".to_owned())
+        );
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "cafeb").expect("5-char too short"),
+            None
+        );
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "cafebabe0002bbbbbbbbbbbbbbbbbbbb")
+                .expect("exact cid"),
+            Some("dkr-cafebabe0002".to_owned())
+        );
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "web").expect("resolve compose"),
+            Some("compose-app-web".to_owned())
+        );
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "mesh-web").expect("resolve dns"),
+            Some("compose-app-web".to_owned())
+        );
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "old-job").expect("stopped fallback"),
+            Some("stopped-only".to_owned())
+        );
+        assert_eq!(
+            resolve_sandbox_id_from_list(&items, "missing").expect("none"),
+            None
+        );
+
+        let dup_active = vec![
+            json!({
+                "sandbox": "dkr-1",
+                "observed": "Running",
+                "policy": { "labels": { "mabox.docker.container_name": "api" } }
+            }),
+            json!({
+                "sandbox": "dkr-2",
+                "observed": "Running",
+                "policy": { "labels": { "mabox.docker.container_name": "api" } }
+            }),
+        ];
+        assert!(resolve_sandbox_id_from_list(&dup_active, "api").is_err());
+
+        let dup_stopped = vec![
+            json!({
+                "sandbox": "dkr-1",
+                "observed": "Stopped",
+                "policy": { "labels": { "mabox.docker.container_name": "old" } }
+            }),
+            json!({
+                "sandbox": "dkr-2",
+                "observed": "Failed",
+                "policy": { "labels": { "mabox.docker.container_name": "old" } }
+            }),
+        ];
+        assert!(resolve_sandbox_id_from_list(&dup_stopped, "old").is_err());
+
+        // docker-shim arg builder and dev --docker-sock / --use-context flag helpers
+        assert_eq!(build_docker_shim_dev_args(&[]), vec!["--docker-sock"]);
+        assert_eq!(
+            build_docker_shim_dev_args(&[
+                "--sock".to_owned(),
+                "/tmp/a.sock".to_owned(),
+                "--use-context".to_owned(),
+            ]),
+            vec!["--docker-sock", "/tmp/a.sock", "--use-context"]
+        );
+        assert_eq!(
+            build_docker_shim_dev_args(&["--docker-sock".to_owned(), "/tmp/b.sock".to_owned()]),
+            vec!["--docker-sock", "/tmp/b.sock"]
+        );
+
+        let mut opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            PathBuf::from("/tmp/s"),
+            "n1".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Lsm,
+        );
+        let sock_val = "/tmp/x.sock".to_owned();
+        assert!(apply_dev_docker_sock_flag(Some(&sock_val), &mut opts));
+        assert_eq!(opts.docker_sock, Some(PathBuf::from("/tmp/x.sock")));
+        assert_eq!(
+            opts.docker_context_mode,
+            dev_server::DockerContextMode::Register
+        );
+
+        apply_dev_use_context_flag(&mut opts);
+        assert_eq!(opts.docker_sock, Some(PathBuf::from("/tmp/x.sock")));
+        assert_eq!(
+            opts.docker_context_mode,
+            dev_server::DockerContextMode::RegisterAndUse
+        );
+
+        // --docker-sock with no path arg preserves RegisterAndUse and uses default path.
+        let next_flag = "--quiet".to_owned();
+        assert!(!apply_dev_docker_sock_flag(Some(&next_flag), &mut opts));
+        assert_eq!(
+            opts.docker_sock,
+            Some(docker_api::default_docker_sock_path())
+        );
+        assert_eq!(
+            opts.docker_context_mode,
+            dev_server::DockerContextMode::RegisterAndUse
+        );
+
+        // --use-context alone populates default docker_sock.
+        let mut opts2 = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            PathBuf::from("/tmp/s"),
+            "n1".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Lsm,
+        );
+        apply_dev_use_context_flag(&mut opts2);
+        assert_eq!(
+            opts2.docker_sock,
+            Some(docker_api::default_docker_sock_path())
+        );
+    }
+
+    #[tokio::test]
+    async fn cmd_dev_accepts_docker_sock_and_use_context_before_help() {
+        cmd_dev(&[
+            "--addr".to_owned(),
+            "not-a-valid-addr".to_owned(),
+            "--docker-sock".to_owned(),
+            "--help".to_owned(),
+        ])
+        .await
+        .expect("--docker-sock --help");
+        cmd_dev(&[
+            "--addr".to_owned(),
+            "not-a-valid-addr".to_owned(),
+            "--docker-sock".to_owned(),
+            "/tmp/mb-test.sock".to_owned(),
+            "--help".to_owned(),
+        ])
+        .await
+        .expect("--docker-sock <path> --help");
+        cmd_dev(&[
+            "--addr".to_owned(),
+            "not-a-valid-addr".to_owned(),
+            "--use-context".to_owned(),
+            "--help".to_owned(),
+        ])
+        .await
+        .expect("--use-context --help");
+        assert!(cmd_dev(&["--bogus-unknown-flag".to_owned()]).await.is_err());
+
+        // Exercise fail-closed CLI validation guards for commands wired to resolve_sandbox_ref.
+        let mut g = GlobalOpts {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            token: None,
+            tenant: "default".to_owned(),
+            json_output: false,
+        };
+        assert!(cmd_pause(&mut g, &[]).await.is_err());
+        assert!(cmd_resume(&mut g, &[]).await.is_err());
+        assert!(cmd_restore(&mut g, &[]).await.is_err());
+        assert!(cmd_inspect(&mut g, &[]).await.is_err());
+        assert!(cmd_cp(&mut g, &[]).await.is_err());
+        let cp_up_err = cmd_cp(
+            &mut g,
+            &[
+                "/nonexistent/mabox/cp/src".to_owned(),
+                "sb-1:/guest/dst".to_owned(),
+            ],
+        )
+        .await
+        .expect_err("upload missing file must fail");
+        assert!(cp_up_err.contains("failed to read"), "{cp_up_err}");
+        let cp_down_err = cmd_cp(
+            &mut g,
+            &["sb-1:/guest/src".to_owned(), "/tmp/mabox-cp-dst".to_owned()],
+        )
+        .await
+        .expect_err("download from unreachable endpoint must fail");
+        assert!(
+            !cp_down_err.contains("exactly one side"),
+            "must enter download arm: {cp_down_err}"
+        );
+        assert!(cmd_shell(&mut g, &[]).await.is_err());
+        let bad_client = g.client().expect("client");
+        assert!(
+            destroy_sandbox(&bad_client, "default", "sb-1")
+                .await
+                .is_err()
+        );
     }
 }

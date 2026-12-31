@@ -26009,14 +26009,17 @@ mod tests {
             }
         });
 
-        let put_fs = server
-            .dispatch_async(
+        let put_fs = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.dispatch_async(
                 "PUT",
                 "/v1/sandboxes/sb-live/fs?tenant=t-live&path=%2Fworkspace%2Fbin.dat&create_parents=true",
                 None,
                 &[0_u8, 1, 2, 255],
-            )
-            .await;
+            ),
+        )
+        .await
+        .expect("put_fs timed out");
         assert_eq!(put_fs.status, 200);
         let put_json: Value = serde_json::from_slice(&put_fs.body).expect("put json");
         assert_eq!(put_json["bytes"], 4);
@@ -33278,9 +33281,12 @@ mod tests {
             "domains": ["shop.acme.mabox.dev"]
         }))
         .unwrap();
-        let r1 = server
-            .dispatch_async("POST", "/v1/sandboxes/sb-l3-web/promote", None, &promote_l0)
-            .await;
+        let r1 = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.dispatch_async("POST", "/v1/sandboxes/sb-l3-web/promote", None, &promote_l0),
+        )
+        .await
+        .expect("promote L0 timed out");
         assert_eq!(
             r1.status,
             200,
@@ -37351,8 +37357,13 @@ mod tests {
                 }
                 let body: Value = serde_json::from_slice(&poll.body).unwrap_or(Value::Null);
                 let Some(dispatches) = body["commands"].as_array() else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
                 };
+                if dispatches.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
                 for d in dispatches {
                     let tenant = d["tenant"].as_str().unwrap_or("rl");
                     let cmd = &d["request"]["command"];

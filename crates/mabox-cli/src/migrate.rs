@@ -1675,7 +1675,7 @@ mod tests {
             HttpUpgradeInterceptor, serve_on_listener_with_upgrade_interceptor,
         };
         use mabox_node::{
-            FirecrackerRuntime, FirecrackerRuntimeConfig, LoopbackNode, ManagedRuntime, NodeAgent,
+            AppleVzRuntime, AppleVzRuntimeConfig, LoopbackNode, ManagedRuntime, NodeAgent,
             NodeShard,
         };
 
@@ -1683,18 +1683,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
 
-        // Helper to spawn a real ControlServer + FirecrackerRuntime shard with migration routes.
+        // Helper to spawn a real ControlServer + AppleVzRuntime shard with migration routes.
+        // Uses AppleVzRuntime so cross-platform unit tests (including Windows) exercise full
+        // sparse export/import routes without invoking Unix-only LayerStore read-handle fsync.
         let spawn_plane = |name: &str, root: &Path| {
             let pdir = root.join(name);
             fs::create_dir_all(&pdir).expect("pdir");
             let kernel = pdir.join("vmlinux");
+            let base_rootfs = pdir.join("base-rootfs.ext4");
             fs::write(&kernel, b"kernel").expect("kernel");
-            let fc = FirecrackerRuntime::new(FirecrackerRuntimeConfig::new(
-                pdir.join("firecracker"),
+            fs::write(&base_rootfs, b"base-rootfs").expect("base-rootfs");
+            let vz = AppleVzRuntime::new(AppleVzRuntimeConfig::new(
+                pdir.join("vz-state"),
                 kernel,
-                pdir.join("fc-state"),
+                base_rootfs,
             ));
-            let managed = ManagedRuntime::Firecracker(Box::new(fc));
+            let managed = ManagedRuntime::AppleVz(Box::new(vz));
             let vol_path = managed
                 .migration_volume_path("default", "data")
                 .expect("vol path");
@@ -1706,7 +1710,7 @@ mod tests {
             let mig_state = Arc::new(MigrationServerState::new(
                 Arc::clone(&server),
                 format!("node-{name}"),
-                MigrationRuntimeKind::Firecracker,
+                MigrationRuntimeKind::AppleVz,
             ));
             (server, shards, mig_state, vol_path)
         };
@@ -1714,21 +1718,30 @@ mod tests {
         let (src_srv, src_shards, src_mig, src_vol_path) = spawn_plane("src", &dir);
         let (dst_srv, dst_shards, dst_mig, dst_vol_path) = spawn_plane("dst", &dir);
 
-        // Seed a volume & disk checkpoint on src plane.
+        // Seed a volume & memory checkpoint on src plane.
         fs::create_dir_all(src_vol_path.parent().expect("parent")).expect("vol parent");
         fs::write(&src_vol_path, b"persistent-volume-payload-42").expect("write vol");
-        let seed_cp = dir.join("seed-cp");
-        fs::create_dir_all(&seed_cp).expect("seed_cp");
-        fs::write(seed_cp.join("rootfs.ext4"), b"rootfs-checkpoint-payload-99").expect("rootfs");
-        fs::write(seed_cp.join("fc_vmstate.bin"), b"vmstate-payload").expect("vmstate");
-        fs::write(seed_cp.join("fc_mem.bin"), b"mem-payload").expect("mem");
         {
             let guard = src_shards[0].lock().await;
+            let src_cp_dir = guard
+                .agent()
+                .runtime()
+                .migration_checkpoint_dir("sb-1", "cp-1")
+                .expect("src cp dir");
+            fs::create_dir_all(&src_cp_dir).expect("src_cp_dir");
+            fs::write(
+                src_cp_dir.join("rootfs.ext4"),
+                b"rootfs-checkpoint-payload-99",
+            )
+            .expect("rootfs");
+            fs::write(src_cp_dir.join("machine-id.bin"), b"machine-id-payload")
+                .expect("machine-id");
+            fs::write(src_cp_dir.join("vmstate.vz"), b"vmstate-payload").expect("vmstate");
             guard
                 .agent()
                 .runtime()
-                .finalize_migration_checkpoint_import("sb-1", "cp-1", &seed_cp, true)
-                .expect("seed fc checkpoint");
+                .finalize_migration_checkpoint_import("sb-1", "cp-1", &src_cp_dir, true)
+                .expect("seed vz checkpoint");
         }
 
         let start_http = |srv: Arc<ControlServer>,
@@ -1772,7 +1785,7 @@ mod tests {
             .get_json("/v1/migration/capabilities")
             .await
             .expect("caps");
-        assert_eq!(caps.runtime, "firecracker");
+        assert_eq!(caps.runtime, "apple-vz");
         assert!(caps.supports_memory);
         assert!(caps.supports_disk);
         assert_eq!(caps.node_id, "node-src");

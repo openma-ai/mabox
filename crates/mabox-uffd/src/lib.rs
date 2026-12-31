@@ -3854,7 +3854,6 @@ mod tests {
     use std::io;
     use std::mem::size_of;
     use std::rc::Rc;
-    #[cfg(not(target_os = "linux"))]
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;

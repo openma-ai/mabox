@@ -1236,6 +1236,15 @@ impl ProxyServerHandle {
         self.unix_socket_path.as_deref()
     }
 
+    /// Updates the tracked Unix socket path after the owning sandbox directory is
+    /// atomically moved into a generation-scoped reaping tombstone (`Issue #350`),
+    /// preventing asynchronous shutdown from unlinking a newer generation's socket.
+    pub fn relocate_unix_socket_path(&mut self, new_path: PathBuf) {
+        if self.unix_socket_path.is_some() {
+            self.unix_socket_path = Some(new_path);
+        }
+    }
+
     /// Returns the PEM-encoded ephemeral Root CA certificate used for TLS MITM interception.
     #[must_use]
     pub fn ca_cert_pem(&self) -> &str {
@@ -5305,5 +5314,55 @@ mod tests {
         assert!(parse_http_proxy_target("http://user:pass@example.com/path", &[]).is_err());
         assert!(parse_http_proxy_target("http://example.com:0/path", &[]).is_err());
         assert!(parse_http_proxy_target("ftp://example.com/file", &[]).is_err());
+    }
+
+    #[test]
+    fn relocate_unix_socket_path_only_updates_unix_handles_and_preserves_canonical_socket() {
+        let mut tcp = EgressProxyServer::spawn_tcp(
+            "127.0.0.1:0".parse().expect("loopback"),
+            EgressProxyPolicy::default(),
+            None,
+        )
+        .expect("spawn tcp proxy");
+        tcp.relocate_unix_socket_path(PathBuf::from("/tmp/should-not-attach.sock"));
+        assert!(tcp.unix_socket_path().is_none());
+        tcp.shutdown();
+
+        #[cfg(unix)]
+        {
+            let dir = PathBuf::from("/tmp").join(format!(
+                "mb-prx-rel-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+                    % 1_000_000
+            ));
+            let old_dir = dir.join("sb-live");
+            let tomb_dir = dir.join("sb-tomb");
+            std::fs::create_dir_all(&old_dir).expect("mkdir old");
+            let old_sock = old_dir.join("proxy.sock");
+            let mut uds =
+                EgressProxyServer::spawn_unix(&old_sock, EgressProxyPolicy::default(), None)
+                    .expect("spawn uds proxy");
+            assert_eq!(uds.unix_socket_path(), Some(old_sock.as_path()));
+            std::fs::rename(&old_dir, &tomb_dir).expect("rename dir");
+            let tomb_sock = tomb_dir.join("proxy.sock");
+            uds.relocate_unix_socket_path(tomb_sock.clone());
+            assert_eq!(uds.unix_socket_path(), Some(tomb_sock.as_path()));
+            std::fs::create_dir_all(&old_dir).expect("recreate canonical dir");
+            std::fs::write(&old_sock, b"gen2-socket").expect("write gen2 sentinel");
+            uds.shutdown();
+            assert!(
+                old_sock.exists(),
+                "gen 1 shutdown must not unlink gen 2's canonical socket"
+            );
+            assert!(
+                !tomb_sock.exists(),
+                "gen 1 shutdown must unlink relocated tombstone socket"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

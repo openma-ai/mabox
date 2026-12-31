@@ -1,0 +1,147 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-31_issue-350-s1_async-evict-reap",
+  "timestamp_utc": "2026-12-31T15:19:50Z",
+  "profile": "exploratory",
+  "git": {
+    "commit": "0f5c01d8",
+    "branch": "feat/issue-350-s1-async-reap",
+    "baseline_ref": "bc0a5e36"
+  },
+  "paper_provenance": {
+    "paper_tracks": ["runtime"],
+    "issue": 350,
+    "pr": 0,
+    "baseline_ref": "bc0a5e36",
+    "candidate_sha": "0f5c01d8",
+    "target_figure_or_table": "runtime:Issue350Step1AsyncEvictReapAblation (Controlled OFF MABOX_ASYNC_EVICT_REAP=false vs ON MABOX_ASYNC_EVICT_REAP=true on real GCP n2-standard-8 L1 nested KVM, Linux 7.0.0-1022-gcp, Firecracker v1.18.0, vmlinux-6.1.102, 512 MiB / 2 vCPU Alpine microVMs: 225.9x eviction-phase p50 speedup [26.431 ms -> 0.117 ms] and -48.76 ms [-16.1%] end-to-end pause p50 under incremental Diff snapshots; 521.6x eviction-phase p50 speedup [43.811 ms -> 0.084 ms] under Linux /dev/ublkb* CoW rootfs; 100/100 consecutive rapid pause -> immediate resume -> exec cycles with 0 errors, 0 leaked Firecracker PIDs, 0 tombstones, 0 reaping pins)",
+    "tenancy_sku": "Single-Host KVM Engineering Ablation (GCP n2-standard-8 us-central1-a, Ubuntu 24.04 Linux 7.0.0-1022-gcp, Firecracker v1.18.0, --release; non-production single-variable engineering ablation appendix)",
+    "storage_tier": "Warm Local Host Disk CAS + Firecracker v1.18.0 Incremental Diff & Linux ublk CoW Rootfs (no remote object-store I/O; 512 MiB / 2 vCPU Alpine guest)",
+    "hardware_sku": "GCP n2-standard-8 (8 vCPU Intel Xeon @ 2.80 GHz, 31.3 GiB RAM)",
+    "virtualization_detail": "l1_nested_kvm_gcp_n2_linux_7.0_firecracker_1.18",
+    "kernel_version": "7.0.0-1022-gcp",
+    "region": "us-central1-a",
+    "object_store": "local",
+    "repro_command": "mabox-lab spawn --provider gcp --plan n2-standard-8 --region us-central1-a --no-bucket --ttl 50 -> install Firecracker v1.18.0 + official vmlinux-6.1.102 + scripts/build-local-vm-artifacts.sh -> MABOX_FIRECRACKER_BIN=/opt/mabox/firecracker MABOX_KERNEL_IMAGE=/opt/mabox/artifacts/vmlinux MABOX_ROOTFS=/root/.mabox/artifacts/rootfs.ext4 MABOX_BOOT_ARGS='reboot=k panic=1 pci=off quiet loglevel=0 8250.nr_uarts=0 i8042.noaux init=/sbin/mabox-init' MABOX_CHECKPOINT_TIMING=1 cargo test --release --locked -p mabox-node --test issue_350_async_reap_ablation -- --ignored --nocapture -> mabox-lab destroy + mabox-lab audit"
+  },
+  "environment": {
+    "provider": "gcp",
+    "region": "us-central1-a",
+    "instance_type": "n2-standard-8",
+    "virtualization": "l1_nested_kvm",
+    "cpu_model": "Intel(R) Xeon(R) CPU @ 2.80GHz",
+    "vcpus": 8,
+    "memory_gib": 31.3,
+    "kernel": "7.0.0-1022-gcp",
+    "firecracker_version": "1.18.0",
+    "guest_kernel": "vmlinux-6.1.102",
+    "object_store_provider": "local"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": false,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "host_hourly_usd": 0.3885,
+    "active_2c_2g_slots_100pct": 4
+  },
+  "suites": {
+    "incremental_diff_off_vs_on_pause_resume": {
+      "measured_cycles": 20,
+      "warmup_cycles": 2,
+      "guest_vcpus": 2,
+      "guest_memory_mib": 512,
+      "off_sync_evict": {
+        "evict_phase_p50_ms": 26.431,
+        "evict_phase_p95_ms": 69.054,
+        "evict_phase_mean_ms": 36.667,
+        "pause_p50_ms": 301.942,
+        "pause_p95_ms": 323.023,
+        "pause_mean_ms": 295.689,
+        "resume_p50_ms": 188.975,
+        "resume_p95_ms": 193.607,
+        "exec_p50_ms": 12.511,
+        "enqueued_total": 0,
+        "sync_fallbacks_total": 22,
+        "leftover_tombstones": 0,
+        "leftover_reaping_pins": 0
+      },
+      "on_async_reap": {
+        "evict_phase_p50_ms": 0.117,
+        "evict_phase_p95_ms": 0.208,
+        "evict_phase_mean_ms": 0.127,
+        "evict_phase_p50_speedup_x": 225.91,
+        "evict_phase_p95_speedup_x": 331.99,
+        "pause_p50_ms": 253.181,
+        "pause_p95_ms": 304.402,
+        "pause_mean_ms": 259.930,
+        "pause_p50_delta_ms": -48.761,
+        "pause_p50_reduction_pct": 16.15,
+        "resume_p50_ms": 188.125,
+        "resume_p95_ms": 199.536,
+        "exec_p50_ms": 12.060,
+        "enqueued_total": 22,
+        "completed_total": 22,
+        "sync_fallbacks_total": 0,
+        "leftover_tombstones": 0,
+        "leftover_reaping_pins": 0
+      }
+    },
+    "rapid_100_cycle_pause_immediate_resume_stress": {
+      "cycles": 100,
+      "evict_phase_p50_ms": 0.122,
+      "evict_phase_p95_ms": 0.218,
+      "evict_phase_mean_ms": 0.131,
+      "pause_p50_ms": 256.688,
+      "pause_p95_ms": 320.340,
+      "resume_p50_ms": 193.131,
+      "resume_p95_ms": 208.363,
+      "enqueued_total": 100,
+      "completed_total": 100,
+      "sync_fallbacks_total": 0,
+      "leftover_tombstones": 0,
+      "leftover_reaping_pins": 0,
+      "leaked_firecracker_procs": 0,
+      "guest_ram_ticks_verified": 100
+    },
+    "ublk_cow_off_vs_on_pause_resume": {
+      "measured_cycles": 5,
+      "warmup_cycles": 1,
+      "off_sync_evict": {
+        "evict_phase_p50_ms": 43.811,
+        "evict_phase_p95_ms": 47.008,
+        "evict_phase_mean_ms": 40.257,
+        "pause_p50_ms": 4926.684,
+        "resume_p50_ms": 164.316,
+        "sync_fallbacks_total": 6,
+        "leftover_tombstones": 0
+      },
+      "on_async_reap": {
+        "evict_phase_p50_ms": 0.084,
+        "evict_phase_p95_ms": 0.185,
+        "evict_phase_mean_ms": 0.091,
+        "evict_phase_p50_speedup_x": 521.56,
+        "pause_p50_ms": 4877.152,
+        "pause_p50_delta_ms": -49.532,
+        "resume_p50_ms": 168.072,
+        "enqueued_total": 6,
+        "completed_total": 6,
+        "leftover_tombstones": 0
+      }
+    },
+    "ilvm_and_rust_formal_verification": {
+      "spec": "formal/ilvm/pause_reap_standby.ilvm",
+      "states_explored": 1020,
+      "edges_explored": 2935,
+      "mutants_killed": 37,
+      "mutants_total": 37,
+      "u64_bound_clipped": false,
+      "invariants": ["INV-S53", "INV-L41"]
+    }
+  }
+}

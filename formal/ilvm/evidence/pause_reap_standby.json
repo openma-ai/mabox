@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "module": "pause_reap_standby",
+  "ilvm_version": "v1.0.0",
+  "recorded_at_utc": "2026-12-31T14:00:00Z",
+  "updated_at_utc": "2026-12-31T14:00:00Z",
+  "spec_path": "formal/ilvm/pause_reap_standby.ilvm",
+  "rust_fsm_path": "crates/mabox-core/src/fsm/node/pause_reap_standby.rs",
+  "paper_tracks": ["ilvm", "runtime", "storage"],
+  "issue": 350,
+  "pr": 0,
+  "invariants": {
+    "safety": [
+      "INV_SYNC_FENCE_BEFORE_PAUSED_ACK",
+      "INV_GENERATION_ISOLATION",
+      "INV_BOUNDED_RAM_AND_PRESSURE_FAIL_CLOSED",
+      "INV_SCAN_ISOLATION_AND_CONSERVATION",
+      "INV_ACK_SOUNDNESS"
+    ],
+    "liveness": [
+      "LIVE_REAPING_DRAINS",
+      "LIVE_PRESSURE_DRAINS_STANDBY",
+      "LIVE_CRASH_RECOVERS_CLEAN",
+      "LIVE_RECONCILE_CONVERGES"
+    ]
+  },
+  "verification": {
+    "status": "OK",
+    "states_explored": 1020,
+    "edges_explored": 2935,
+    "truncated": false,
+    "u64_bound_clipped": false,
+    "reachable_checkpoints": [
+      "async_reap_done",
+      "async_reap_enqueue",
+      "crash_sweep",
+      "immediate_resume",
+      "pause_sync_commit",
+      "pressure_evict",
+      "probation_scan_evict",
+      "standby_main",
+      "standby_probation",
+      "standby_warm_resume",
+      "sync_evict_fallback"
+    ],
+    "unreachable_checkpoints": 0,
+    "mutant_kill": {
+      "killed": 37,
+      "total": 37
+    }
+  },
+  "bugs_caught_by_ilvm": [],
+  "hardware_escaped_bugs": [],
+  "upstream_ilvm_feedback": [],
+  "repro_command": "ilvm check formal/ilvm/pause_reap_standby.ilvm --mutate && cargo test -p mabox-core pause_reap_standby --locked && python3 scripts/check_ilvm_ci.py"
+}

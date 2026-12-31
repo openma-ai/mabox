@@ -16848,6 +16848,33 @@ impl LayerStore {
         self.unpin_owner_unlocked(owner)
     }
 
+    /// Atomically transfers all CAS pins from `from_owner` to a generation-scoped
+    /// `to_owner` (e.g. `reaping-<sandbox_id>-g<gen>`) via O(1) `rename(2)` under
+    /// `pin_lock`, keeping old-generation blobs protected from GC while freeing
+    /// `from_owner` immediately for a newly resumed generation (Issue #350, `INV-S53`).
+    ///
+    /// Returns `Ok(true)` if a pin file was transferred, or `Ok(false)` if
+    /// `from_owner` had no active pin file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either owner name is invalid or renaming fails.
+    pub fn rename_pin_owner(&self, from_owner: &str, to_owner: &str) -> Result<bool, StorageError> {
+        validate_component(from_owner)?;
+        validate_component(to_owner)?;
+        let _pin_guard = self
+            .pin_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let from_path = self.pin_path(from_owner);
+        let to_path = self.pin_path(to_owner);
+        match fs::rename(&from_path, &to_path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
     fn unpin_owner_unlocked(&self, owner: &str) -> Result<(), StorageError> {
         validate_component(owner)?;
         let _pin_guard = self
@@ -31650,5 +31677,81 @@ mod tests {
         let db = b.finalize();
         assert_eq!(da, db);
         assert_ne!(da, [0u8; 32]);
+    }
+
+    #[test]
+    fn rename_pin_owner_preserves_gc_protection_across_generation_handover() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-rename-pin-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+                % 1_000_000
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let store = LayerStore::new(dir.join("cas"));
+        let blob_path = dir.join("blob.bin");
+        fs::write(&blob_path, b"generation-pinned-blob-350").expect("write blob");
+        let blob = store.put_file(&blob_path).expect("put blob");
+
+        // Rejects invalid path components fail-closed.
+        assert!(store.rename_pin_owner("../bad", "reaping-sb-1-g1").is_err());
+        assert!(store.rename_pin_owner("sb-1", "../bad").is_err());
+        // Absent owner returns Ok(false).
+        assert!(
+            !store
+                .rename_pin_owner("sb-missing", "reaping-sb-missing-g1")
+                .expect("absent owner")
+        );
+
+        // Pin under canonical owner `sb-1`, then transfer atomically to `reaping-sb-1-g1`.
+        store.pin("sb-1", &blob.digest).expect("pin sb-1");
+        assert!(
+            store
+                .rename_pin_owner("sb-1", "reaping-sb-1-g1")
+                .expect("transfer pin")
+        );
+        // Canonical owner is now vacated while transferred pin protects the blob from GC.
+        assert!(
+            !store
+                .rename_pin_owner("sb-1", "reaping-sb-1-g2")
+                .expect("canonical vacated")
+        );
+        let pinned_after = store.load_pinned_digests().expect("load pins");
+        assert!(pinned_after.contains(&blob.digest));
+
+        // Unpinning canonical `sb-1` (as if a new gen unpinned) MUST NOT release gen 1's pin.
+        store.unpin_owner("sb-1").expect("unpin canonical");
+        assert!(
+            store
+                .load_pinned_digests()
+                .expect("pins still hold gen 1")
+                .contains(&blob.digest)
+        );
+
+        // Unpinning `reaping-sb-1-g1` cleanly releases the blob.
+        store
+            .unpin_owner("reaping-sb-1-g1")
+            .expect("unpin gen 1 reaping");
+        assert!(
+            !store
+                .load_pinned_digests()
+                .expect("pins released")
+                .contains(&blob.digest)
+        );
+        // Non-NotFound rename error (destination occupied by a directory) MUST propagate Err.
+        store.pin("sb-err", &blob.digest).expect("pin sb-err");
+        fs::create_dir_all(store.root().join("pins").join("reaping-dir-conflict.json"))
+            .expect("create conflicting dir at target pin path");
+        assert!(
+            store
+                .rename_pin_owner("sb-err", "reaping-dir-conflict")
+                .is_err(),
+            "non-NotFound rename error must return Err instead of Ok(false)"
+        );
+        let _ = store.unpin_owner("sb-err");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

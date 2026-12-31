@@ -1,0 +1,607 @@
+// First-Principles ILVM v1.0 specification for Issue #350:
+// Coupled Pause -> AsyncReap / HeadroomStandby(Probation+Main+GDSF) <->
+// ImmediateResume / Destroy / PressureEvict / AgentRestart Protocol.
+//
+// Universal safety & liveness invariants:
+//   1. `INV_SYNC_FENCE_BEFORE_PAUSED_ACK`: Egress fencing and synchronous local
+//      checkpoint commit MUST complete before acknowledging `Paused` or entering
+//      Standby / EvictedHibernated.
+//   2. `INV_GENERATION_ISOLATION`: Strict `(sandbox_id, runtime_generation)`
+//      isolation — an old generation being reaped in `.reaping/<id>-g<gen>`
+//      NEVER overlaps or clobbers a newly resumed generation's canonical dir,
+//      TAP slot, ublk lease, or storage pin.
+//   3. `INV_BOUNDED_RAM_AND_PRESSURE_FAIL_CLOSED`: Reaping and Standby RAM
+//      accounting stays strictly bounded within host headroom (`<= 2` units),
+//      conservation holds (`reaping_ram_units == reaping_slots`,
+//      `standby_ram_units == probation_slots + main_slots`), and host memory
+//      pressure (`>= 75%`) forces fail-closed synchronous eviction instead of
+//      enqueuing new async reaps or Standby entries.
+//   4. `INV_SCAN_ISOLATION_AND_CONSERVATION`: One-shot Probation scan eviction
+//      NEVER evicts proven hot entries resident in `Main`; phase-to-slot
+//      accounting stays exact with zero illegal transitions.
+//   5. `INV_ACK_SOUNDNESS`: Post-effect acknowledgments for every mutating
+//      transition require the underlying kernel/storage effect to have actually
+//      applied across `Rejected | Ambiguous` RPCs.
+//   6. Liveness (`LIVE_REAPING_DRAINS`, `LIVE_PRESSURE_DRAINS_STANDBY`,
+//      `LIVE_CRASH_RECOVERS_CLEAN`, `LIVE_RECONCILE_CONVERGES`): Queued async
+//      reaps, pressure-evicted Standby entries, crash-restart `.reaping/`
+//      tombstones, and uncertain RPC reconciliations all drain deterministically
+//      to zero with zero leaked PIDs, TAP slots, or tombstones.
+
+module pause_reap_standby version 1
+
+type SandboxPhase = enum {
+  Running,
+  Paused,
+  StandbyProbation,
+  StandbyMain,
+  EvictedHibernated,
+  Destroyed,
+}
+
+state PauseReapStandby {
+  sb_phase: SandboxPhase = Running,
+  sb_gen: u64 = 1,
+  egress_fenced: bool = false,
+  checkpoint_committed: bool = false,
+  live_dir_gen: u64 = 1,
+  live_tap_gen: u64 = 1,
+  live_pin_gen: u64 = 1,
+  reaping_tombstone_gen: u64 = 0,
+  reaping_slots: u64 = 0,
+  reaping_ram_units: u64 = 0,
+  probation_slots: u64 = 0,
+  main_slots: u64 = 0,
+  standby_ram_units: u64 = 0,
+  ghost_hot: bool = false,
+  host_under_pressure: bool = false,
+  agent_crashed: bool = false,
+  needs_reconcile: bool = false,
+  pause_acked: bool = false,
+  enqueue_reap_acked: bool = false,
+  sync_evict_acked: bool = false,
+  reap_done_acked: bool = false,
+  resume_new_gen_acked: bool = false,
+  probation_acked: bool = false,
+  main_acked: bool = false,
+  warm_resume_acked: bool = false,
+  scan_evict_acked: bool = false,
+  pressure_evict_acked: bool = false,
+  recovery_acked: bool = false,
+  ever_unfenced_pause: bool = false,
+  ever_gen_clobber: bool = false,
+  ever_budget_breach: bool = false,
+  ever_scan_evicted_main: bool = false,
+  ever_illegal_transition: bool = false,
+}
+
+effects {
+  mutating apply_pause_fence_and_commit() -> ()
+    apply {
+      if sb_phase == Running && !agent_crashed {
+        egress_fenced = true;
+        checkpoint_committed = true;
+        warm_resume_acked = false;
+        resume_new_gen_acked = false;
+        sb_phase = Paused;
+      } else {
+        if !(sb_phase == Paused && egress_fenced && checkpoint_committed && !pause_acked) {
+          ever_illegal_transition = true;
+        }
+      }
+    };
+
+  mutating apply_enqueue_async_reap() -> ()
+    apply {
+      if sb_phase == Paused && egress_fenced && checkpoint_committed && !host_under_pressure && !agent_crashed && reaping_slots == 0 && reaping_tombstone_gen == 0 && reaping_ram_units + standby_ram_units < 2 {
+        reaping_tombstone_gen = sb_gen;
+        live_dir_gen = 0;
+        live_tap_gen = 0;
+        live_pin_gen = 0;
+        reaping_slots = 1;
+        reaping_ram_units = 1;
+        reap_done_acked = false;
+        sync_evict_acked = false;
+        scan_evict_acked = false;
+        pressure_evict_acked = false;
+        sb_phase = EvictedHibernated;
+      } else {
+        if !(sb_phase == EvictedHibernated && reaping_tombstone_gen == sb_gen && reaping_slots == 1 && !enqueue_reap_acked) {
+          if host_under_pressure || reaping_slots > 0 || reaping_ram_units + standby_ram_units >= 2 {
+            ever_budget_breach = true;
+          } else {
+            ever_illegal_transition = true;
+          }
+        }
+      }
+    };
+
+  mutating apply_sync_evict_fallback() -> ()
+    apply {
+      if (sb_phase == Paused || sb_phase == StandbyProbation || sb_phase == StandbyMain) && egress_fenced && checkpoint_committed && !agent_crashed {
+        if sb_phase == StandbyProbation && probation_slots > 0 {
+          probation_slots = probation_slots - 1;
+          standby_ram_units = standby_ram_units - 1;
+          probation_acked = false;
+        }
+        if sb_phase == StandbyMain && main_slots > 0 {
+          main_slots = main_slots - 1;
+          standby_ram_units = standby_ram_units - 1;
+          main_acked = false;
+        }
+        live_dir_gen = 0;
+        live_tap_gen = 0;
+        live_pin_gen = 0;
+        enqueue_reap_acked = false;
+        scan_evict_acked = false;
+        sb_phase = EvictedHibernated;
+      } else {
+        if !(sb_phase == EvictedHibernated && live_dir_gen == 0 && live_tap_gen == 0 && live_pin_gen == 0 && !sync_evict_acked && !pressure_evict_acked) {
+          ever_illegal_transition = true;
+        }
+      }
+    };
+
+  mutating apply_reaper_complete() -> ()
+    apply {
+      if reaping_slots == 1 && reaping_tombstone_gen > 0 && !agent_crashed {
+        if reaping_tombstone_gen == live_dir_gen || reaping_tombstone_gen == live_tap_gen || reaping_tombstone_gen == live_pin_gen {
+          ever_gen_clobber = true;
+        }
+        reaping_tombstone_gen = 0;
+        reaping_slots = 0;
+        reaping_ram_units = 0;
+        enqueue_reap_acked = false;
+      } else {
+        if !(reaping_slots == 0 && reaping_tombstone_gen == 0 && !reap_done_acked) {
+          ever_illegal_transition = true;
+        }
+      }
+    };
+
+  mutating apply_immediate_resume_new_gen() -> ()
+    apply {
+      if sb_phase == EvictedHibernated && checkpoint_committed && !agent_crashed && sb_gen == 1 {
+        sb_gen = 2;
+        live_dir_gen = 2;
+        live_tap_gen = 2;
+        live_pin_gen = 2;
+        egress_fenced = false;
+        pause_acked = false;
+        sync_evict_acked = false;
+        scan_evict_acked = false;
+        pressure_evict_acked = false;
+        sb_phase = Running;
+      } else {
+        if !(sb_phase == Running && sb_gen == 2 && live_dir_gen == 2 && !egress_fenced && !resume_new_gen_acked) {
+          ever_illegal_transition = true;
+        }
+      }
+    };
+
+  mutating apply_admit_standby_probation() -> ()
+    apply {
+      if sb_phase == Paused && egress_fenced && checkpoint_committed && !host_under_pressure && !agent_crashed && !ghost_hot && probation_slots == 0 && reaping_ram_units + standby_ram_units < 2 {
+        probation_slots = 1;
+        standby_ram_units = standby_ram_units + 1;
+        sb_phase = StandbyProbation;
+      } else {
+        if !(sb_phase == StandbyProbation && probation_slots == 1 && !probation_acked) {
+          if host_under_pressure || probation_slots > 0 || reaping_ram_units + standby_ram_units >= 2 {
+            ever_budget_breach = true;
+          } else {
+            ever_illegal_transition = true;
+          }
+        }
+      }
+    };
+
+  mutating apply_admit_standby_main() -> ()
+    apply {
+      if sb_phase == Paused && egress_fenced && checkpoint_committed && !host_under_pressure && !agent_crashed && ghost_hot && main_slots == 0 && reaping_ram_units + standby_ram_units < 2 {
+        main_slots = 1;
+        standby_ram_units = standby_ram_units + 1;
+        sb_phase = StandbyMain;
+      } else {
+        if !(sb_phase == StandbyMain && main_slots == 1 && !main_acked) {
+          if host_under_pressure || main_slots > 0 || reaping_ram_units + standby_ram_units >= 2 {
+            ever_budget_breach = true;
+          } else {
+            ever_illegal_transition = true;
+          }
+        }
+      }
+    };
+
+  mutating apply_standby_warm_resume() -> ()
+    apply {
+      if (sb_phase == StandbyProbation || sb_phase == StandbyMain) && !agent_crashed {
+        if sb_phase == StandbyProbation && probation_slots > 0 {
+          probation_slots = probation_slots - 1;
+          standby_ram_units = standby_ram_units - 1;
+          probation_acked = false;
+        }
+        if sb_phase == StandbyMain && main_slots > 0 {
+          main_slots = main_slots - 1;
+          standby_ram_units = standby_ram_units - 1;
+          main_acked = false;
+        }
+        ghost_hot = true;
+        egress_fenced = false;
+        pause_acked = false;
+        sb_phase = Running;
+      } else {
+        if !(sb_phase == Running && ghost_hot && !egress_fenced && !warm_resume_acked) {
+          ever_illegal_transition = true;
+        }
+      }
+    };
+
+  mutating apply_probation_scan_evict() -> ()
+    apply {
+      if sb_phase == StandbyProbation && probation_slots == 1 && !agent_crashed {
+        probation_slots = 0;
+        standby_ram_units = standby_ram_units - 1;
+        probation_acked = false;
+        live_dir_gen = 0;
+        live_tap_gen = 0;
+        live_pin_gen = 0;
+        ghost_hot = true;
+        enqueue_reap_acked = false;
+        sync_evict_acked = false;
+        pressure_evict_acked = false;
+        sb_phase = EvictedHibernated;
+      } else {
+        if sb_phase == StandbyMain {
+          ever_scan_evicted_main = true;
+        } else {
+          if !(sb_phase == EvictedHibernated && probation_slots == 0 && ghost_hot && !scan_evict_acked) {
+            ever_illegal_transition = true;
+          }
+        }
+      }
+    };
+
+  mutating apply_crash_restart_sweep() -> ()
+    apply {
+      if agent_crashed {
+        reaping_tombstone_gen = 0;
+        reaping_slots = 0;
+        reaping_ram_units = 0;
+        probation_slots = 0;
+        main_slots = 0;
+        standby_ram_units = 0;
+        live_dir_gen = 0;
+        live_tap_gen = 0;
+        live_pin_gen = 0;
+        pause_acked = false;
+        enqueue_reap_acked = false;
+        sync_evict_acked = false;
+        reap_done_acked = false;
+        resume_new_gen_acked = false;
+        probation_acked = false;
+        main_acked = false;
+        warm_resume_acked = false;
+        scan_evict_acked = false;
+        pressure_evict_acked = false;
+        sb_phase = Destroyed;
+        agent_crashed = false;
+      } else {
+        if !(sb_phase == Destroyed && !agent_crashed && reaping_tombstone_gen == 0 && standby_ram_units == 0 && !recovery_acked) {
+          ever_illegal_transition = true;
+        }
+      }
+    };
+}
+
+invariant INV_SYNC_FENCE_BEFORE_PAUSED_ACK "Synchronous egress fence and local checkpoint commit MUST precede Paused acknowledgement" {
+  ever_unfenced_pause == false &&
+  (pause_acked => (egress_fenced == true && checkpoint_committed == true)) &&
+  ((sb_phase == Paused || sb_phase == StandbyProbation || sb_phase == StandbyMain || sb_phase == EvictedHibernated) => (egress_fenced == true && checkpoint_committed == true))
+}
+
+invariant INV_GENERATION_ISOLATION "Old-generation reaping in .reaping/<id>-g<gen> NEVER overlaps or clobbers live generation dir, TAP slot, or storage pin" {
+  ever_gen_clobber == false &&
+  (reaping_tombstone_gen > 0 => (reaping_tombstone_gen != live_dir_gen && reaping_tombstone_gen != live_tap_gen && reaping_tombstone_gen != live_pin_gen)) &&
+  (sb_phase == Running => (live_dir_gen == sb_gen && live_tap_gen == sb_gen && live_pin_gen == sb_gen)) &&
+  (sb_phase == EvictedHibernated => (live_dir_gen == 0 && live_tap_gen == 0 && live_pin_gen == 0))
+}
+
+invariant INV_BOUNDED_RAM_AND_PRESSURE_FAIL_CLOSED "Reaping and Standby RAM stay strictly bounded with exact slot conservation" {
+  ever_budget_breach == false &&
+  reaping_slots <= 1 &&
+  probation_slots <= 1 &&
+  main_slots <= 1 &&
+  reaping_ram_units == reaping_slots &&
+  standby_ram_units == probation_slots + main_slots &&
+  reaping_ram_units + standby_ram_units <= 2 &&
+  (reaping_slots == 0 => reaping_tombstone_gen == 0) &&
+  (reaping_slots == 1 => reaping_tombstone_gen > 0)
+}
+
+invariant INV_SCAN_ISOLATION_AND_CONSERVATION "Probation scan eviction NEVER evicts Main; phase-to-slot accounting is exact" {
+  ever_scan_evicted_main == false &&
+  ever_illegal_transition == false &&
+  (sb_phase == StandbyProbation => (probation_slots == 1 && main_slots == 0)) &&
+  (sb_phase == StandbyMain => (main_slots == 1 && probation_slots == 0)) &&
+  ((sb_phase != StandbyProbation && sb_phase != StandbyMain) => (probation_slots == 0 && main_slots == 0))
+}
+
+invariant INV_ACK_SOUNDNESS "Every post-effect acknowledgment requires the underlying kernel/storage effect to have actually applied" {
+  (pause_acked => (egress_fenced == true && checkpoint_committed == true && sb_phase != Running && sb_phase != Destroyed)) &&
+  (enqueue_reap_acked => (reaping_slots == 1 && reaping_tombstone_gen > 0)) &&
+  (sync_evict_acked => (sb_phase == EvictedHibernated && live_dir_gen == 0)) &&
+  (reap_done_acked => (reaping_slots == 0 && reaping_tombstone_gen == 0)) &&
+  (resume_new_gen_acked => (sb_phase == Running && sb_gen == 2 && live_dir_gen == 2 && !egress_fenced)) &&
+  (probation_acked => (sb_phase == StandbyProbation && probation_slots == 1)) &&
+  (main_acked => (sb_phase == StandbyMain && main_slots == 1)) &&
+  (warm_resume_acked => (sb_phase == Running && ghost_hot && !egress_fenced)) &&
+  (scan_evict_acked => (sb_phase == EvictedHibernated && probation_slots == 0 && ghost_hot)) &&
+  (pressure_evict_acked => (sb_phase == EvictedHibernated && standby_ram_units == 0)) &&
+  (recovery_acked => (sb_phase == Destroyed && !agent_crashed && reaping_tombstone_gen == 0 && standby_ram_units == 0))
+}
+
+eventually strong_fair LIVE_REAPING_DRAINS "Every queued async reap deterministically completes and clears its .reaping/ tombstone" {
+  reaping_slots > 0 ~> (reaping_slots == 0 && reaping_tombstone_gen == 0 && reaping_ram_units == 0)
+}
+
+eventually strong_fair LIVE_PRESSURE_DRAINS_STANDBY "Host memory pressure deterministically drains Standby entries back to zero" {
+  (host_under_pressure && standby_ram_units > 0) ~> (standby_ram_units == 0 && probation_slots == 0 && main_slots == 0)
+}
+
+eventually strong_fair LIVE_CRASH_RECOVERS_CLEAN "Crash-restart deterministically sweeps .reaping/ tombstones and orphan slots" {
+  agent_crashed ~> (!agent_crashed && reaping_tombstone_gen == 0 && reaping_slots == 0 && standby_ram_units == 0)
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES "Uncertain RPC outcomes deterministically reconcile cleanly" {
+  needs_reconcile ~> !needs_reconcile
+}
+
+flow pause_sandbox() requires !needs_reconcile && sb_phase == Running && !agent_crashed {
+  if needs_reconcile || sb_phase != Running || agent_crashed {
+    ever_illegal_transition = true;
+    return Err("illegal_pause");
+  }
+  @pause_sync_commit
+  perform apply_pause_fence_and_commit() on {
+    Rejected => {
+      return Err("pause_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("pause_ambiguous");
+    }
+  };
+  if !egress_fenced || !checkpoint_committed {
+    ever_unfenced_pause = true;
+    return Err("unfenced_pause");
+  }
+  pause_acked = true;
+  return Ok();
+}
+
+flow enqueue_async_reap() requires !needs_reconcile && sb_phase == Paused && pause_acked && !host_under_pressure && !agent_crashed && reaping_slots == 0 && reaping_ram_units + standby_ram_units < 2 {
+  if needs_reconcile || sb_phase != Paused || !pause_acked || host_under_pressure || agent_crashed || reaping_slots > 0 || reaping_ram_units + standby_ram_units >= 2 {
+    ever_budget_breach = true;
+    return Err("illegal_async_reap");
+  }
+  @async_reap_enqueue
+  perform apply_enqueue_async_reap() on {
+    Rejected => {
+      return Err("enqueue_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("enqueue_ambiguous");
+    }
+  };
+  enqueue_reap_acked = true;
+  return Ok();
+}
+
+flow sync_evict_under_pressure_or_full() requires !needs_reconcile && sb_phase == Paused && pause_acked && !agent_crashed && (host_under_pressure || reaping_slots > 0 || reaping_ram_units + standby_ram_units >= 2) {
+  if needs_reconcile || sb_phase != Paused || !pause_acked || agent_crashed {
+    ever_illegal_transition = true;
+    return Err("illegal_sync_evict");
+  }
+  @sync_evict_fallback
+  perform apply_sync_evict_fallback() on {
+    Rejected => {
+      return Err("sync_evict_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("sync_evict_ambiguous");
+    }
+  };
+  sync_evict_acked = true;
+  return Ok();
+}
+
+flow complete_async_reap() requires !needs_reconcile && reaping_slots == 1 && reaping_tombstone_gen > 0 && !agent_crashed {
+  if needs_reconcile || reaping_slots == 0 || reaping_tombstone_gen == 0 || agent_crashed {
+    ever_illegal_transition = true;
+    return Err("illegal_reap_complete");
+  }
+  @async_reap_done
+  perform apply_reaper_complete() on {
+    Rejected => {
+      return Err("reap_complete_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("reap_complete_ambiguous");
+    }
+  };
+  reap_done_acked = true;
+  return Ok();
+}
+
+flow immediate_resume_from_evicted() requires !needs_reconcile && sb_phase == EvictedHibernated && checkpoint_committed && !agent_crashed && sb_gen == 1 {
+  if needs_reconcile || sb_phase != EvictedHibernated || !checkpoint_committed || agent_crashed || sb_gen != 1 {
+    ever_illegal_transition = true;
+    return Err("illegal_resume");
+  }
+  @immediate_resume
+  perform apply_immediate_resume_new_gen() on {
+    Rejected => {
+      return Err("resume_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("resume_ambiguous");
+    }
+  };
+  resume_new_gen_acked = true;
+  return Ok();
+}
+
+flow admit_standby_probation() requires !needs_reconcile && sb_phase == Paused && pause_acked && !host_under_pressure && !agent_crashed && !ghost_hot && probation_slots == 0 && reaping_ram_units + standby_ram_units < 2 {
+  if needs_reconcile || sb_phase != Paused || !pause_acked || host_under_pressure || agent_crashed || ghost_hot || probation_slots > 0 || reaping_ram_units + standby_ram_units >= 2 {
+    ever_budget_breach = true;
+    return Err("illegal_probation_admit");
+  }
+  @standby_probation
+  perform apply_admit_standby_probation() on {
+    Rejected => {
+      return Err("probation_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("probation_ambiguous");
+    }
+  };
+  probation_acked = true;
+  return Ok();
+}
+
+flow admit_standby_main() requires !needs_reconcile && sb_phase == Paused && pause_acked && !host_under_pressure && !agent_crashed && ghost_hot && main_slots == 0 && reaping_ram_units + standby_ram_units < 2 {
+  if needs_reconcile || sb_phase != Paused || !pause_acked || host_under_pressure || agent_crashed || !ghost_hot || main_slots > 0 || reaping_ram_units + standby_ram_units >= 2 {
+    ever_budget_breach = true;
+    return Err("illegal_main_admit");
+  }
+  @standby_main
+  perform apply_admit_standby_main() on {
+    Rejected => {
+      return Err("main_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("main_ambiguous");
+    }
+  };
+  main_acked = true;
+  return Ok();
+}
+
+flow warm_resume_from_standby() requires !needs_reconcile && (sb_phase == StandbyProbation || sb_phase == StandbyMain) && !agent_crashed {
+  if needs_reconcile || (sb_phase != StandbyProbation && sb_phase != StandbyMain) || agent_crashed {
+    ever_illegal_transition = true;
+    return Err("illegal_warm_resume");
+  }
+  @standby_warm_resume
+  perform apply_standby_warm_resume() on {
+    Rejected => {
+      return Err("warm_resume_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("warm_resume_ambiguous");
+    }
+  };
+  warm_resume_acked = true;
+  return Ok();
+}
+
+flow scan_evict_probation_only() requires !needs_reconcile && sb_phase == StandbyProbation && probation_slots == 1 && !agent_crashed {
+  if needs_reconcile || sb_phase != StandbyProbation || probation_slots == 0 || agent_crashed {
+    ever_scan_evicted_main = true;
+    return Err("illegal_scan_evict");
+  }
+  @probation_scan_evict
+  perform apply_probation_scan_evict() on {
+    Rejected => {
+      return Err("scan_evict_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("scan_evict_ambiguous");
+    }
+  };
+  scan_evict_acked = true;
+  return Ok();
+}
+
+flow enter_host_pressure() requires !needs_reconcile && !host_under_pressure && !agent_crashed && (sb_phase == Paused || sb_phase == StandbyProbation || sb_phase == StandbyMain) {
+  if needs_reconcile || host_under_pressure || agent_crashed {
+    ever_illegal_transition = true;
+    return Err("illegal_pressure");
+  }
+  host_under_pressure = true;
+  return Ok();
+}
+
+flow pressure_evict_standby() requires !needs_reconcile && host_under_pressure && !agent_crashed && (sb_phase == StandbyProbation || sb_phase == StandbyMain) {
+  if needs_reconcile || !host_under_pressure || agent_crashed || (sb_phase != StandbyProbation && sb_phase != StandbyMain) {
+    ever_illegal_transition = true;
+    return Err("illegal_pressure_evict");
+  }
+  @pressure_evict
+  perform apply_sync_evict_fallback() on {
+    Rejected => {
+      return Err("pressure_evict_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("pressure_evict_ambiguous");
+    }
+  };
+  pressure_evict_acked = true;
+  return Ok();
+}
+
+flow clear_host_pressure() requires !needs_reconcile && host_under_pressure && standby_ram_units == 0 && !agent_crashed {
+  if needs_reconcile || !host_under_pressure || standby_ram_units > 0 || agent_crashed {
+    ever_illegal_transition = true;
+    return Err("illegal_clear_pressure");
+  }
+  host_under_pressure = false;
+  return Ok();
+}
+
+flow agent_crash() requires !needs_reconcile && !agent_crashed && sb_phase != Destroyed && (reaping_slots > 0 || standby_ram_units > 0) {
+  if needs_reconcile || agent_crashed || sb_phase == Destroyed {
+    ever_illegal_transition = true;
+    return Err("illegal_crash");
+  }
+  agent_crashed = true;
+  return Ok();
+}
+
+flow crash_restart_recover() requires !needs_reconcile && agent_crashed {
+  if needs_reconcile || !agent_crashed {
+    ever_illegal_transition = true;
+    return Err("illegal_recover");
+  }
+  @crash_sweep
+  perform apply_crash_restart_sweep() on {
+    Rejected => {
+      return Err("recover_rejected");
+    }
+    Ambiguous => {
+      needs_reconcile = true;
+      return Err("recover_ambiguous");
+    }
+  };
+  recovery_acked = true;
+  return Ok();
+}
+
+flow reconcile_uncertain() requires needs_reconcile {
+  if !needs_reconcile {
+    ever_illegal_transition = true;
+    return Err("reconcile_clean");
+  }
+  needs_reconcile = false;
+  return Ok();
+}

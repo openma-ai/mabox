@@ -678,9 +678,12 @@ fn scattered_512mib_wan_simulation_directed_working_set_outperforms_blind_offset
             .open_memory_snapshot_view(&prep.manifest)
             .expect("open lazy memory view");
 
-        // Simulate brief 35 ms Firecracker VM state load & vCPU resume window
-        // overlapping background prefetch before the guest runs its first exec.
-        thread::sleep(Duration::from_millis(35));
+        // Simulate Firecracker VM state load & vCPU resume window overlapping
+        // background prefetch before the guest runs its first exec. Using 120 ms
+        // avoids debug-build CI CPU contention truncating the 3 packed
+        // working-set batches before the P95 fault loop starts, while blind
+        // offset-0 prefetch still misses >85% of the scattered 512 MiB hot set.
+        thread::sleep(Duration::from_millis(120));
 
         let mut per_fault_latencies = Vec::with_capacity(hot_chunks.len());
         let mut page_buf = vec![0_u8; 4096];

@@ -3464,18 +3464,6 @@ mod tests {
         let src_vol_dir = rt.volumes_root().join("acme").join("v1");
         fs::create_dir_all(&src_vol_dir).expect("src_vol_dir");
         fs::write(src_vol_dir.join("state.txt"), b"persisted-volume-data").expect("state");
-        let exported_vol = rt
-            .prepare_migration_volume_export("acme", "v1")
-            .expect("export vol ext4");
-        assert!(exported_vol.is_file());
-        rt.finalize_migration_volume_import("acme", "v2", &exported_vol)
-            .expect("import vol ext4");
-        assert!(!exported_vol.exists());
-        assert_eq!(
-            fs::read(rt.volumes_root().join("acme").join("v2").join("state.txt"))
-                .expect("read imported vol"),
-            b"persisted-volume-data"
-        );
 
         let mig_cp = rt.migration_checkpoint_dir("sb-1", "cp-1");
         assert!(mig_cp.ends_with(Path::new("sb-1").join("cp-1")));
@@ -3484,17 +3472,7 @@ mod tests {
                 .is_err()
         );
 
-        let src_cp_dir = rt.checkpoint_dir("sb-1", "cp-1");
-        fs::create_dir_all(src_cp_dir.join("rootfs")).expect("cp rootfs");
-        fs::write(src_cp_dir.join("rootfs/app.txt"), b"checkpoint-rootfs-data").expect("app");
-        fs::write(src_cp_dir.join("checkpoint.json"), b"{}").expect("meta");
-        let exported_cp = rt
-            .prepare_migration_checkpoint_export("sb-1", "cp-1")
-            .expect("export cp ext4");
-        assert!(exported_cp.join("rootfs.ext4").is_file());
-        assert!(exported_cp.join("checkpoint.json").is_file());
-
-        // Missing rootfs.ext4 fails closed.
+        // Missing rootfs.ext4 fails closed even without external e2fsprogs.
         let bad_cp_dir = dir.join("bad-cp");
         fs::create_dir_all(&bad_cp_dir).expect("bad_cp");
         assert!(
@@ -3502,19 +3480,59 @@ mod tests {
                 .is_err()
         );
 
-        // Pre-populate stale file in target rootfs to exercise dst_dir.exists() cleanup.
-        let dst_cp_dir = rt.checkpoint_dir("sb-2", "cp-1");
-        fs::create_dir_all(dst_cp_dir.join("rootfs")).expect("dst_cp_dir");
-        fs::write(dst_cp_dir.join("rootfs/stale.txt"), b"stale").expect("stale");
-        rt.finalize_migration_checkpoint_import("sb-2", "cp-1", &exported_cp)
-            .expect("import cp ext4");
-        assert!(!exported_cp.exists());
-        assert!(!dst_cp_dir.join("rootfs/stale.txt").exists());
-        assert_eq!(
-            fs::read(dst_cp_dir.join("rootfs/app.txt")).expect("read imported rootfs"),
-            b"checkpoint-rootfs-data"
-        );
-        assert!(dst_cp_dir.join("checkpoint.json").is_file());
+        // Real mke2fs + debugfs round-trip (always enforced on Linux; optional on
+        // non-Linux hosts such as CI macOS runners that do not preinstall e2fsprogs).
+        let has_e2fs = cfg!(target_os = "linux")
+            || (Command::new(find_e2fs_tool("mke2fs"))
+                .arg("-V")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+                && Command::new(find_e2fs_tool("debugfs"))
+                    .arg("-V")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success()));
+        if has_e2fs {
+            let exported_vol = rt
+                .prepare_migration_volume_export("acme", "v1")
+                .expect("export vol ext4");
+            assert!(exported_vol.is_file());
+            rt.finalize_migration_volume_import("acme", "v2", &exported_vol)
+                .expect("import vol ext4");
+            assert!(!exported_vol.exists());
+            assert_eq!(
+                fs::read(rt.volumes_root().join("acme").join("v2").join("state.txt"))
+                    .expect("read imported vol"),
+                b"persisted-volume-data"
+            );
+
+            let src_cp_dir = rt.checkpoint_dir("sb-1", "cp-1");
+            fs::create_dir_all(src_cp_dir.join("rootfs")).expect("cp rootfs");
+            fs::write(src_cp_dir.join("rootfs/app.txt"), b"checkpoint-rootfs-data").expect("app");
+            fs::write(src_cp_dir.join("checkpoint.json"), b"{}").expect("meta");
+            let exported_cp = rt
+                .prepare_migration_checkpoint_export("sb-1", "cp-1")
+                .expect("export cp ext4");
+            assert!(exported_cp.join("rootfs.ext4").is_file());
+            assert!(exported_cp.join("checkpoint.json").is_file());
+
+            // Pre-populate stale file in target rootfs to exercise dst_dir.exists() cleanup.
+            let dst_cp_dir = rt.checkpoint_dir("sb-2", "cp-1");
+            fs::create_dir_all(dst_cp_dir.join("rootfs")).expect("dst_cp_dir");
+            fs::write(dst_cp_dir.join("rootfs/stale.txt"), b"stale").expect("stale");
+            rt.finalize_migration_checkpoint_import("sb-2", "cp-1", &exported_cp)
+                .expect("import cp ext4");
+            assert!(!exported_cp.exists());
+            assert!(!dst_cp_dir.join("rootfs/stale.txt").exists());
+            assert_eq!(
+                fs::read(dst_cp_dir.join("rootfs/app.txt")).expect("read imported rootfs"),
+                b"checkpoint-rootfs-data"
+            );
+            assert!(dst_cp_dir.join("checkpoint.json").is_file());
+        }
 
         // Invalid ext4 fails unpack_ext4_to_dir.
         let corrupt = dir.join("corrupt.ext4");

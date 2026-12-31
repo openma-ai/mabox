@@ -6150,47 +6150,63 @@ Pages occupied by compressor:                 200000.
             .migration_volume_path("acme", "v2")
             .expect("lns vol path");
         assert!(lns_vol_path.ends_with(std::path::Path::new("acme").join("v2.ext4")));
-        let lns_exported_vol = lns_rt
-            .prepare_migration_volume_export("acme", "v2")
-            .expect("lns export vol");
-        lns_rt
-            .finalize_migration_volume_import("acme", "v3", &lns_exported_vol)
-            .expect("lns finalize vol");
-        assert!(
-            dir.join("lns-work")
-                .join("volumes")
-                .join("acme")
-                .join("v3")
-                .join("data.txt")
-                .is_file()
-        );
         let lns_checkpoint_dir = lns_rt
             .migration_checkpoint_dir("sb-lns", "cp-lns")
             .expect("lns cp dir");
         assert!(lns_checkpoint_dir.ends_with(std::path::Path::new("sb-lns").join("cp-lns")));
-        let lns_src_cp = dir
-            .join("lns-work")
-            .join("checkpoints")
-            .join("sb-lns")
-            .join("cp-lns")
-            .join("rootfs");
-        std::fs::create_dir_all(&lns_src_cp).expect("lns src cp");
-        std::fs::write(lns_src_cp.join("marker.txt"), b"lns-cp").expect("marker");
-        let lns_out_cp = lns_rt
-            .prepare_migration_checkpoint_export("sb-lns", "cp-lns", false)
-            .expect("lns export cp");
-        lns_rt
-            .finalize_migration_checkpoint_import("sb-lns-dst", "cp-lns", &lns_out_cp, false)
-            .expect("lns finalize cp");
-        assert!(
-            dir.join("lns-work")
+        let has_e2fs = cfg!(target_os = "linux")
+            || ["mke2fs", "debugfs"].iter().all(|tool| {
+                let bin = ["/sbin", "/usr/sbin", "/opt/homebrew/opt/e2fsprogs/sbin"]
+                    .iter()
+                    .map(|prefix| std::path::Path::new(prefix).join(tool))
+                    .find(|p| p.is_file())
+                    .unwrap_or_else(|| std::path::PathBuf::from(tool));
+                std::process::Command::new(bin)
+                    .arg("-V")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+        if has_e2fs {
+            let lns_exported_vol = lns_rt
+                .prepare_migration_volume_export("acme", "v2")
+                .expect("lns export vol");
+            lns_rt
+                .finalize_migration_volume_import("acme", "v3", &lns_exported_vol)
+                .expect("lns finalize vol");
+            assert!(
+                dir.join("lns-work")
+                    .join("volumes")
+                    .join("acme")
+                    .join("v3")
+                    .join("data.txt")
+                    .is_file()
+            );
+            let lns_src_cp = dir
+                .join("lns-work")
                 .join("checkpoints")
-                .join("sb-lns-dst")
+                .join("sb-lns")
                 .join("cp-lns")
-                .join("rootfs")
-                .join("marker.txt")
-                .is_file()
-        );
+                .join("rootfs");
+            std::fs::create_dir_all(&lns_src_cp).expect("lns src cp");
+            std::fs::write(lns_src_cp.join("marker.txt"), b"lns-cp").expect("marker");
+            let lns_out_cp = lns_rt
+                .prepare_migration_checkpoint_export("sb-lns", "cp-lns", false)
+                .expect("lns export cp");
+            lns_rt
+                .finalize_migration_checkpoint_import("sb-lns-dst", "cp-lns", &lns_out_cp, false)
+                .expect("lns finalize cp");
+            assert!(
+                dir.join("lns-work")
+                    .join("checkpoints")
+                    .join("sb-lns-dst")
+                    .join("cp-lns")
+                    .join("rootfs")
+                    .join("marker.txt")
+                    .is_file()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

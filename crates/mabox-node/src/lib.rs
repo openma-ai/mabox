@@ -21929,6 +21929,7 @@ pub(crate) mod test_script_util {
     fn firecracker_migration_paths_export_and_import_round_trip() {
         use crate::{FirecrackerRuntime, FirecrackerRuntimeConfig};
         use std::fs;
+        use std::path::Path;
         let dir = std::env::temp_dir().join(format!("mabox-fc-mig-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");

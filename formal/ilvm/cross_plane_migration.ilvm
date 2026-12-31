@@ -1,0 +1,376 @@
+// First-Principles ILVM v1.0 specification for Issue #243:
+// Cross-Control-Plane Same-Architecture Migration Protocol
+// (Fail-Closed Arch/Hypervisor Compatibility Gate, Single-Writer Anti-Split-Brain
+// Cutover, Sparse Payload SHA-256 Integrity, and RPO=0 Rollback).
+//
+// Universal safety & liveness invariants:
+//   1. Single-writer exclusivity (zero split-brain): Source and Target NEVER
+//      simultaneously hold active write authority on the migrated sandbox/RWO
+//      volume (`INV_SINGLE_WRITER_NO_SPLIT_BRAIN`).
+//   2. Fail-closed compatibility gate: Memory migration strictly requires
+//      same-arch AND same-hypervisor; Disk migration strictly requires
+//      same-arch; incompatible pairs NEVER admit (`INV_COMPAT_GATE_FAIL_CLOSED`).
+//   3. Verified payload before hydration: Target NEVER hydrates or accepts
+//      traffic before Source is quiesced/fenced AND sparse volume + checkpoint
+//      bundles pass SHA-256 verification (`INV_VERIFIED_TRANSFER_BEFORE_HYDRATE`).
+//   4. Monotonic cutover & RPO=0 rollback: Once CutoverCommitted, Source stays
+//      fenced permanently and rollback is forbidden; any pre-commit failure
+//      cleanly purges uncommitted target staging and restores Source write
+//      authority with zero data loss (`INV_COMMIT_MONOTONIC_AND_RPO_ZERO`).
+//   5. Post-effect acknowledgment soundness across `Rejected | Ambiguous |
+//      Cancel(applied=true)` RPCs (`INV_ACK_SOUNDNESS`).
+//   6. Liveness: In-flight migrations eventually converge to CutoverCommitted
+//      or RolledBack; uncertain RPCs reconcile cleanly
+//      (`LIVE_MIGRATION_CONVERGES`, `LIVE_RECONCILE_CONVERGES`).
+
+module cross_plane_migration version 1
+
+type MigrationPhase = enum {
+  SourceActive,
+  SourceQuiesced,
+  Transferred,
+  TargetHydrated,
+  CutoverCommitted,
+  RolledBack,
+}
+
+type MigrationMode = enum {
+  NoneMode,
+  MemoryMode,
+  DiskMode,
+}
+
+state CrossPlaneMigration {
+  phase: MigrationPhase = SourceActive,
+  mode: MigrationMode = NoneMode,
+  same_arch: bool = true,
+  same_hypervisor: bool = false,
+  source_writer: bool = true,
+  target_writer: bool = false,
+  source_fenced: bool = false,
+  source_epoch: u64 = 1,
+  payload_verified: bool = false,
+  target_staged: bool = false,
+  compat_violation: bool = false,
+  capability_rebound: bool = false,
+  split_brain_fault: bool = false,
+  illegal_transition_fault: bool = false,
+  quiesce_acked: bool = false,
+  transfer_acked: bool = false,
+  hydrate_acked: bool = false,
+  cutover_acked: bool = false,
+  rollback_acked: bool = false,
+  needs_reconcile: bool = false,
+  reconcile_while_clean: bool = false,
+}
+
+effects {
+  mutating apply_quiesce_memory() -> ()
+    apply {
+      if phase == SourceActive && source_writer == true && same_arch == true && same_hypervisor == true {
+        source_writer = false;
+        source_epoch = 2;
+        mode = MemoryMode;
+        phase = SourceQuiesced;
+      } else {
+        if !(phase == SourceQuiesced && mode == MemoryMode && source_writer == false && source_epoch == 2 && quiesce_acked == false) {
+          if same_arch == false || same_hypervisor == false {
+            compat_violation = true;
+          } else {
+            illegal_transition_fault = true;
+          }
+        }
+      }
+    };
+
+  mutating apply_quiesce_disk() -> ()
+    apply {
+      if phase == SourceActive && source_writer == true && same_arch == true {
+        source_writer = false;
+        source_epoch = 2;
+        mode = DiskMode;
+        phase = SourceQuiesced;
+      } else {
+        if !(phase == SourceQuiesced && mode == DiskMode && source_writer == false && source_epoch == 2 && quiesce_acked == false) {
+          if same_arch == false {
+            compat_violation = true;
+          } else {
+            illegal_transition_fault = true;
+          }
+        }
+      }
+    };
+
+  mutating apply_transfer_verified() -> ()
+    apply {
+      if phase == SourceQuiesced && source_writer == false && target_writer == false {
+        payload_verified = true;
+        target_staged = true;
+        phase = Transferred;
+      } else {
+        if !(phase == Transferred && payload_verified == true && target_staged == true && transfer_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+
+  mutating apply_hydrate_target() -> ()
+    apply {
+      if phase == Transferred && source_writer == false && payload_verified == true && target_staged == true {
+        target_writer = true;
+        phase = TargetHydrated;
+      } else {
+        if !(phase == TargetHydrated && target_writer == true && hydrate_acked == false) {
+          if source_writer == true {
+            split_brain_fault = true;
+          } else {
+            illegal_transition_fault = true;
+          }
+        }
+      }
+    };
+
+  mutating apply_commit_cutover() -> ()
+    apply {
+      if phase == TargetHydrated && source_writer == false && target_writer == true {
+        source_fenced = true;
+        source_epoch = 3;
+        phase = CutoverCommitted;
+      } else {
+        if !(phase == CutoverCommitted && source_fenced == true && source_epoch == 3 && cutover_acked == false) {
+          illegal_transition_fault = true;
+        }
+      }
+    };
+
+  mutating apply_rollback_to_source() -> ()
+    apply {
+      if (phase == SourceQuiesced || phase == Transferred) && source_fenced == false && target_writer == false {
+        target_staged = false;
+        payload_verified = false;
+        source_writer = true;
+        source_epoch = 3;
+        phase = RolledBack;
+      } else {
+        if !(phase == RolledBack && target_staged == false && source_writer == true && source_epoch == 3 && rollback_acked == false) {
+          if target_writer == true || phase == CutoverCommitted {
+            split_brain_fault = true;
+          } else {
+            illegal_transition_fault = true;
+          }
+        }
+      }
+    };
+}
+
+invariant INV_SINGLE_WRITER_NO_SPLIT_BRAIN
+  "Source and Target NEVER simultaneously hold active write authority on the migrated sandbox/RWO volume" {
+  split_brain_fault == false &&
+  illegal_transition_fault == false &&
+  reconcile_while_clean == false &&
+  !(source_writer == true && target_writer == true) &&
+  (phase == SourceActive => (source_writer == true && target_writer == false && source_fenced == false)) &&
+  (phase == SourceQuiesced => (source_writer == false && target_writer == false)) &&
+  (phase == Transferred => (source_writer == false && target_writer == false)) &&
+  (phase == TargetHydrated => (source_writer == false && target_writer == true)) &&
+  (phase == CutoverCommitted => (source_writer == false && target_writer == true && source_fenced == true)) &&
+  (phase == RolledBack => (source_writer == true && target_writer == false && source_fenced == false && target_staged == false))
+}
+
+invariant INV_COMPAT_GATE_FAIL_CLOSED
+  "Memory migration strictly requires same_arch && same_hypervisor; Disk migration strictly requires same_arch; target capabilities are immutable once negotiated" {
+  compat_violation == false &&
+  capability_rebound == false &&
+  (mode == MemoryMode => (same_arch == true && same_hypervisor == true)) &&
+  (mode == DiskMode => same_arch == true)
+}
+
+invariant INV_VERIFIED_TRANSFER_BEFORE_HYDRATE
+  "Target NEVER hydrates or serves writes before Source is quiesced and sparse payload passes SHA-256 verification" {
+  (target_writer == true => (payload_verified == true && target_staged == true && source_writer == false && source_epoch >= 2)) &&
+  ((phase == Transferred || phase == TargetHydrated || phase == CutoverCommitted) => (payload_verified == true && target_staged == true))
+}
+
+invariant INV_COMMIT_MONOTONIC_AND_RPO_ZERO
+  "CutoverCommitted permanently fences Source and forbids rollback; RolledBack cleanly restores Source write authority" {
+  !(cutover_acked == true && rollback_acked == true) &&
+  (source_fenced == true => (phase == CutoverCommitted && source_writer == false && target_writer == true))
+}
+
+invariant INV_ACK_SOUNDNESS
+  "Every caller-visible migration phase ack strictly requires committed underlying state" {
+  (quiesce_acked == true => (phase != SourceActive && mode != NoneMode && source_epoch >= 2)) &&
+  (transfer_acked == true => (phase == Transferred || phase == TargetHydrated || phase == CutoverCommitted || phase == RolledBack)) &&
+  (hydrate_acked == true => (phase == TargetHydrated || phase == CutoverCommitted)) &&
+  (cutover_acked == true => (phase == CutoverCommitted && source_fenced == true && target_writer == true && source_writer == false)) &&
+  (rollback_acked == true => (phase == RolledBack && source_writer == true && target_writer == false && target_staged == false))
+}
+
+eventually strong_fair LIVE_MIGRATION_CONVERGES
+  "Every quiesced or transferred migration eventually converges to CutoverCommitted or RolledBack" {
+  (phase == SourceQuiesced || phase == Transferred || phase == TargetHydrated) ~> (phase == CutoverCommitted || phase == RolledBack)
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES
+  "Uncertain cross-plane RPC outcomes always reconcile cleanly" {
+  needs_reconcile == true ~> needs_reconcile == false
+}
+
+// Configure environment capability: same hypervisor available (e.g., Firecracker->Firecracker or AppleVz->AppleVz).
+flow detect_same_hypervisor()
+  requires phase == SourceActive && same_hypervisor == false && needs_reconcile == false
+{
+  if phase != SourceActive || same_hypervisor == true || needs_reconcile == true {
+    capability_rebound = true;
+    return Err("capability_rebound");
+  }
+  same_hypervisor = true;
+  return Ok();
+}
+
+// Start Memory migration (only admitted when same_arch && same_hypervisor).
+flow quiesce_for_memory_migration()
+  requires phase == SourceActive && source_writer == true && same_arch == true && same_hypervisor == true && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @quiesce_mem
+  perform apply_quiesce_memory() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("quiesce_mem_rejected");
+    },
+    Ambiguous => {
+      return Err("quiesce_mem_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  quiesce_acked = true;
+  return Ok();
+}
+
+// Start Disk migration (admitted when same_arch across same or different hypervisor, e.g., AppleVz arm64 -> Firecracker arm64).
+flow quiesce_for_disk_migration()
+  requires phase == SourceActive && source_writer == true && same_arch == true && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @quiesce_disk
+  perform apply_quiesce_disk() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("quiesce_disk_rejected");
+    },
+    Ambiguous => {
+      return Err("quiesce_disk_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  quiesce_acked = true;
+  return Ok();
+}
+
+// Stream sparse volume blocks + checkpoint bundle and verify SHA-256 on target.
+flow transfer_and_verify_payload()
+  requires phase == SourceQuiesced && source_writer == false && target_writer == false && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @transfer_payload
+  perform apply_transfer_verified() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("transfer_rejected");
+    },
+    Ambiguous => {
+      return Err("transfer_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  transfer_acked = true;
+  return Ok();
+}
+
+// Hydrate and start target sandbox after SHA-256 verification succeeds.
+flow hydrate_target_sandbox()
+  requires phase == Transferred && source_writer == false && payload_verified == true && target_staged == true && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @hydrate_target
+  perform apply_hydrate_target() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("hydrate_rejected");
+    },
+    Ambiguous => {
+      return Err("hydrate_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  hydrate_acked = true;
+  return Ok();
+}
+
+// Permanently fence source and commit cutover once target is healthy.
+flow commit_cutover_and_fence_source()
+  requires phase == TargetHydrated && source_writer == false && target_writer == true && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @commit_cutover
+  perform apply_commit_cutover() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("cutover_rejected");
+    },
+    Ambiguous => {
+      return Err("cutover_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  cutover_acked = true;
+  return Ok();
+}
+
+// Pre-hydrate failure rollback: purge uncommitted target staging and resume Source with RPO=0.
+flow rollback_uncommitted_migration()
+  requires (phase == SourceQuiesced || phase == Transferred) && source_fenced == false && target_writer == false && needs_reconcile == false
+{
+  needs_reconcile = true;
+  @rollback_source
+  perform apply_rollback_to_source() on {
+    Rejected => {
+      needs_reconcile = false;
+      return Err("rollback_rejected");
+    },
+    Ambiguous => {
+      return Err("rollback_ambiguous");
+    }
+  };
+  needs_reconcile = false;
+  rollback_acked = true;
+  return Ok();
+}
+
+// Reconcile uncertain cross-plane RPC outcome by polling authoritative source & target state.
+flow reconcile_ambiguous_rpc()
+  requires needs_reconcile == true
+{
+  if needs_reconcile == false {
+    reconcile_while_clean = true;
+    return Err("reconcile_not_needed");
+  }
+  if phase == SourceActive {
+    quiesce_acked = false;
+  }
+  if phase == SourceActive || phase == SourceQuiesced {
+    transfer_acked = false;
+  }
+  if phase != TargetHydrated && phase != CutoverCommitted {
+    hydrate_acked = false;
+  }
+  if phase != CutoverCommitted {
+    cutover_acked = false;
+  }
+  if phase != RolledBack {
+    rollback_acked = false;
+  }
+  needs_reconcile = false;
+  return Ok();
+}

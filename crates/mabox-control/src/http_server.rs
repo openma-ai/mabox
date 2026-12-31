@@ -4058,6 +4058,21 @@ impl ControlServer {
         self.repo.get_public_sandbox(&key).await
     }
 
+    /// Registers an externally imported checkpoint record (Issue #243
+    /// cross-control-plane migration) across whichever control-plane storage
+    /// backend is active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when the checkpoint ID is invalid or storage
+    /// persistence fails.
+    pub async fn upsert_imported_checkpoint(
+        &self,
+        record: &crate::CheckpointRecord,
+    ) -> Result<crate::CheckpointRecord, ControlError> {
+        self.repo.upsert_checkpoint(record).await
+    }
+
     /// Wakes a `Paused` or `Dormant` sandbox (via `Resume` when assigned to a
     /// live node, or `Restore` when unassigned/evicted), waits up to `wait_ms`
     /// for the transition to settle, and records wake activity to prevent
@@ -21004,7 +21019,7 @@ pub type UpgradedStreamHandler = Box<
 
 /// Callback invoked once the full HTTP request body has been collected for an
 /// intercepted route that returns custom response headers (e.g. local
-/// `*.mabox.localhost` HTTP reverse proxy).
+/// `*.mabox.localhost` HTTP reverse proxy or chunked sparse migration import).
 pub type InterceptHeadersBodyHandler = Box<
     dyn FnOnce(
             Vec<u8>,
@@ -40368,6 +40383,41 @@ mod tests {
         assert_eq!(fast_woken.private_networks.len(), 1);
         assert_eq!(fast_woken.private_networks[0].network.network_id, "net-1");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn control_server_upsert_imported_checkpoint_persists_record() {
+        let dir = std::env::temp_dir().join(format!("mbx-ctrl-upsert-cp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = Arc::new(crate::SqliteStore::open(dir.join("control.sqlite")).expect("sqlite"));
+        let server = ControlServer::from_repository(store).expect("server");
+        let record = crate::CheckpointRecord {
+            tenant: "default".to_owned(),
+            sandbox: "sb-mig-1".to_owned(),
+            checkpoint_id: "cp-mig-1".to_owned(),
+            status: crate::CheckpointStatus::default(),
+            pool: "default".to_owned(),
+            node_id: Some("node-1".to_owned()),
+            storage_bytes: Some(1024),
+            compat_class_id: None,
+            gpu_compat: None,
+            created_unix_ms: 1_700_000_000_000,
+            deleted_unix_ms: None,
+            error: None,
+            remote_state: crate::CheckpointRemoteState::Durable,
+            durable_unix_ms: Some(1_700_000_000_000),
+            snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
+            metadata: std::collections::BTreeMap::new(),
+            attestation: None,
+        };
+        let saved = server
+            .upsert_imported_checkpoint(&record)
+            .await
+            .expect("upsert imported checkpoint");
+        assert_eq!(saved.checkpoint_id, "cp-mig-1");
+        assert_eq!(saved.sandbox, "sb-mig-1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

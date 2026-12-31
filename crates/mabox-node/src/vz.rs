@@ -3241,6 +3241,33 @@ impl AppleVzRuntime {
             .join(sanitize_component(checkpoint_id))
     }
 
+    pub(crate) fn migration_checkpoint_dir(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> PathBuf {
+        self.checkpoint_dir(source_sandbox, checkpoint_id)
+    }
+
+    pub(crate) fn migration_volume_path(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, AppleVzRuntimeError> {
+        let safe_tenant = crate::storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(AppleVzRuntimeError::Policy)?;
+        let safe_vol = crate::storage_mounts::sanitize_volume_path_segment(volume_id, "volume_id")
+            .map_err(AppleVzRuntimeError::Policy)?;
+        let volumes_root = self.volumes_root();
+        Ok(
+            crate::storage_mounts::resolve_persistent_volume_backing_path(
+                &volumes_root,
+                &safe_tenant,
+                &safe_vol,
+            ),
+        )
+    }
+
     /// Removes a persisted `AppleVz` checkpoint directory and CAS manifest, then
     /// runs best-effort local/remote GC to reclaim unreferenced blobs.
     ///
@@ -4462,9 +4489,6 @@ fn materialize_restored_vz_volume_disks(
     let mut restored_volume_disks = Vec::new();
     for (idx, snap_disk) in volume_disks.iter().enumerate() {
         let cp_vol = cp_dir.join(&snap_disk.file_name);
-        if !cp_vol.is_file() {
-            continue;
-        }
         let matching_policy_vol = policy
             .mounts
             .iter()
@@ -4492,14 +4516,17 @@ fn materialize_restored_vz_volume_disks(
             Some(live_path) if !is_fork => {
                 if live_path.is_file() {
                     live_path
-                } else {
+                } else if cp_vol.is_file() {
                     if let Some(parent) = live_path.parent() {
                         fs::create_dir_all(parent)?;
                     }
                     let _ = clone_file_cow(&cp_vol, &live_path)?;
                     live_path
+                } else {
+                    continue;
                 }
             }
+            _ if !cp_vol.is_file() => continue,
             Some(forked_path) if !forked_path.exists() => {
                 if let Some(parent) = forked_path.parent() {
                     fs::create_dir_all(parent)?;
@@ -6873,6 +6900,94 @@ testWatchdogMain()
             ),
             "vz_helper.swift must extend meshListener and meshDelegate lifetime for process duration"
         );
+
+        // Migration path helpers & restored volume attachment when live volume was imported without cp_vol.
+        let cp_dir = rt.migration_checkpoint_dir("sb-1", "cp-1");
+        assert!(cp_dir.ends_with(Path::new("sb-1").join("cp-1")));
+        let vol_path = rt
+            .migration_volume_path("acme", "data")
+            .expect("vz migration volume path");
+        assert!(vol_path.ends_with(Path::new("acme").join("data.img")));
+        assert!(rt.migration_volume_path("../bad", "data").is_err());
+        assert!(rt.migration_volume_path("acme", "../bad").is_err());
+
+        let mig_cp = dir.join("mig-cp");
+        let mig_sb = dir.join("mig-sb");
+        let mig_vols = dir.join("mig-vols");
+        fs::create_dir_all(&mig_cp).expect("mig_cp");
+        fs::create_dir_all(&mig_sb).expect("mig_sb");
+        let live_vol =
+            crate::storage_mounts::resolve_persistent_volume_backing_path(&mig_vols, "acme", "v1");
+        fs::create_dir_all(live_vol.parent().expect("parent")).expect("vol parent");
+        fs::write(&live_vol, b"migrated-live-ext4").expect("write live_vol");
+
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        pol.mounts.push(mabox_control::MountSpec {
+            name: "v1".to_owned(),
+            kind: MountKind::Volume,
+            source: "v1".to_owned(),
+            mount_path: "/data".to_owned(),
+            read_only: false,
+            volume: Some(mabox_control::VolumeMountConfig {
+                volume_id: "v1".to_owned(),
+                size_mib: 64,
+                driver: mabox_control::VolumeDriverKind::default(),
+                epoch: 0,
+                durable_lsn: 0,
+                shared_posix: None,
+                forked_from: None,
+            }),
+            ..mabox_control::MountSpec::default()
+        });
+        let snap_disks = vec![VzSnapshottedDisk {
+            file_name: "vol_0.img".to_owned(),
+            mount_path: "/data".to_owned(),
+            read_only: false,
+            sync_full: false,
+        }];
+        // 1. Non-fork with pre-imported live volume and absent cp_vol attaches live_vol directly.
+        let attached = materialize_restored_vz_volume_disks(
+            &mig_cp,
+            &mig_sb,
+            &mig_vols,
+            &pol,
+            &snap_disks,
+            "sb-1",
+            "sb-1",
+        )
+        .expect("attach migrated live vol");
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].host_path, live_vol);
+
+        // 2. Fork with absent cp_vol skips cleanly (must not share live_vol).
+        let fork_attached = materialize_restored_vz_volume_disks(
+            &mig_cp,
+            &mig_sb,
+            &mig_vols,
+            &pol,
+            &snap_disks,
+            "sb-2",
+            "sb-1",
+        )
+        .expect("fork absent cp_vol");
+        assert!(fork_attached.is_empty());
+
+        // 3. Non-fork when neither live_vol nor cp_vol exists skips cleanly.
+        fs::remove_file(&live_vol).expect("rm live_vol");
+        let missing_attached = materialize_restored_vz_volume_disks(
+            &mig_cp,
+            &mig_sb,
+            &mig_vols,
+            &pol,
+            &snap_disks,
+            "sb-1",
+            "sb-1",
+        )
+        .expect("missing both");
+        assert!(missing_attached.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

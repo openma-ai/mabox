@@ -2611,6 +2611,210 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns the normalized migration runtime kind used by Issue #243
+    /// cross-control-plane capability negotiation (`INV-SEC18`).
+    #[must_use]
+    pub const fn migration_runtime_kind(
+        &self,
+    ) -> mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind {
+        use mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind;
+        match self {
+            Self::Firecracker(_) => MigrationRuntimeKind::Firecracker,
+            Self::CloudHypervisor(_) => MigrationRuntimeKind::CloudHypervisor,
+            Self::AppleVz(_) => MigrationRuntimeKind::AppleVz,
+            Self::LinuxNamespace(_) => MigrationRuntimeKind::LinuxNs,
+            Self::Wsl(_) => MigrationRuntimeKind::Wsl,
+            Self::GVisor(_) | Self::Crun(_) | Self::Isolate(_) | Self::Container(_) => {
+                MigrationRuntimeKind::Container
+            }
+            Self::InMemory(_) => MigrationRuntimeKind::InMemory,
+        }
+    }
+
+    /// Resolves the host backing file path for a persistent `MountKind::Volume`
+    /// image for sparse cross-plane migration export/import.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on invalid volume identifiers or
+    /// unsupported runtimes.
+    pub fn migration_volume_path(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(runtime) => runtime
+                .migration_volume_path(tenant, volume_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::Firecracker(runtime) => runtime
+                .migration_volume_path(tenant, volume_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::LinuxNamespace(runtime) => runtime
+                .migration_volume_path(tenant, volume_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "persistent block volume export/import is unsupported on this runtime"
+                        .to_owned(),
+                ),
+            )),
+        }
+    }
+
+    /// Prepares a persistent volume `.ext4` image for sparse cross-plane export
+    /// (packs directory tree on `LinuxNamespace`; returns live `.ext4` path on
+    /// `AppleVz` and `Firecracker`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on invalid volume identifiers, missing
+    /// volume data, or unsupported runtimes.
+    pub fn prepare_migration_volume_export(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(runtime) => runtime
+                .migration_volume_path(tenant, volume_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::Firecracker(runtime) => runtime
+                .migration_volume_path(tenant, volume_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::LinuxNamespace(runtime) => runtime
+                .prepare_migration_volume_export(tenant, volume_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "persistent block volume export is unsupported on this runtime".to_owned(),
+                ),
+            )),
+        }
+    }
+
+    /// Finalizes an imported persistent volume `.ext4` image into the runtime's
+    /// native volume store (unpacks into directory tree on `LinuxNamespace`;
+    /// no-op on `AppleVz` and `Firecracker` where the `.ext4` file is native).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] if unpacking fails or the runtime is unsupported.
+    pub fn finalize_migration_volume_import(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        staged_path: &std::path::Path,
+    ) -> Result<(), ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(_) | Self::Firecracker(_) => Ok(()),
+            Self::LinuxNamespace(runtime) => runtime
+                .finalize_migration_volume_import(tenant, volume_id, staged_path)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "persistent block volume import is unsupported on this runtime".to_owned(),
+                ),
+            )),
+        }
+    }
+
+    /// Resolves the local checkpoint directory for cross-plane migration
+    /// bundle export/import.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on unsupported runtimes.
+    pub fn migration_checkpoint_dir(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<PathBuf, ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(runtime) => {
+                Ok(runtime.migration_checkpoint_dir(source_sandbox, checkpoint_id))
+            }
+            Self::Firecracker(runtime) => {
+                Ok(runtime.migration_checkpoint_dir(source_sandbox, checkpoint_id))
+            }
+            Self::LinuxNamespace(runtime) => {
+                Ok(runtime.migration_checkpoint_dir(source_sandbox, checkpoint_id))
+            }
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "checkpoint bundle export/import is unsupported on this runtime".to_owned(),
+                ),
+            )),
+        }
+    }
+
+    /// Prepares a checkpoint bundle directory for sparse cross-plane export
+    /// (materializes `LayerStore` artifacts on Firecracker; packs `rootfs.ext4`
+    /// on `LinuxNamespace`; uses existing checkpoint directory on Apple VZ).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] if the checkpoint cannot be loaded or
+    /// the runtime does not support checkpoint export.
+    pub fn prepare_migration_checkpoint_export(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+        include_vmstate: bool,
+    ) -> Result<PathBuf, ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(runtime) => {
+                Ok(runtime.migration_checkpoint_dir(source_sandbox, checkpoint_id))
+            }
+            Self::Firecracker(runtime) => runtime
+                .prepare_migration_checkpoint_export(source_sandbox, checkpoint_id, include_vmstate)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::LinuxNamespace(runtime) => runtime
+                .prepare_migration_checkpoint_export(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "checkpoint bundle export is unsupported on this runtime".to_owned(),
+                ),
+            )),
+        }
+    }
+
+    /// Commits an imported checkpoint bundle directory into the runtime's
+    /// native checkpoint store (`LayerStore` on Firecracker; directory unpack on
+    /// `LinuxNamespace`; directory-native on Apple VZ).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] if storage import fails.
+    pub fn finalize_migration_checkpoint_import(
+        &self,
+        target_sandbox: &str,
+        checkpoint_id: &str,
+        cp_dir: &std::path::Path,
+        is_memory: bool,
+    ) -> Result<(), ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(_) => Ok(()),
+            Self::Firecracker(runtime) => runtime
+                .finalize_migration_checkpoint_import(
+                    target_sandbox,
+                    checkpoint_id,
+                    cp_dir,
+                    is_memory,
+                )
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::LinuxNamespace(runtime) => runtime
+                .finalize_migration_checkpoint_import(target_sandbox, checkpoint_id, cp_dir)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            _ => Err(ManagedRuntimeError::Firecracker(
+                FirecrackerRuntimeError::Policy(
+                    "checkpoint bundle import is unsupported on this runtime".to_owned(),
+                ),
+            )),
+        }
+    }
+
     /// Queries the supervised OCI service process status and tail stdout/stderr logs.
     ///
     /// # Errors
@@ -5815,6 +6019,178 @@ Pages occupied by compressor:                 200000.
         assert!(vz_rt.sandbox_ingress_target(&fc_sb).is_none());
         assert!(vz_rt.get_service_process_status(&fc_sb, 1024).is_err());
         assert!(vz_rt.clone_volume("acme", "missing", "dst").is_err());
+
+        // Issue #243 ManagedRuntime migration dispatch coverage across runtimes.
+        assert_eq!(
+            fc_managed.migration_runtime_kind(),
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::Firecracker
+        );
+        assert_eq!(
+            vz_rt.migration_runtime_kind(),
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::AppleVz
+        );
+        assert_eq!(
+            lns_rt.migration_runtime_kind(),
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::LinuxNs
+        );
+        assert_eq!(
+            ctr_rt.migration_runtime_kind(),
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::Container
+        );
+        let in_mem = ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+            crate::InMemoryRuntimeConfig::default(),
+        )));
+        assert_eq!(
+            in_mem.migration_runtime_kind(),
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::InMemory
+        );
+        let wsl_rt = ManagedRuntime::Wsl(Box::new(WslRuntime::new(crate::WslRuntimeConfig::new(
+            dir.join("wsl-work"),
+        ))));
+        assert_eq!(
+            wsl_rt.migration_runtime_kind(),
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::Wsl
+        );
+        let ch_rt = ManagedRuntime::CloudHypervisor(Box::new(
+            CloudHypervisorRuntime::new(crate::CloudHypervisorRuntimeConfig::new(
+                dir.join("ch-work"),
+                dir.join("vmlinux"),
+                dir.join("rootfs.img"),
+            ))
+            .expect("ch runtime"),
+        ));
+        assert_eq!(
+            ch_rt.migration_runtime_kind(),
+            mabox_core::fsm::cross_plane_migration::MigrationRuntimeKind::CloudHypervisor
+        );
+
+        // Unsupported runtime fails closed for every migration path/export/import helper.
+        assert!(in_mem.migration_volume_path("acme", "v1").is_err());
+        assert!(
+            in_mem
+                .prepare_migration_volume_export("acme", "v1")
+                .is_err()
+        );
+        assert!(
+            in_mem
+                .finalize_migration_volume_import("acme", "v1", &dir)
+                .is_err()
+        );
+        assert!(in_mem.migration_checkpoint_dir("sb-1", "cp-1").is_err());
+        assert!(
+            in_mem
+                .prepare_migration_checkpoint_export("sb-1", "cp-1", false)
+                .is_err()
+        );
+        assert!(
+            in_mem
+                .finalize_migration_checkpoint_import("sb-1", "cp-1", &dir, false)
+                .is_err()
+        );
+
+        // AppleVz dispatch
+        let vz_vol_path = vz_rt
+            .migration_volume_path("acme", "v1")
+            .expect("vz vol path");
+        assert_eq!(
+            vz_rt
+                .prepare_migration_volume_export("acme", "v1")
+                .expect("vz export vol"),
+            vz_vol_path
+        );
+        vz_rt
+            .finalize_migration_volume_import("acme", "v1", &vz_vol_path)
+            .expect("vz finalize vol");
+        let vz_checkpoint_dir = vz_rt
+            .migration_checkpoint_dir("sb-1", "cp-1")
+            .expect("vz cp dir");
+        assert_eq!(
+            vz_rt
+                .prepare_migration_checkpoint_export("sb-1", "cp-1", true)
+                .expect("vz export cp"),
+            vz_checkpoint_dir
+        );
+        vz_rt
+            .finalize_migration_checkpoint_import("sb-1", "cp-1", &vz_checkpoint_dir, true)
+            .expect("vz finalize cp");
+
+        // Firecracker dispatch
+        let fc_vol_path = fc_managed
+            .migration_volume_path("acme", "v1")
+            .expect("fc vol path");
+        assert_eq!(
+            fc_managed
+                .prepare_migration_volume_export("acme", "v1")
+                .expect("fc export vol"),
+            fc_vol_path
+        );
+        fc_managed
+            .finalize_migration_volume_import("acme", "v1", &fc_vol_path)
+            .expect("fc finalize vol");
+        let fc_checkpoint_dir = fc_managed
+            .migration_checkpoint_dir("sb-1", "cp-1")
+            .expect("fc cp dir");
+        assert!(fc_checkpoint_dir.ends_with(std::path::Path::new("sb-1").join("cp-1")));
+        let fc_in = dir.join("fc-mig-in");
+        std::fs::create_dir_all(&fc_in).expect("fc_in");
+        std::fs::write(fc_in.join("rootfs.ext4"), b"fc-rt-dispatch-rootfs").expect("fc rootfs");
+        fc_managed
+            .finalize_migration_checkpoint_import("sb-fc-mig", "cp-fc-mig", &fc_in, false)
+            .expect("fc finalize cp");
+        let fc_out = fc_managed
+            .prepare_migration_checkpoint_export("sb-fc-mig", "cp-fc-mig", false)
+            .expect("fc export cp");
+        assert_eq!(
+            std::fs::read(fc_out.join("rootfs.ext4")).expect("read fc exported"),
+            b"fc-rt-dispatch-rootfs"
+        );
+
+        // LinuxNamespace dispatch
+        let lns_vol_path = lns_rt
+            .migration_volume_path("acme", "v2")
+            .expect("lns vol path");
+        assert!(lns_vol_path.ends_with(std::path::Path::new("acme").join("v2.ext4")));
+        let lns_exported_vol = lns_rt
+            .prepare_migration_volume_export("acme", "v2")
+            .expect("lns export vol");
+        lns_rt
+            .finalize_migration_volume_import("acme", "v3", &lns_exported_vol)
+            .expect("lns finalize vol");
+        assert!(
+            dir.join("lns-work")
+                .join("volumes")
+                .join("acme")
+                .join("v3")
+                .join("data.txt")
+                .is_file()
+        );
+        let lns_checkpoint_dir = lns_rt
+            .migration_checkpoint_dir("sb-lns", "cp-lns")
+            .expect("lns cp dir");
+        assert!(lns_checkpoint_dir.ends_with(std::path::Path::new("sb-lns").join("cp-lns")));
+        let lns_src_cp = dir
+            .join("lns-work")
+            .join("checkpoints")
+            .join("sb-lns")
+            .join("cp-lns")
+            .join("rootfs");
+        std::fs::create_dir_all(&lns_src_cp).expect("lns src cp");
+        std::fs::write(lns_src_cp.join("marker.txt"), b"lns-cp").expect("marker");
+        let lns_out_cp = lns_rt
+            .prepare_migration_checkpoint_export("sb-lns", "cp-lns", false)
+            .expect("lns export cp");
+        lns_rt
+            .finalize_migration_checkpoint_import("sb-lns-dst", "cp-lns", &lns_out_cp, false)
+            .expect("lns finalize cp");
+        assert!(
+            dir.join("lns-work")
+                .join("checkpoints")
+                .join("sb-lns-dst")
+                .join("cp-lns")
+                .join("rootfs")
+                .join("marker.txt")
+                .is_file()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

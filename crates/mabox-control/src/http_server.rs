@@ -1739,6 +1739,7 @@ struct ServerRuntime {
     gang_jobs: crate::GangJobHub,
     restore_outcomes: LockFreeMap<(String, String), crate::RestoreOutcome>,
     cache_nodes_cache: LockFreeMap<(String, Option<String>), Vec<crate::CacheNodeInfo>>,
+    private_networks_cache: LockFreeMap<String, Vec<crate::NodePrivateNetworkSync>>,
     attestation_keys: LockFreeMap<String, crate::AttestationPublicKey>,
     pg_wakeup_started: AtomicBool,
     pg_wakeup_handle: OnceLock<crate::pg_notify::PgNotifyListenerHandle>,
@@ -1787,6 +1788,7 @@ impl Default for ServerRuntime {
             gang_jobs: crate::GangJobHub::new(),
             restore_outcomes: LockFreeMap::new(),
             cache_nodes_cache: LockFreeMap::new(),
+            private_networks_cache: LockFreeMap::new(),
             attestation_keys: LockFreeMap::new(),
             pg_wakeup_started: AtomicBool::new(false),
             pg_wakeup_handle: OnceLock::new(),
@@ -2099,6 +2101,20 @@ impl ServerRuntime {
 
     fn invalidate_cache_nodes_cache(&self) {
         self.cache_nodes_cache.pin().clear();
+    }
+
+    fn cache_private_networks(&self, node_id: &str, syncs: &[crate::NodePrivateNetworkSync]) {
+        self.private_networks_cache
+            .pin()
+            .insert(node_id.to_owned(), syncs.to_vec());
+    }
+
+    fn cached_private_networks(&self, node_id: &str) -> Vec<crate::NodePrivateNetworkSync> {
+        self.private_networks_cache
+            .pin()
+            .get(node_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn node_notifier(&self, node_id: &str) -> Arc<Notify> {
@@ -15270,6 +15286,9 @@ async fn apply_node_event_inner(
             .await;
         }
     }
+    if record.policy.network.private_network_id.is_some() {
+        runtime.notify_all_nodes();
+    }
     runtime.notify_operation(&event.operation_id);
     Ok(record)
 }
@@ -19367,7 +19386,7 @@ async fn poll_repository_async(
         let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
         let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
         let private_networks =
-            collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
+            collect_and_cache_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
         return Ok(TypedPollOutcome {
             commands,
             execs,
@@ -19410,6 +19429,7 @@ async fn poll_repository_async(
         {
             let cache_nodes =
                 runtime.cached_cache_nodes(&pool, requester_az.as_deref(), node.as_str());
+            let private_networks = runtime.cached_private_networks(node.as_str());
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
                 checkpoint_deletes,
@@ -19417,6 +19437,7 @@ async fn poll_repository_async(
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
+                private_networks,
                 cache_nodes,
                 ..TypedPollOutcome::default()
             });
@@ -19464,7 +19485,8 @@ async fn poll_repository_async(
             || !artifact_prewarms.is_empty()
         {
             let private_networks =
-                collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
+                collect_and_cache_node_private_network_syncs_async(repo, runtime, node.as_str())
+                    .await;
             return Ok(TypedPollOutcome {
                 commands,
                 execs,
@@ -19499,6 +19521,7 @@ async fn poll_repository_async(
         {
             let cache_nodes =
                 runtime.cached_cache_nodes(&pool, requester_az.as_deref(), node.as_str());
+            let private_networks = runtime.cached_private_networks(node.as_str());
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
                 checkpoint_deletes,
@@ -19506,6 +19529,7 @@ async fn poll_repository_async(
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
+                private_networks,
                 cache_nodes,
                 ..TypedPollOutcome::default()
             });
@@ -19547,7 +19571,7 @@ async fn poll_repository_async(
     let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
     let volume_deletes = runtime.local_volume_cleanups.drain_for_node(node.as_str());
     let private_networks =
-        collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
+        collect_and_cache_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
     Ok(TypedPollOutcome {
         commands,
         execs,
@@ -19665,6 +19689,16 @@ async fn reconcile_node_live_inventory_async(
             }
         })
         .collect())
+}
+
+async fn collect_and_cache_node_private_network_syncs_async(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    node_id: &str,
+) -> Vec<crate::NodePrivateNetworkSync> {
+    let syncs = collect_node_private_network_syncs_async(repo, runtime, node_id).await;
+    runtime.cache_private_networks(node_id, &syncs);
+    syncs
 }
 
 async fn collect_node_private_network_syncs_async(
@@ -40074,6 +40108,255 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = srv_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn zero_db_poll_wakeups_preserve_private_networks_and_mesh_events_refresh() {
+        use super::{NodeEvent, SandboxDataRpcKind, SandboxStateWire, unix_now_ms};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-mesh-zerodb-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let server = Arc::new(
+            ControlServer::open_local_sqlite(dir.join("control.db")).expect("control sqlite"),
+        );
+        let now = unix_now_ms();
+
+        // Register worker and create a PrivateNetwork + attached sandbox + non-mesh sandbox.
+        let _ = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-mesh".to_owned(),
+                capacity_cpu: 4,
+                capacity_memory_mib: 4096,
+                now_unix_ms: now,
+                restarted: true,
+                wait_ms: Some(0),
+                pool: "default".to_owned(),
+                supports_direct_exec: true,
+                ..Default::default()
+            })
+            .await
+            .expect("register node-mesh");
+
+        let net_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-mesh",
+            "network_id": "net-1"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/networks", None, &net_body)
+                .await
+                .status,
+            200
+        );
+
+        for (sb, net_id) in [("sb-mesh", Some("net-1")), ("sb-plain", None)] {
+            let mut spec = serde_json::json!({
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 30_000
+            });
+            if let Some(nid) = net_id {
+                spec["policy"] = serde_json::json!({
+                    "network": {
+                        "private_network_id": nid,
+                        "private_dns_name": "backend"
+                    }
+                });
+            }
+            let create = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "t-mesh",
+                "sandbox": sb,
+                "spec": spec,
+                "idempotency_key": format!("create-{sb}"),
+                "now_unix_ms": now
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &create)
+                    .await
+                    .status,
+                200
+            );
+            let assign = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "t-mesh",
+                "sandbox": sb,
+                "node_id": "node-mesh",
+                "expected_revision": 1,
+                "idempotency_key": format!("assign-{sb}")
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &assign)
+                    .await
+                    .status,
+                200
+            );
+        }
+
+        let start_poll = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-mesh".to_owned(),
+                capacity_cpu: 4,
+                capacity_memory_mib: 4096,
+                now_unix_ms: now + 5,
+                wait_ms: Some(0),
+                pool: "default".to_owned(),
+                supports_direct_exec: true,
+                ..Default::default()
+            })
+            .await
+            .expect("poll start");
+        assert_eq!(start_poll.commands.len(), 2);
+
+        // Apply non-mesh Running event first: must NOT mark node-mesh DB work dirty.
+        let plain_cmd = start_poll
+            .commands
+            .iter()
+            .find(|c| c.request.command.sandbox == "sb-plain")
+            .expect("plain cmd");
+        server
+            .apply_node_event_typed(
+                "t-mesh",
+                "sb-plain",
+                &NodeEvent {
+                    operation_id: plain_cmd.request.command.operation_id.clone(),
+                    sandbox: "sb-plain".to_owned(),
+                    generation: plain_cmd.request.command.generation,
+                    fence_token: plain_cmd.request.command.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("plain running");
+        assert!(!server.runtime.has_db_work_dirty("node-mesh"));
+
+        // Apply mesh Running event: MUST mark node-mesh DB work dirty for instant mesh refresh.
+        let mesh_cmd = start_poll
+            .commands
+            .iter()
+            .find(|c| c.request.command.sandbox == "sb-mesh")
+            .expect("mesh cmd");
+        server
+            .apply_node_event_typed(
+                "t-mesh",
+                "sb-mesh",
+                &NodeEvent {
+                    operation_id: mesh_cmd.request.command.operation_id.clone(),
+                    sandbox: "sb-mesh".to_owned(),
+                    generation: mesh_cmd.request.command.generation,
+                    fence_token: mesh_cmd.request.command.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                    attestation: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("mesh running");
+        assert!(server.runtime.has_db_work_dirty("node-mesh"));
+
+        // Full poll primes private_networks_cache and clears dirty flag.
+        let primed = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-mesh".to_owned(),
+                capacity_cpu: 4,
+                capacity_memory_mib: 4096,
+                now_unix_ms: now + 10,
+                wait_ms: Some(0),
+                pool: "default".to_owned(),
+                supports_direct_exec: true,
+                ..Default::default()
+            })
+            .await
+            .expect("primed poll");
+        assert_eq!(primed.private_networks.len(), 1);
+        assert_eq!(primed.private_networks[0].network.network_id, "net-1");
+
+        // 1. Pre-sleep zero-DB fast path (skip_pre_sleep_db=true with queued data_rpc)
+        //    MUST preserve cached private_networks rather than returning empty vec.
+        let _rx1 = server.runtime.data_rpcs.enqueue(
+            "node-mesh",
+            "t-mesh".to_owned(),
+            "sb-mesh".to_owned(),
+            SandboxDataRpcKind::FsStat {
+                path: "/tmp".to_owned(),
+            },
+            None,
+        );
+        let fast_pre = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-mesh".to_owned(),
+                capacity_cpu: 4,
+                capacity_memory_mib: 4096,
+                now_unix_ms: now + 15,
+                wait_ms: Some(500),
+                pool: "default".to_owned(),
+                supports_direct_exec: true,
+                ..Default::default()
+            })
+            .await
+            .expect("pre-sleep zero-db poll");
+        assert_eq!(fast_pre.data_rpcs.len(), 1);
+        assert_eq!(fast_pre.private_networks.len(), 1);
+        assert_eq!(fast_pre.private_networks[0].network.network_id, "net-1");
+
+        // 2. Post-sleep woken_by_notify zero-DB fast path MUST also preserve private_networks.
+        let srv_wake = Arc::clone(&server);
+        let poll_fut = tokio::spawn(async move {
+            srv_wake
+                .poll_node_all_typed(super::TypedNodePoll {
+                    node_id: "node-mesh".to_owned(),
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 4096,
+                    now_unix_ms: now + 20,
+                    wait_ms: Some(2_000),
+                    pool: "default".to_owned(),
+                    supports_direct_exec: true,
+                    ..Default::default()
+                })
+                .await
+                .expect("woken zero-db poll")
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _rx2 = server.runtime.data_rpcs.enqueue(
+            "node-mesh",
+            "t-mesh".to_owned(),
+            "sb-mesh".to_owned(),
+            SandboxDataRpcKind::FsStat {
+                path: "/tmp".to_owned(),
+            },
+            None,
+        );
+        server.runtime.notify_node_data_rpc("node-mesh");
+        let fast_woken = poll_fut.await.expect("join woken poll");
+        assert_eq!(fast_woken.data_rpcs.len(), 1);
+        assert_eq!(fast_woken.private_networks.len(), 1);
+        assert_eq!(fast_woken.private_networks[0].network.network_id, "net-1");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

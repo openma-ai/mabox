@@ -12055,19 +12055,31 @@ mod tests {
 
     #[tokio::test]
     async fn cmd_dev_accepts_docker_sock_and_use_context_before_help() {
-        cmd_dev(&["--docker-sock".to_owned(), "--help".to_owned()])
-            .await
-            .expect("--docker-sock --help");
         cmd_dev(&[
+            "--addr".to_owned(),
+            "not-a-valid-addr".to_owned(),
+            "--docker-sock".to_owned(),
+            "--help".to_owned(),
+        ])
+        .await
+        .expect("--docker-sock --help");
+        cmd_dev(&[
+            "--addr".to_owned(),
+            "not-a-valid-addr".to_owned(),
             "--docker-sock".to_owned(),
             "/tmp/mb-test.sock".to_owned(),
             "--help".to_owned(),
         ])
         .await
         .expect("--docker-sock <path> --help");
-        cmd_dev(&["--use-context".to_owned(), "--help".to_owned()])
-            .await
-            .expect("--use-context --help");
+        cmd_dev(&[
+            "--addr".to_owned(),
+            "not-a-valid-addr".to_owned(),
+            "--use-context".to_owned(),
+            "--help".to_owned(),
+        ])
+        .await
+        .expect("--use-context --help");
         assert!(cmd_dev(&["--bogus-unknown-flag".to_owned()]).await.is_err());
 
         // Exercise fail-closed CLI validation guards for commands wired to resolve_sandbox_ref.

@@ -75,6 +75,7 @@ mod linux_ns;
 pub mod live_migration;
 mod local;
 pub mod metrics;
+pub mod migration;
 pub mod otlp_receiver;
 pub mod package_cache;
 pub mod peer_server;
@@ -6202,6 +6203,124 @@ impl FirecrackerRuntime {
         self.shared_posix_volumes
             .fork_volume_live(tenant, source_volume_id, target_volume_id, size_mib)
             .map_err(FirecrackerRuntimeError::Policy)
+    }
+
+    pub(crate) fn migration_volume_path(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<PathBuf, FirecrackerRuntimeError> {
+        let safe_tenant = storage_mounts::sanitize_volume_path_segment(tenant, "tenant")
+            .map_err(FirecrackerRuntimeError::Policy)?;
+        let safe_vol = storage_mounts::sanitize_volume_path_segment(volume_id, "volume_id")
+            .map_err(FirecrackerRuntimeError::Policy)?;
+        let volumes_root = self.storage.root().join("volumes");
+        Ok(storage_mounts::resolve_persistent_volume_backing_path(
+            &volumes_root,
+            &safe_tenant,
+            &safe_vol,
+        ))
+    }
+
+    pub(crate) fn migration_checkpoint_dir(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> PathBuf {
+        self.storage
+            .root()
+            .join("migration-checkpoints")
+            .join(source_sandbox)
+            .join(checkpoint_id)
+    }
+
+    pub(crate) fn prepare_migration_checkpoint_export(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+        include_vmstate: bool,
+    ) -> Result<PathBuf, FirecrackerRuntimeError> {
+        let out_dir = self.migration_checkpoint_dir(source_sandbox, checkpoint_id);
+        fs::create_dir_all(&out_dir).map_err(FirecrackerRuntimeError::Io)?;
+        let owner_tag = format!("mig-export-{source_sandbox}-{checkpoint_id}");
+        let prepared = self
+            .storage
+            .prepare_checkpoint_disk_only(&owner_tag, source_sandbox, checkpoint_id, false)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        let rootfs_dst = out_dir.join("rootfs.ext4");
+        let _ = fs::remove_file(&rootfs_dst);
+        if prepared.writable_rootfs.is_file() {
+            fs::rename(&prepared.writable_rootfs, &rootfs_dst)
+                .map_err(FirecrackerRuntimeError::Io)?;
+        } else {
+            self.storage
+                .materialize(&prepared.rootfs_base.digest, &rootfs_dst)
+                .map_err(FirecrackerRuntimeError::Storage)?;
+        }
+        if include_vmstate {
+            if let Some(vm_state) = prepared.manifest.vm_state.as_ref() {
+                let vm_dst = out_dir.join("fc_vmstate.bin");
+                self.storage
+                    .materialize(&vm_state.digest, &vm_dst)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+            }
+            if let Some(mem) = prepared.manifest.memory.as_ref() {
+                let mem_dst = out_dir.join("fc_mem.bin");
+                self.storage
+                    .materialize(&mem.digest, &mem_dst)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+            }
+        }
+        let _ = self.storage.abort_prepared_disk_restore(&prepared);
+        Ok(out_dir)
+    }
+
+    pub(crate) fn finalize_migration_checkpoint_import(
+        &self,
+        target_sandbox: &str,
+        checkpoint_id: &str,
+        cp_dir: &Path,
+        is_memory: bool,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let rootfs_path = cp_dir.join("rootfs.ext4");
+        if !rootfs_path.is_file() {
+            return Err(FirecrackerRuntimeError::Policy(format!(
+                "imported migration checkpoint missing rootfs.ext4 in {}",
+                cp_dir.display()
+            )));
+        }
+        let base = self
+            .storage
+            .put_file_local_only(&rootfs_path)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        let vm_path = cp_dir.join("fc_vmstate.bin");
+        let mem_path = cp_dir.join("fc_mem.bin");
+        if is_memory && vm_path.is_file() && mem_path.is_file() {
+            self.storage
+                .commit_checkpoint_local_with_compat(
+                    target_sandbox,
+                    checkpoint_id,
+                    &base.digest,
+                    &rootfs_path,
+                    &vm_path,
+                    &mem_path,
+                    Some(self.host_runtime_compat()),
+                )
+                .map_err(FirecrackerRuntimeError::Storage)?;
+        } else {
+            self.storage
+                .commit_disk_only_checkpoint_from_writable_file(
+                    target_sandbox,
+                    checkpoint_id,
+                    &base.digest,
+                    &rootfs_path,
+                    Some(self.host_runtime_compat()),
+                    BTreeMap::new(),
+                    true,
+                )
+                .map_err(FirecrackerRuntimeError::Storage)?;
+        }
+        Ok(())
     }
 
     /// Performs an O(1) `CoW` clone of a persistent volume backing image within the same tenant.
@@ -21804,5 +21923,104 @@ pub(crate) mod test_script_util {
 
         server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn firecracker_migration_paths_export_and_import_round_trip() {
+        use crate::{FirecrackerRuntime, FirecrackerRuntimeConfig};
+        use std::fs;
+        use std::path::Path;
+        let dir = std::env::temp_dir().join(format!("mabox-fc-mig-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let kernel = dir.join("vmlinux");
+        fs::write(&kernel, b"kernel").expect("kernel");
+
+        let rt = FirecrackerRuntime::new(FirecrackerRuntimeConfig::new(
+            dir.join("firecracker"),
+            kernel,
+            dir.join("fc-state"),
+        ));
+
+        let vol_path = rt
+            .migration_volume_path("acme", "pgdata")
+            .expect("vol path");
+        assert!(vol_path.ends_with(Path::new("acme").join("pgdata.img")));
+        assert!(rt.migration_volume_path("../bad", "pgdata").is_err());
+        assert!(rt.migration_volume_path("acme", "../bad").is_err());
+
+        let cp_dir = rt.migration_checkpoint_dir("sb-1", "cp-1");
+        assert!(cp_dir.ends_with(Path::new("migration-checkpoints").join("sb-1").join("cp-1")));
+
+        // Missing rootfs.ext4 fails closed.
+        let empty_in = dir.join("in-empty");
+        fs::create_dir_all(&empty_in).expect("empty_in");
+        assert!(
+            rt.finalize_migration_checkpoint_import("sb-1", "cp-empty", &empty_in, false)
+                .is_err()
+        );
+
+        // Disk-only import -> export round-trip (include_vmstate = false).
+        let disk_in = dir.join("in-disk");
+        fs::create_dir_all(&disk_in).expect("disk_in");
+        fs::write(disk_in.join("rootfs.ext4"), b"disk-rootfs-payload-1234").expect("rootfs");
+        rt.finalize_migration_checkpoint_import("sb-disk", "cp-disk", &disk_in, false)
+            .expect("import disk");
+        let disk_out = rt
+            .prepare_migration_checkpoint_export("sb-disk", "cp-disk", false)
+            .expect("export disk");
+        assert_eq!(
+            fs::read(disk_out.join("rootfs.ext4")).expect("read exported disk rootfs"),
+            b"disk-rootfs-payload-1234"
+        );
+        assert!(!disk_out.join("fc_vmstate.bin").exists());
+
+        // Memory import -> export round-trip (include_vmstate = true vs false).
+        let mem_in = dir.join("in-mem");
+        fs::create_dir_all(&mem_in).expect("mem_in");
+        fs::write(mem_in.join("rootfs.ext4"), b"mem-rootfs-payload-5678").expect("mem rootfs");
+        fs::write(mem_in.join("fc_vmstate.bin"), b"vmstate-bytes").expect("vmstate");
+        fs::write(mem_in.join("fc_mem.bin"), b"guest-ram-bytes").expect("mem");
+        rt.finalize_migration_checkpoint_import("sb-mem", "cp-mem", &mem_in, true)
+            .expect("import mem");
+        let mem_out_no_vm = rt
+            .prepare_migration_checkpoint_export("sb-mem", "cp-mem", false)
+            .expect("export mem without vmstate");
+        assert!(!mem_out_no_vm.join("fc_vmstate.bin").exists());
+        assert!(!mem_out_no_vm.join("fc_mem.bin").exists());
+        let mem_out = rt
+            .prepare_migration_checkpoint_export("sb-mem", "cp-mem", true)
+            .expect("export mem with vmstate");
+        assert_eq!(
+            fs::read(mem_out.join("rootfs.ext4")).expect("read mem rootfs"),
+            b"mem-rootfs-payload-5678"
+        );
+        assert_eq!(
+            fs::read(mem_out.join("fc_vmstate.bin")).expect("read vmstate"),
+            b"vmstate-bytes"
+        );
+        assert_eq!(
+            fs::read(mem_out.join("fc_mem.bin")).expect("read mem"),
+            b"guest-ram-bytes"
+        );
+
+        // is_memory = false with vmstate+mem files present must still commit disk-only.
+        rt.finalize_migration_checkpoint_import("sb-mem-as-disk", "cp-1", &mem_in, false)
+            .expect("import mem dir as disk-only");
+        let as_disk_out = rt
+            .prepare_migration_checkpoint_export("sb-mem-as-disk", "cp-1", true)
+            .expect("export disk-only");
+        assert!(!as_disk_out.join("fc_vmstate.bin").exists());
+        assert!(!as_disk_out.join("fc_mem.bin").exists());
+
+        // is_memory = true with only vmstate (missing mem) falls back to disk-only cleanly.
+        let partial_in = dir.join("in-partial");
+        fs::create_dir_all(&partial_in).expect("partial_in");
+        fs::write(partial_in.join("rootfs.ext4"), b"partial-rootfs").expect("partial rootfs");
+        fs::write(partial_in.join("fc_vmstate.bin"), b"only-vmstate").expect("only vmstate");
+        rt.finalize_migration_checkpoint_import("sb-partial", "cp-1", &partial_in, true)
+            .expect("partial memory falls back to disk-only");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

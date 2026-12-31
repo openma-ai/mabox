@@ -144,21 +144,33 @@ use tokio::runtime::Runtime;
 
 /// Hardware-accelerated SHA-256 hasher backed by `ring::digest::SHA256`
 /// (`BoringSSL` hand-tuned AVX2, SHA-NI, and `ARMv8` Crypto assembly).
-pub(crate) struct Sha256(ring::digest::Context);
+pub struct Sha256(ring::digest::Context);
+
+impl Default for Sha256 {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Sha256 {
+    /// Creates a new streaming SHA-256 context.
     #[inline]
-    pub(crate) fn new() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         Self(ring::digest::Context::new(&ring::digest::SHA256))
     }
 
+    /// Feeds bytes into the running SHA-256 digest.
     #[inline]
-    pub(crate) fn update(&mut self, data: &[u8]) {
+    pub fn update(&mut self, data: &[u8]) {
         self.0.update(data);
     }
 
+    /// Finalizes and returns the 32-byte SHA-256 digest.
     #[inline]
-    pub(crate) fn finalize(self) -> [u8; 32] {
+    #[must_use]
+    pub fn finalize(self) -> [u8; 32] {
         let digest = self.0.finish();
         let mut out = [0_u8; 32];
         out.copy_from_slice(digest.as_ref());
@@ -31626,5 +31638,17 @@ mod tests {
             .expect("cold demand read");
         assert_eq!(cold_buf, vec![0xBB_u8; 4096]);
         assert!(range_gets.load(Ordering::Relaxed) > after_prefetch_gets);
+    }
+
+    #[test]
+    fn sha256_public_api_default_matches_new() {
+        let mut a = Sha256::new();
+        a.update(b"mabox-migration-sha256");
+        let mut b = Sha256::default();
+        b.update(b"mabox-migration-sha256");
+        let da = a.finalize();
+        let db = b.finalize();
+        assert_eq!(da, db);
+        assert_ne!(da, [0u8; 32]);
     }
 }

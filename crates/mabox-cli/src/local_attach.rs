@@ -3,7 +3,7 @@
 
 #[cfg(unix)]
 use std::collections::BTreeMap;
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use std::env;
 use std::fmt::Write as _;
 use std::fs;

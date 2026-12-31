@@ -1378,11 +1378,18 @@ mod tests {
             .expect("idempotent bind");
         assert_eq!(bound1, bound1_again);
 
-        // Find a free explicit port, bind it to sb-old (not in ControlServer => stopped),
-        // then reclaim it cleanly for sb-new.
-        let probe = TcpListener::bind("127.0.0.1:0").await.expect("probe");
-        let explicit_port = probe.local_addr().expect("addr").port();
-        drop(probe);
+        // Find a free explicit port outside the OS ephemeral range (32768..60999)
+        // so parallel tests binding `:0` cannot steal it during reclaim, bind it to
+        // sb-old (not in ControlServer => stopped), then reclaim it cleanly for sb-new.
+        let pick_non_ephemeral_port = |start: u16| -> u16 {
+            for port in start..start.saturating_add(500) {
+                if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    return port;
+                }
+            }
+            panic!("failed to find free non-ephemeral port near {start}");
+        };
+        let explicit_port = pick_non_ephemeral_port(24_100);
         let spec_explicit = PublishedPortSpec {
             bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             host_port: explicit_port,
@@ -1409,9 +1416,7 @@ mod tests {
         );
 
         // Create a real sandbox in ControlServer with mabox.publish_ports and reconcile_once.
-        let probe2 = TcpListener::bind("127.0.0.1:0").await.expect("probe2");
-        let rec_port = probe2.local_addr().expect("addr2").port();
-        drop(probe2);
+        let rec_port = pick_non_ephemeral_port(explicit_port.saturating_add(1));
         let (st_create, create_body) = server
             .dispatch_json(
                 "POST",

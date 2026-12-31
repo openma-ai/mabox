@@ -476,7 +476,8 @@ fn emit_stage_steps(
                     // Artifact was built in the earlier stage inside the same build VM.
                     let mut cp_cmds = Vec::new();
                     let dest_q = shell_sq(&expanded_dest);
-                    if dest.ends_with('/') || sources.len() > 1 {
+                    let dest_is_dir = dest.ends_with('/') || sources.len() > 1;
+                    if dest_is_dir {
                         cp_cmds.push(format!("mkdir -p {dest_q}"));
                     } else if let Some((parent, _)) = expanded_dest.rsplit_once('/') {
                         let parent_dir = if parent.is_empty() { "/" } else { parent };
@@ -484,7 +485,11 @@ fn emit_stage_steps(
                     }
                     for src in sources {
                         let src_abs = resolve_guest_path("/", &expand_vars(src, &combined_vars));
-                        cp_cmds.push(format!("cp -a {} {dest_q}", shell_sq(&src_abs)));
+                        if is_same_stage_copy_target(&src_abs, &expanded_dest, dest_is_dir) {
+                            cp_cmds.push(format!("test -e {}", shell_sq(&src_abs)));
+                        } else {
+                            cp_cmds.push(format!("cp -a {} {dest_q}", shell_sq(&src_abs)));
+                        }
                     }
                     steps.push(TemplateBuildStep::Run {
                         cmd: cp_cmds.join(" && "),
@@ -991,6 +996,17 @@ fn expand_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
     out
 }
 
+fn is_same_stage_copy_target(src_abs: &str, expanded_dest: &str, dest_is_dir: bool) -> bool {
+    if src_abs == expanded_dest {
+        return true;
+    }
+    if dest_is_dir && let Some((parent, _)) = src_abs.rsplit_once('/') {
+        let src_parent = if parent.is_empty() { "/" } else { parent };
+        return src_parent == expanded_dest;
+    }
+    false
+}
+
 fn resolve_guest_path(current_workdir: &str, raw: &str) -> String {
     let normalized_raw = raw.replace('\\', "/");
     let combined = if normalized_raw.starts_with('/') {
@@ -1113,6 +1129,9 @@ RUN echo built > /build/app.bin
 FROM alpine:3.20 AS runtime
 WORKDIR /app
 COPY --from=builder /build/app.bin /app/app.bin
+COPY --from=builder /app/same.txt /app/same.txt
+COPY --from=builder /app/in_dir.txt /app/
+COPY --from=builder /root.txt /
 CMD ["/app/app.bin"]
 "#;
         let parsed = parse_dockerfile(df).expect("parse");
@@ -1123,6 +1142,23 @@ CMD ["/app/app.bin"]
             s,
             TemplateBuildStep::Run { cmd, .. } if cmd.contains("cp -a '/build/app.bin' '/app/app.bin'")
         )));
+        assert!(plan.steps.iter().any(|s| matches!(
+            s,
+            TemplateBuildStep::Run { cmd, .. } if cmd.contains("test -e '/app/same.txt'") && !cmd.contains("cp -a '/app/same.txt'")
+        )));
+        assert!(plan.steps.iter().any(|s| matches!(
+            s,
+            TemplateBuildStep::Run { cmd, .. } if cmd.contains("test -e '/app/in_dir.txt'") && !cmd.contains("cp -a '/app/in_dir.txt'")
+        )));
+        assert!(plan.steps.iter().any(|s| matches!(
+            s,
+            TemplateBuildStep::Run { cmd, .. } if cmd.contains("test -e '/root.txt'") && !cmd.contains("cp -a '/root.txt'")
+        )));
+        assert!(is_same_stage_copy_target("/app/a", "/app/a", false));
+        assert!(is_same_stage_copy_target("/app/a", "/app", true));
+        assert!(is_same_stage_copy_target("/a", "/", true));
+        assert!(!is_same_stage_copy_target("/app/a", "/app", false));
+        assert!(!is_same_stage_copy_target("/build/a", "/app", true));
         let _ = fs::remove_dir_all(&dir);
     }
 

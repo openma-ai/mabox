@@ -1828,7 +1828,7 @@ services:
         assert_eq!(rel.kind, MountKind::HostPath);
         assert!(rel.read_only);
         assert_eq!(rel.write_mode, MountWriteMode::ReadOnly);
-        assert_eq!(rel.source, "/work/app/./src");
+        assert_eq!(PathBuf::from(&rel.source), base.join("./src"));
         let abs = parse_compose_volume_spec("p", base, "/host/data:/data", 1).expect("abs");
         assert_eq!(abs.source, "/host/data");
         assert!(!abs.read_only);

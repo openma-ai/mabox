@@ -8,13 +8,13 @@
 //! and splices traffic over `GUEST_INGRESS_VSOCK_PORT` (`1026`).
 
 use std::collections::{HashMap, HashSet};
-#[cfg(unix)]
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use mabox_control::http_server::{ControlServer, InterceptDecision, InterceptedRequest};
+#[cfg(unix)]
 use mabox_core::SandboxId;
 use mabox_node::NodeShard;
 #[cfg(unix)]

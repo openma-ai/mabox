@@ -3,6 +3,7 @@
 
 #[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(any(unix, test))]
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -823,7 +824,7 @@ async fn read_handshake_line_async<R: tokio::io::AsyncRead + Unpin>(
 }
 
 #[cfg(unix)]
-async fn connect_vsock_ingress_async(
+pub(crate) async fn connect_vsock_ingress_async(
     vsock_socket: &Path,
     guest_port: u16,
 ) -> Result<tokio::net::UnixStream, String> {

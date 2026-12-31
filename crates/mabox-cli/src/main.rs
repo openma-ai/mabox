@@ -7,6 +7,7 @@
 
 mod acp_proxy;
 mod apple_routing;
+mod dev_ingress;
 mod dev_server;
 mod dev_stdio_ws;
 mod dockerfile;

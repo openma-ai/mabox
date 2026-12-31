@@ -20469,6 +20469,65 @@ async fn handle_hyper_request_with_peer_and_hook(
                     .expect("valid HTTP 101 upgrade response");
                 return Ok(resp);
             }
+            InterceptDecision::ConsumeBodyWithHeaders {
+                max_body_bytes,
+                handler,
+            } => {
+                let collected = match tokio::time::timeout(
+                    Duration::from_secs(60),
+                    Limited::new(request.into_body(), max_body_bytes).collect(),
+                )
+                .await
+                {
+                    Ok(Ok(bytes)) => bytes.to_bytes().to_vec(),
+                    Ok(Err(error)) => {
+                        let resp = Response::builder()
+                            .status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(
+                                Full::new(Bytes::from(
+                                    serde_json::json!({
+                                        "error": format!("invalid or oversized request body: {error}")
+                                    })
+                                    .to_string(),
+                                ))
+                                .boxed(),
+                            )
+                            .expect("valid intercepted 413 response");
+                        return Ok(resp);
+                    }
+                    Err(_) => {
+                        let resp = Response::builder()
+                            .status(StatusCode::REQUEST_TIMEOUT)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(
+                                Full::new(Bytes::from(
+                                    serde_json::json!({ "error": "request body read timed out" })
+                                        .to_string(),
+                                ))
+                                .boxed(),
+                            )
+                            .expect("valid intercepted 408 response");
+                        return Ok(resp);
+                    }
+                };
+                let (status, headers, body) = handler(collected).await;
+                let code =
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let mut builder = Response::builder().status(code);
+                for (name, val) in headers {
+                    if let (Ok(hn), Ok(hv)) = (
+                        hyper::header::HeaderName::from_bytes(name.as_bytes()),
+                        hyper::header::HeaderValue::from_str(&val),
+                    ) {
+                        builder = builder.header(hn, hv);
+                    }
+                }
+                let resp = builder
+                    .body(Full::new(Bytes::from(body)).boxed())
+                    .expect("valid intercepted proxied response");
+                return Ok(resp);
+            }
         }
     }
     let started = Instant::now();
@@ -20909,6 +20968,17 @@ pub type UpgradedStreamHandler = Box<
         + Send,
 >;
 
+/// Callback invoked once the full HTTP request body has been collected for an
+/// intercepted route that returns custom response headers (e.g. local
+/// `*.mabox.localhost` HTTP reverse proxy).
+pub type InterceptHeadersBodyHandler = Box<
+    dyn FnOnce(
+            Vec<u8>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send>,
+        > + Send,
+>;
+
 /// Decision returned by an [`HttpUpgradeInterceptor`].
 pub enum InterceptDecision {
     /// Do not intercept; dispatch through standard [`ControlServer`] routes.
@@ -20924,6 +20994,12 @@ pub enum InterceptDecision {
     Upgrade {
         response_headers: Vec<(String, String)>,
         on_upgraded: UpgradedStreamHandler,
+    },
+    /// Collect the HTTP request body up to `max_body_bytes` and run `handler`,
+    /// preserving custom upstream HTTP response headers.
+    ConsumeBodyWithHeaders {
+        max_body_bytes: usize,
+        handler: InterceptHeadersBodyHandler,
     },
 }
 
@@ -39916,6 +39992,88 @@ mod tests {
             woke.assigned_node.as_ref().map(crate::NodeId::as_str),
             Some("node-healthy")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interceptor_consume_body_with_headers_forwards_body_and_enforces_limit() {
+        use super::{
+            HttpUpgradeInterceptor, InterceptDecision, serve_on_listener_with_upgrade_interceptor,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir =
+            std::env::temp_dir().join(format!("mabox-ctrl-intercept-hdrs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = Arc::new(ControlServer::open_local_lsm(&dir).expect("open server"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let interceptor: HttpUpgradeInterceptor = Arc::new(|req| {
+            Box::pin(async move {
+                if req.path == "/echo-hdrs" {
+                    InterceptDecision::ConsumeBodyWithHeaders {
+                        max_body_bytes: 8,
+                        handler: Box::new(|body| {
+                            Box::pin(async move {
+                                (
+                                    201,
+                                    vec![
+                                        ("x-proxied".to_owned(), "yes".to_owned()),
+                                        ("content-type".to_owned(), "text/plain".to_owned()),
+                                    ],
+                                    body,
+                                )
+                            })
+                        }),
+                    }
+                } else {
+                    InterceptDecision::PassThrough
+                }
+            })
+        });
+        let srv_task = tokio::spawn(serve_on_listener_with_upgrade_interceptor(
+            Arc::clone(&server),
+            listener,
+            shutdown_rx,
+            interceptor,
+        ));
+
+        // 1. Valid body within limit returns 201 + custom header + echoed body.
+        let mut s1 = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect 1");
+        s1.write_all(
+            b"POST /echo-hdrs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        )
+        .await
+        .expect("write 1");
+        let mut r1 = Vec::new();
+        s1.read_to_end(&mut r1).await.expect("read 1");
+        let r1_str = String::from_utf8_lossy(&r1);
+        assert!(r1_str.starts_with("HTTP/1.1 201 "), "{r1_str}");
+        assert!(
+            r1_str.to_ascii_lowercase().contains("x-proxied: yes"),
+            "{r1_str}"
+        );
+        assert!(r1_str.ends_with("\r\n\r\nhello"), "{r1_str}");
+
+        // 2. Oversized body (> 8 bytes) returns 413 Payload Too Large.
+        let mut s2 = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect 2");
+        s2.write_all(
+            b"POST /echo-hdrs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\nConnection: close\r\n\r\n0123456789abcdef",
+        )
+        .await
+        .expect("write 2");
+        let mut r2 = Vec::new();
+        s2.read_to_end(&mut r2).await.expect("read 2");
+        let r2_str = String::from_utf8_lossy(&r2);
+        assert!(r2_str.starts_with("HTTP/1.1 413 "), "{r2_str}");
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv_task.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

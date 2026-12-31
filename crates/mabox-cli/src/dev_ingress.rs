@@ -22,7 +22,7 @@ use mabox_node::worker_shard_index;
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task::JoinHandle;
 
 #[cfg(unix)]
@@ -32,6 +32,37 @@ const MAX_LOCAL_DOMAIN_BODY_BYTES: usize = 33_554_432;
 const VSOCK_INGRESS_RETRY_ATTEMPTS: usize = 12;
 #[cfg(unix)]
 const VSOCK_INGRESS_RETRY_BACKOFF: Duration = Duration::from_millis(150);
+const RECLAIM_BIND_RETRY_ATTEMPTS: usize = 25;
+const RECLAIM_BIND_RETRY_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Binds a local TCP ingress listener, retrying briefly on `EADDRINUSE` only
+/// when `retry_on_addr_in_use` is true (i.e. right after reclaiming/closing a
+/// previous binding in this process).
+///
+/// On Linux, a concurrent `fork()..execve()` child spawn in the same process
+/// temporarily duplicates the fd table until `execve` fires `O_CLOEXEC`; while
+/// that child refcount is > 0, closing our `TcpListener` does not immediately
+/// unhash the port in the kernel for ~0.5–10 ms.
+async fn bind_tcp_listener_with_reclaim_retry(
+    bind_addr: SocketAddr,
+    retry_on_addr_in_use: bool,
+) -> std::io::Result<TcpListener> {
+    let mut last_err = match TcpListener::bind(bind_addr).await {
+        Ok(listener) => return Ok(listener),
+        Err(err) => err,
+    };
+    if !retry_on_addr_in_use || last_err.kind() != std::io::ErrorKind::AddrInUse {
+        return Err(last_err);
+    }
+    for _ in 1..RECLAIM_BIND_RETRY_ATTEMPTS {
+        tokio::time::sleep(RECLAIM_BIND_RETRY_BACKOFF).await;
+        match TcpListener::bind(bind_addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
 
 #[cfg(unix)]
 // Live guest-vsock retry I/O shell; pure port parsing and binding lifecycle are
@@ -289,6 +320,7 @@ struct BindingKey {
 
 struct ActiveBinding {
     bound_addr: SocketAddr,
+    shutdown: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
@@ -297,6 +329,7 @@ struct ActiveBinding {
 #[cfg_attr(mutants, mutants::skip)]
 fn spawn_tcp_ingress_forwarder(
     listener: TcpListener,
+    mut shutdown_rx: oneshot::Receiver<()>,
     srv: Arc<ControlServer>,
     shards: Arc<Vec<NodeShard>>,
     tenant_owned: String,
@@ -305,8 +338,13 @@ fn spawn_tcp_ingress_forwarder(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let Ok((mut client, _peer)) = listener.accept().await else {
-                break;
+            let (mut client, _peer) = tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => break,
+                res = listener.accept() => match res {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                },
             };
             let srv = Arc::clone(&srv);
             let shards = Arc::clone(&shards);
@@ -347,6 +385,7 @@ fn spawn_tcp_ingress_forwarder(
                 }
             });
         }
+        drop(listener);
     })
 }
 
@@ -397,6 +436,7 @@ impl LocalIngressManager {
             })
             .map(|(k, _)| (k.clone(), k.sandbox_id.clone()))
             .collect();
+        let mut reclaimed_any = false;
         for (old_key, old_sb) in conflicting {
             let old_stopped = match self.control_server.get_sandbox_typed(tenant, &old_sb).await {
                 Ok(sb) => matches!(
@@ -406,23 +446,28 @@ impl LocalIngressManager {
                 Err(_) => true,
             };
             if old_stopped && let Some(old_binding) = guard.remove(&old_key) {
-                old_binding.task.abort();
+                let _ = old_binding.shutdown.send(());
                 let _ = old_binding.task.await;
+                reclaimed_any = true;
             }
         }
         let bind_addr = SocketAddr::new(spec.bind_ip, spec.host_port);
-        let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
-            format!(
-                "failed to bind local ingress port {bind_addr} for sandbox {sandbox_id}:{}: {err}",
-                spec.guest_port
-            )
-        })?;
+        let listener = bind_tcp_listener_with_reclaim_retry(bind_addr, reclaimed_any)
+            .await
+            .map_err(|err| {
+                format!(
+                    "failed to bind local ingress port {bind_addr} for sandbox {sandbox_id}:{}: {err}",
+                    spec.guest_port
+                )
+            })?;
         let bound_addr = listener
             .local_addr()
             .map_err(|err| format!("failed to read bound address: {err}"))?;
 
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = spawn_tcp_ingress_forwarder(
             listener,
+            shutdown_rx,
             Arc::clone(&self.control_server),
             Arc::clone(&self.shards),
             tenant.to_owned(),
@@ -430,7 +475,14 @@ impl LocalIngressManager {
             spec.guest_port,
         );
 
-        guard.insert(key, ActiveBinding { bound_addr, task });
+        guard.insert(
+            key,
+            ActiveBinding {
+                bound_addr,
+                shutdown: shutdown_tx,
+                task,
+            },
+        );
         Ok(bound_addr)
     }
 
@@ -451,19 +503,19 @@ impl LocalIngressManager {
                 .collect()
         };
         for binding in removed {
-            binding.task.abort();
+            let _ = binding.shutdown.send(());
             let _ = binding.task.await;
         }
     }
 
-    /// Aborts all active port listeners on server shutdown and awaits socket drop.
+    /// Stops all active port listeners on server shutdown and awaits socket drop.
     pub(crate) async fn shutdown_all(&self) {
         let removed: Vec<ActiveBinding> = {
             let mut guard = self.bindings.lock().await;
             guard.drain().map(|(_, binding)| binding).collect()
         };
         for binding in removed {
-            binding.task.abort();
+            let _ = binding.shutdown.send(());
             let _ = binding.task.await;
         }
     }
@@ -1379,41 +1431,76 @@ mod tests {
         assert_eq!(bound1, bound1_again);
 
         // Find a free explicit port outside the OS ephemeral range (32768..60999)
-        // so parallel tests binding `:0` cannot steal it during reclaim, bind it to
-        // sb-old (not in ControlServer => stopped), then reclaim it cleanly for sb-new.
+        // seeded by PID bucket so concurrent test processes never collide on the
+        // same starting port, bind it to sb-old (not in ControlServer => stopped),
+        // then reclaim it repeatedly for sb-new without any abort/drop EADDRINUSE race.
         let pick_non_ephemeral_port = |start: u16| -> u16 {
-            for port in start..start.saturating_add(500) {
+            for offset in 0..500u16 {
+                let port = 20_000 + ((start.saturating_sub(20_000) + offset) % 9_000);
                 if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
                     return port;
                 }
             }
             panic!("failed to find free non-ephemeral port near {start}");
         };
-        let explicit_port = pick_non_ephemeral_port(24_100);
+        let pid_port_base = 20_000 + u16::try_from((std::process::id() % 900) * 10).unwrap_or(0);
+        let explicit_port = pick_non_ephemeral_port(pid_port_base);
         let spec_explicit = PublishedPortSpec {
             bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             host_port: explicit_port,
             guest_port: 80,
         };
-        let b_old = mgr
-            .bind_port("default", "sb-old", spec_explicit.clone())
+        for round in 0..10u8 {
+            let old_sb = format!("sb-old-{round}");
+            let b_old = mgr
+                .bind_port("default", &old_sb, spec_explicit.clone())
+                .await
+                .expect("bind old");
+            assert_eq!(b_old.port(), explicit_port);
+            let b_new = mgr
+                .bind_port("default", "sb-new", spec_explicit.clone())
+                .await
+                .expect("reclaim explicit port");
+            assert_eq!(b_new.port(), explicit_port);
+        }
+
+        // Verify bind_tcp_listener_with_reclaim_retry fails fast when retry=false and
+        // succeeds after transient holder release when retry=true (Linux fork/CLOEXEC window).
+        let holder_no_retry = TcpListener::bind("127.0.0.1:0").await.expect("hold1");
+        let hold_addr1 = holder_no_retry.local_addr().expect("hold_addr1");
+        let release1 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drop(holder_no_retry);
+        });
+        assert!(
+            bind_tcp_listener_with_reclaim_retry(hold_addr1, false)
+                .await
+                .is_err(),
+            "retry=false must fail fast on AddrInUse"
+        );
+        let _ = release1.await;
+
+        let holder_retry = TcpListener::bind("127.0.0.1:0").await.expect("hold2");
+        let hold_addr2 = holder_retry.local_addr().expect("hold_addr2");
+        let release2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drop(holder_retry);
+        });
+        let rebound = bind_tcp_listener_with_reclaim_retry(hold_addr2, true)
             .await
-            .expect("bind old");
-        assert_eq!(b_old.port(), explicit_port);
-        let b_new = mgr
-            .bind_port("default", "sb-new", spec_explicit)
-            .await
-            .expect("reclaim explicit port");
-        assert_eq!(b_new.port(), explicit_port);
+            .expect("retry=true must succeed after transient holder drops");
+        drop(rebound);
+        let _ = release2.await;
 
         // unbind_sandbox releases only sb-new, leaving sb-a bound until shutdown_all.
         mgr.unbind_sandbox("sb-new").await;
         assert_eq!(mgr.bindings.lock().await.len(), 1);
-        assert!(
-            TcpListener::bind(("127.0.0.1", explicit_port))
-                .await
-                .is_ok()
-        );
+        bind_tcp_listener_with_reclaim_retry(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), explicit_port),
+            true,
+        )
+        .await
+        .expect("unbind_sandbox must release explicit_port");
 
         // Create a real sandbox in ControlServer with mabox.publish_ports and reconcile_once.
         let rec_port = pick_non_ephemeral_port(explicit_port.saturating_add(1));
@@ -1575,6 +1662,12 @@ mod tests {
             .expect("reconciler timeout on true")
             .expect("reconciler exit");
         assert!(mgr.bindings.lock().await.is_empty());
+        bind_tcp_listener_with_reclaim_retry(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rec_port),
+            true,
+        )
+        .await
+        .expect("shutdown_all must release bound port before returning");
 
         let (tx2, rx2) = watch::channel(false);
         let task2 = spawn_local_ingress_reconciler(Arc::clone(&mgr), rx2);

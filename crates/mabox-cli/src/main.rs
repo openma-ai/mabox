@@ -7,6 +7,7 @@
 
 mod acp_proxy;
 mod apple_routing;
+mod compose;
 mod dev_ingress;
 mod dev_server;
 mod dev_stdio_ws;
@@ -497,6 +498,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_logs(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "compose" => compose::cmd_compose(&mut globals, args).await,
         "promote" => {
             if args_request_help_before_separator(args) {
                 print_promote_help();

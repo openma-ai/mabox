@@ -6868,7 +6868,7 @@ testWatchdogMain()
             Some(mabox_protocol::HOST_MESH_VSOCK_PORT)
         );
         assert!(
-            super::VZ_HELPER_SWIFT_SOURCE.contains(
+            include_str!("vz_helper.swift").contains(
                 "withExtendedLifetime((vmDelegate, proxyListener, proxyDelegate, meshListener, meshDelegate, termSrc, intSrc, watchdogs))"
             ),
             "vz_helper.swift must extend meshListener and meshDelegate lifetime for process duration"

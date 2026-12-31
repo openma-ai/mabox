@@ -6867,6 +6867,12 @@ testWatchdogMain()
             super::vz_mesh_vsock_port_for_policy(&net_pol),
             Some(mabox_protocol::HOST_MESH_VSOCK_PORT)
         );
+        assert!(
+            super::VZ_HELPER_SWIFT_SOURCE.contains(
+                "withExtendedLifetime((vmDelegate, proxyListener, proxyDelegate, meshListener, meshDelegate, termSrc, intSrc, watchdogs))"
+            ),
+            "vz_helper.swift must extend meshListener and meshDelegate lifetime for process duration"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

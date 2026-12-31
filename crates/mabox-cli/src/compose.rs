@@ -327,11 +327,9 @@ async fn compose_up(
             .await;
     }
 
-    // 3. Compute deterministic `MABOX_MESH_PEERS` entries so every service in
-    //    this stack can dial siblings by `<service>:<port>` or
-    //    `<service>.internal:<port>` over zero-NIC loopback -> vsock:1030!
-    let mesh_peers_env = build_compose_mesh_peers_env(&compose.services);
-
+    // 3. Start services in DAG order; each service receives a per-service
+    //    `MABOX_MESH_PEERS` list excluding itself and any peer port that would
+    //    collide with its own listening port on Linux loopback/wildcard bind.
     let mut started = Vec::new();
     for svc_name in &order {
         let svc = &compose.services[svc_name];
@@ -412,10 +410,12 @@ async fn compose_up(
         for (k, v) in &svc.environment {
             flags.env_vars.insert(k.clone(), v.clone());
         }
+        let mesh_peers_env =
+            build_compose_mesh_peers_env_for_service(&compose.services, Some(svc_name));
         if !mesh_peers_env.is_empty() {
             flags
                 .env_vars
-                .insert("MABOX_MESH_PEERS".to_owned(), mesh_peers_env.clone());
+                .insert("MABOX_MESH_PEERS".to_owned(), mesh_peers_env);
         }
 
         // Compose entrypoint/command overrides.
@@ -988,41 +988,78 @@ fn mesh_peer_ipv4_octets(idx: usize) -> (u8, u8) {
     (hi, octet)
 }
 
+/// Resolves a compose service's listening ports plus whether they came solely
+/// from the generic `8080` fallback (rather than explicit `ports:` or a
+/// well-known middleware image/name).
+fn resolve_compose_service_ports(svc_name: &str, svc: &ComposeService) -> (BTreeSet<u16>, bool) {
+    let mut ports: BTreeSet<u16> = BTreeSet::new();
+    for raw in &svc.ports {
+        for spec in crate::dev_ingress::parse_publish_ports(raw) {
+            ports.insert(spec.guest_port);
+        }
+    }
+    if !ports.is_empty() {
+        return (ports, false);
+    }
+    let img = svc
+        .image
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if img.contains("postgres") || svc_name.contains("postgres") || svc_name == "db" {
+        ports.insert(5432);
+        (ports, false)
+    } else if img.contains("redis") || svc_name.contains("redis") {
+        ports.insert(6379);
+        (ports, false)
+    } else if img.contains("mysql") || img.contains("mariadb") {
+        ports.insert(3306);
+        (ports, false)
+    } else if img.contains("minio") {
+        ports.insert(9000);
+        (ports, false)
+    } else {
+        ports.insert(8080);
+        (ports, true)
+    }
+}
+
 /// Builds deterministic `MABOX_MESH_PEERS` (`<svc>:<port>@127.240.0.<idx>,...`)
-/// covering every service's declared ports (and well-known middleware defaults
+/// covering peer services' declared ports (and well-known middleware defaults
 /// for Postgres/Redis/MySQL/MinIO/HTTP when `ports:` is omitted).
+///
+/// When `self_service` is `Some(name)`:
+/// - Excludes `name` itself so `mabox-guest-agent` never binds a loopback
+///   `vsock:1030` forwarder on the service's own listening port (which causes
+///   `bind(0.0.0.0:<port>)` to fail with `EADDRINUSE` on Linux).
+/// - Excludes peer ports that collide with `name`'s own explicit or well-known
+///   middleware listening ports, preventing sibling forwarders from stealing
+///   the service's wildcard bind port.
 #[must_use]
-pub(crate) fn build_compose_mesh_peers_env(services: &BTreeMap<String, ComposeService>) -> String {
+pub(crate) fn build_compose_mesh_peers_env_for_service(
+    services: &BTreeMap<String, ComposeService>,
+    self_service: Option<&str>,
+) -> String {
+    let self_owned_ports: BTreeSet<u16> = self_service
+        .and_then(|name| {
+            let svc = services.get(name)?;
+            let (ports, is_fallback) = resolve_compose_service_ports(name, svc);
+            (!is_fallback).then_some(ports)
+        })
+        .unwrap_or_default();
+
     let mut entries = Vec::new();
     for (idx, (svc_name, svc)) in services.iter().enumerate() {
+        if self_service.is_some_and(|me| me == svc_name) {
+            continue;
+        }
         let (hi, octet) = mesh_peer_ipv4_octets(idx);
         let ip = format!("127.240.{hi}.{octet}");
-        let mut ports: BTreeSet<u16> = BTreeSet::new();
-        for raw in &svc.ports {
-            for spec in crate::dev_ingress::parse_publish_ports(raw) {
-                ports.insert(spec.guest_port);
-            }
-        }
-        if ports.is_empty() {
-            let img = svc
-                .image
-                .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if img.contains("postgres") || svc_name.contains("postgres") || svc_name == "db" {
-                ports.insert(5432);
-            } else if img.contains("redis") || svc_name.contains("redis") {
-                ports.insert(6379);
-            } else if img.contains("mysql") || img.contains("mariadb") {
-                ports.insert(3306);
-            } else if img.contains("minio") {
-                ports.insert(9000);
-            } else {
-                ports.insert(8080);
-            }
-        }
+        let (ports, _) = resolve_compose_service_ports(svc_name, svc);
         for port in ports {
-            entries.push(format!("{svc_name}:{port}@{ip}"));
+            if !self_owned_ports.contains(&port) {
+                entries.push(format!("{svc_name}:{port}@{ip}"));
+            }
         }
     }
     entries.join(",")
@@ -1695,10 +1732,15 @@ volumes:
         assert_eq!(hc.timeout_ms, 5_000);
         assert_eq!(hc.retries, 10);
 
-        let mesh_peers = build_compose_mesh_peers_env(&parsed.services);
+        let mesh_peers = build_compose_mesh_peers_env_for_service(&parsed.services, None);
         assert!(mesh_peers.contains("postgres:5432@127.240.0."));
         assert!(mesh_peers.contains("redis:6379@127.240.0."));
         assert!(mesh_peers.contains("app:8080@127.240.0."));
+        // Per-service peers exclude self so the service can bind 0.0.0.0:<own_port>.
+        let app_peers = build_compose_mesh_peers_env_for_service(&parsed.services, Some("app"));
+        assert!(!app_peers.contains("app:"));
+        assert!(app_peers.contains("postgres:5432@127.240.0."));
+        assert!(app_peers.contains("redis:6379@127.240.0."));
     }
 
     #[test]
@@ -1914,7 +1956,7 @@ services:
                 ..ComposeService::default()
             },
         );
-        let peers = build_compose_mesh_peers_env(&svcs);
+        let peers = build_compose_mesh_peers_env_for_service(&svcs, None);
         assert!(peers.contains("db:5432@127.240.0."));
         assert!(peers.contains("pg_by_img:5432@127.240.0."));
         assert!(peers.contains("postgres_by_name:5432@127.240.0."));
@@ -1924,6 +1966,65 @@ services:
         assert!(peers.contains("mysql_img:3306@127.240.0."));
         assert!(peers.contains("s3:9000@127.240.0."));
         assert!(peers.contains("web:8080@127.240.0."));
+
+        // Per-service self & colliding-port exclusion for every well-known middleware
+        // class and explicit vs fallback HTTP port.
+        let db_peers = build_compose_mesh_peers_env_for_service(&svcs, Some("db"));
+        assert!(!db_peers.contains("db:5432"));
+        assert!(!db_peers.contains("pg_by_img:5432"));
+        assert!(db_peers.contains("cache:6379@127.240.0."));
+        let cache_peers = build_compose_mesh_peers_env_for_service(&svcs, Some("cache"));
+        assert!(!cache_peers.contains(":6379@"));
+        assert!(cache_peers.contains("db:5432@127.240.0."));
+        let sql_peers = build_compose_mesh_peers_env_for_service(&svcs, Some("sql"));
+        assert!(!sql_peers.contains(":3306@"));
+        assert!(sql_peers.contains("db:5432@127.240.0."));
+        let mut s3_pair = BTreeMap::new();
+        s3_pair.insert(
+            "s3a".to_owned(),
+            ComposeService {
+                image: Some("minio/minio".to_owned()),
+                ..ComposeService::default()
+            },
+        );
+        s3_pair.insert(
+            "s3b".to_owned(),
+            ComposeService {
+                image: Some("minio/minio".to_owned()),
+                ..ComposeService::default()
+            },
+        );
+        assert_eq!(
+            build_compose_mesh_peers_env_for_service(&s3_pair, Some("s3a")),
+            ""
+        );
+
+        let mut http_pair = BTreeMap::new();
+        http_pair.insert(
+            "backend".to_owned(),
+            ComposeService {
+                image: Some("default".to_owned()),
+                ports: vec!["18491:8080".to_owned()],
+                ..ComposeService::default()
+            },
+        );
+        http_pair.insert(
+            "frontend".to_owned(),
+            ComposeService {
+                image: Some("default".to_owned()),
+                ..ComposeService::default()
+            },
+        );
+        // `backend` explicitly owns port 8080 -> must NOT receive `frontend:8080` fallback.
+        assert_eq!(
+            build_compose_mesh_peers_env_for_service(&http_pair, Some("backend")),
+            ""
+        );
+        // `frontend` has no explicit ports (fallback only) -> MUST still receive `backend:8080`.
+        assert_eq!(
+            build_compose_mesh_peers_env_for_service(&http_pair, Some("frontend")),
+            "backend:8080@127.240.0.2"
+        );
 
         // interpolate_env_vars_with edges
         let lookup = |k: &str| match k {

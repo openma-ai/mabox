@@ -744,7 +744,6 @@ func main() {
         meshListener = listener
         meshDelegate = delegate
     }
-    _ = meshDelegate
 
     let setupSem = DispatchSemaphore(value: 0)
     var setupError: Error? = nil
@@ -997,7 +996,7 @@ func main() {
     }
 
     // Keep references alive for the process lifetime.
-    withExtendedLifetime((vmDelegate, proxyListener, proxyDelegate, termSrc, intSrc, watchdogs)) {
+    withExtendedLifetime((vmDelegate, proxyListener, proxyDelegate, meshListener, meshDelegate, termSrc, intSrc, watchdogs)) {
         dispatchMain()
     }
 }
